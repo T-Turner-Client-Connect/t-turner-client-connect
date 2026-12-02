@@ -8,7 +8,9 @@ import type { ConsentKind } from "@prisma/client";
 import { ActionForm } from "@/components/action-form";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Badge, Button, Card, Field, LinkButton, Notice, PageHeader } from "@/components/ui";
-import { addNoteAction, recordConsentAction, removeContactAction, saveContactAction, setArchivedAction } from "@/app/actions/clients";
+import { addNoteAction, deleteClientPermanentlyAction, recordConsentAction, removeContactAction, saveContactAction, setArchivedAction } from "@/app/actions/clients";
+import { DELETE_CLIENT_PHRASE } from "@/lib/services/client-delete";
+import { isPrimaryOwner } from "@/lib/auth/permissions";
 import { saveTaskAction } from "@/app/actions/tasks";
 import { requireUser } from "@/lib/auth/session";
 import { prisma } from "@/lib/prisma";
@@ -56,6 +58,7 @@ const TABS = [
 
 export default async function ClientPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | undefined>> }) {
   const user = await requireUser();
+  const isOwner = await isPrimaryOwner(user.id);
   const { id } = await params;
   const sp = await searchParams;
   // Bookkeeping clients open on their Client Overview dashboard; the full profile stays one click away (?tab=overview).
@@ -136,6 +139,19 @@ export default async function ClientPage({ params, searchParams }: { params: Pro
       />
       {client.archivedAt && (
         <div className="mb-4"><Notice tone="warn">This client is archived. They won&apos;t receive campaigns or portal access. All history is kept.</Notice></div>
+      )}
+      {isOwner && tab === "overview" && (
+        <details className="mb-4 rounded-xl border border-red-100 bg-white px-4 py-3 text-sm" data-testid="delete-client">
+          <summary className="cursor-pointer font-semibold text-red-800">Delete this client permanently</summary>
+          <p className="mt-2 text-slate-700">Only for a client with nothing in their account (entered by mistake, or one the office won&apos;t work with). It is refused if the account has any records, such as documents, tax or bookkeeping work, invoices, messages, tasks or a portal login; archive those clients instead. The client&apos;s name, contact details and groups are removed; the audit history is kept.</p>
+          <ActionForm action={deleteClientPermanentlyAction.bind(null, id)} className="mt-2 flex flex-wrap items-end gap-2" confirm={`Permanently delete ${client.displayName}? This can't be undone.`}>
+            <label className="block">
+              <span className="mb-1 block font-semibold text-navy-900">Type {DELETE_CLIENT_PHRASE}</span>
+              <input name="confirm" required className="input" autoComplete="off" />
+            </label>
+            <button type="submit" className="inline-flex min-h-10 items-center rounded-lg border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-50">Delete permanently</button>
+          </ActionForm>
+        </details>
       )}
 
       <nav aria-label="Client sections" className="mb-5 flex gap-1 overflow-x-auto rounded-xl border border-navy-100 bg-white p-1">

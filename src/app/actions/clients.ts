@@ -86,6 +86,19 @@ export async function updateClientAction(clientId: string, _prev: ActionState, f
   return result;
 }
 
+export async function deleteClientPermanentlyAction(clientId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  const { deleteClientPermanently } = await import("@/lib/services/client-delete");
+  const result = await run(async () => {
+    await deleteClientPermanently(actor, clientId, str(fd, "confirm"));
+  });
+  if (result?.ok) {
+    revalidatePath("/clients");
+    redirect("/clients");
+  }
+  return result;
+}
+
 export async function setArchivedAction(clientId: string, archived: boolean) {
   const actor = await requireUser();
   await setArchived(actor, clientId, archived);
