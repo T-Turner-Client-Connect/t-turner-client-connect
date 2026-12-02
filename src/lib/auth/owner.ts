@@ -94,6 +94,7 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     // Quarterly access reviews and staff offboarding: Tabitha's alone (not grantable).
     { href: "/owner/access-review", label: "Access review", show: access.isOwner },
     // Client Letters: Tabitha prepares, reviews and sends approved letters (owner only, not grantable).
+    { href: "/owner/tax-document-audit", label: "Tax document audit", show: access.isOwner },
     { href: "/owner/client-letters", label: "Client Letters", show: access.isOwner },
     // Document security: owner only (not grantable).
     { href: "/owner/backups", label: "Backups", show: access.isOwner },

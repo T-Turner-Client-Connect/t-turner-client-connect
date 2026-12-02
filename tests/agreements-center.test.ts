@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { PDFDocument } from "pdf-lib";
 import { makeUser, prisma, resetDb } from "./db";
 import { ForbiddenError } from "@/lib/auth/actor";
@@ -11,6 +11,12 @@ import {
   portalAgreement, portalAgreementList, prefillOptions, prepareRenewal, renderFor, resolveSigningLink, saveClause, sendAgreement, sendSelected, signClientAgreement, updateAgreement, type SignInput,
 } from "@/lib/services/agreements";
 import { CLAUSE_SEEDS, defaultOptions, displayStatus, type AgreementOptions } from "@/lib/agreements/catalog";
+
+/** Pins the clock (dates only; timers keep running) to the day this test's fictional dates assume. */
+function pinToday(iso = "2026-11-18T15:00:00Z") {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(iso) });
+  onTestFinished(() => { vi.useRealTimers(); });
+}
 
 beforeEach(async () => {
   await resetDb();
@@ -282,6 +288,7 @@ describe("client signing", () => {
 
 describe("add invoice, bulk and renewals", () => {
   it("Add invoice to this agreement: draft invoices from the fees, one per scheduled payment, linked both ways", async () => {
+    pinToday(); // its fictional dates were written for mid-November 2026
     const s = await setup();
     const ag = await createAgreement(s.daria, { clientId: s.a.id, templateKey: "PAYMENT_PLAN", options: planOptions() });
     await expect(addInvoiceToAgreement(s.daria, ag.id)).rejects.toBeInstanceOf(ForbiddenError); // Billing → Create needed

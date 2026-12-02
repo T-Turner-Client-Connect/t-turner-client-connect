@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { makeUser, prisma, resetDb } from "./db";
 import { validateTarget } from "@/lib/social/rules";
 import {
@@ -19,6 +19,12 @@ import {
 import { ForbiddenError } from "@/lib/auth/actor";
 import { flagClaims, nextRecommendedSlot, suggestCaption } from "@/lib/social/suggest";
 import { chicagoLocalToUtc, utcToChicagoLocal } from "@/lib/tz";
+
+/** Pins the clock (dates only; timers keep running) to the day this test's fictional dates assume. */
+function pinToday(iso = "2026-11-18T15:00:00Z") {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(iso) });
+  onTestFinished(() => { vi.useRealTimers(); });
+}
 
 beforeEach(resetDb);
 
@@ -172,6 +178,7 @@ describe("social workflow", () => {
   });
 
   it("suggestions use only Admin-approved topics, never duplicate a month, and regenerate rotates wording", async () => {
+    pinToday(); // its fictional dates were written for mid-November 2026
     const tab = await makeUser("ADMIN");
     const daria = await makeUser("STAFF");
     const tip = await saveTopic(daria, { category: "BOOKKEEPING_TIP", title: "Reconcile monthly", keyMessage: "Reconcile your bank accounts every month.", hashtags: ["Bookkeeping"] });
