@@ -7081,6 +7081,8 @@ model TaxDocumentAuditRun {
   startedAt   DateTime               @default(now())
   finishedAt  DateTime?
   total       Int                    @default(0)
+  // One worker at a time: the run is leased while a worker is checking documents.
+  leaseUntil  DateTime?
   items       TaxDocumentAuditItem[]
 
   @@index([startedAt])

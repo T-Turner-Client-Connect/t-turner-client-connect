@@ -67,13 +67,27 @@ export async function startTaxDocumentAudit(actor: Actor, opts: { scheduled?: bo
  * concurrently: each document is recorded once per run (unique runId + documentId).
  */
 export async function continueTaxDocumentAudit(actor: Actor, opts: { budgetMs: number; limit?: number }) {
+  // One worker at a time (the scheduler can fire twice at once): a second caller simply returns.
+  // A transaction-level advisory lock would end with its transaction, so this takes a short lease
+  // on the run row instead and gives it back when done.
+  const leaseUntil = new Date(Date.now() + opts.budgetMs + 60_000);
   const run = await prisma.taxDocumentAuditRun.findFirst({ where: { finishedAt: null }, orderBy: { startedAt: "asc" } });
   if (!run) return { runId: null, checked: 0, done: true };
+  const took = await prisma.taxDocumentAuditRun.updateMany({ where: { id: run.id, finishedAt: null, OR: [{ leaseUntil: null }, { leaseUntil: { lt: new Date() } }] }, data: { leaseUntil } });
+  if (!took.count) return { runId: run.id, checked: 0, done: false, busy: true };
+  try {
+    return await continueRun(actor, run, opts);
+  } finally {
+    await prisma.taxDocumentAuditRun.updateMany({ where: { id: run.id }, data: { leaseUntil: null } }).catch(() => {});
+  }
+}
+
+async function continueRun(actor: Actor, run: { id: string; fromYear: number; toYear: number }, opts: { budgetMs: number; limit?: number }) {
   const started = Date.now();
   const doneIds = new Set((await prisma.taxDocumentAuditItem.findMany({ where: { runId: run.id }, select: { documentId: true } })).map((i) => i.documentId));
   const docs = (
     await prisma.document.findMany({ where: scope(run.fromYear, run.toYear), orderBy: { createdAt: "asc" }, select: { id: true } })
-  ).filter((d) => !doneIds.has(d.id)).slice(0, opts.limit ?? 100);
+  ).filter((d) => !doneIds.has(d.id)).slice(0, opts.limit ?? 500);
   const cache: { ids?: never } = {};
   let checked = 0;
   for (const d of docs) {
@@ -85,7 +99,7 @@ export async function continueTaxDocumentAudit(actor: Actor, opts: { budgetMs: n
     checked++;
   }
   const remaining = docs.length - checked;
-  if (remaining === 0 && docs.length < (opts.limit ?? 100)) {
+  if (remaining === 0 && docs.length < (opts.limit ?? 500)) {
     const counts = await prisma.taxDocumentAuditItem.groupBy({ by: ["outcome"], where: { runId: run.id }, _count: true });
     await prisma.taxDocumentAuditRun.update({ where: { id: run.id }, data: { finishedAt: new Date(), total: doneIds.size + checked } });
     await audit(prisma, { actorId: actor.id, action: "tax_document_audit.finished", entityType: "TaxDocumentAuditRun", entityId: run.id, details: Object.fromEntries(counts.map((c) => [c.outcome, c._count])) });

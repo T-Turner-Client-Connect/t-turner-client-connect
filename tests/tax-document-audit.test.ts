@@ -98,4 +98,17 @@ describe("tax document audit, 2022-2025", () => {
     expect(await prisma.taxDocumentAuditItem.count()).toBe(1);
     expect((await prisma.taxDocumentAuditRun.findFirstOrThrow()).finishedAt).not.toBeNull();
   });
+
+  it("two workers at once: only one checks documents, the other returns at once", async () => {
+    const w = await world();
+    await legacyReturn(w, w.ann.id, w.ann.id, 2024, ["Form 1040 2024", "ANNIKA GORVALE", "XXX-XX-6789"]);
+    await legacyReturn(w, w.sam.id, w.sam.id, 2023, ["Form 1040 2023", "SAMIR OKONKWO-LEE"]);
+    await startTaxDocumentAudit(w.tabitha as never);
+    const [a, b] = await Promise.all([continueTaxDocumentAudit(w.tabitha as never, { budgetMs: 60_000 }), continueTaxDocumentAudit(w.tabitha as never, { budgetMs: 60_000 })]);
+    expect([a.checked, b.checked].sort()).toEqual([0, 2]);
+    expect([a, b].some((x) => "busy" in x && x.busy)).toBe(true);
+    expect(await prisma.taxDocumentAuditItem.count()).toBe(2);
+    // The lease is given back: the next call proceeds.
+    expect((await prisma.taxDocumentAuditRun.findFirstOrThrow()).leaseUntil).toBeNull();
+  });
 });
