@@ -7071,3 +7071,36 @@ model ComplianceFiling {
   @@index([status, dueDate])
   @@index([clientId])
 }
+
+/// Tax document audit: one run over every staff-uploaded tax document in a range of tax years.
+model TaxDocumentAuditRun {
+  id          String                 @id @default(cuid())
+  fromYear    Int
+  toYear      Int
+  startedById String?
+  startedAt   DateTime               @default(now())
+  finishedAt  DateTime?
+  total       Int                    @default(0)
+  items       TaxDocumentAuditItem[]
+
+  @@index([startedAt])
+}
+
+/// One document in an audit run: what was found (outcome) and what was done (action).
+model TaxDocumentAuditItem {
+  id               String              @id @default(cuid())
+  runId            String
+  run              TaxDocumentAuditRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  documentId       String
+  clientId         String
+  // VERIFIED_ID | VERIFIED_NAME | MOVED | HELD | HIDDEN_UNVERIFIED | SKIPPED
+  outcome          String
+  detail           String?
+  action           String?
+  movedToClientId  String?
+  visibilityBefore String?
+  createdAt        DateTime            @default(now())
+
+  @@unique([runId, documentId])
+  @@index([runId, outcome])
+}

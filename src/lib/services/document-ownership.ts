@@ -32,7 +32,7 @@ import { readDocumentBytes } from "./documents";
 type Identity = { id: string; label: string; businessNames: string[]; people: [string, string][]; ssn4: Set<string>; ein4: Set<string>; acct4: Map<string, string> };
 
 export type OwnershipVerdict =
-  | { verdict: "OWNS" | "UNKNOWN" | "UNREADABLE" | "EXCLUDED"; reason: string }
+  | { verdict: "OWNS" | "UNKNOWN" | "UNREADABLE" | "EXCLUDED"; reason: string; basis?: "ID" | "NAME" }
   | { verdict: "MOVE"; to: { id: string; label: string }; accountId: string | null; proof: string[] }
   | { verdict: "HOLD"; reason: string; candidates: { id: string; label: string }[] };
 
@@ -87,7 +87,13 @@ async function identities(): Promise<Identity[]> {
 
 function namedIn(i: Identity, flat: string, words: Set<string>) {
   if (i.businessNames.some((n) => flat.includes(` ${n} `))) return true;
-  return i.people.some(([f, l]) => f.length >= 2 && l.length >= 3 && words.has(f) && words.has(l));
+  return i.people.some(([f, l]) => personNamed(f, l, words));
+}
+
+/** First and last name both printed (each word of a hyphenated or two-part name, e.g. "Okonkwo-Lee"). */
+function personNamed(f: string, l: string, words: Set<string>) {
+  const fw = f.split(" ").filter(Boolean), lw = l.split(" ").filter(Boolean);
+  return f.length >= 2 && l.length >= 3 && fw.length > 0 && lw.length > 0 && fw.every((x) => words.has(x)) && lw.every((x) => words.has(x));
 }
 
 function idsIn(i: Identity, doc: { ssn4: Set<string>; ein4: Set<string>; acct4: Set<string> }) {
@@ -152,7 +158,18 @@ export async function assessOwnership(documentId: string, cache?: { ids?: Identi
   const all = cache?.ids ?? (await identities());
   if (cache && !cache.ids) cache.ids = all;
   const here = all.find((i) => i.id === d.clientId);
-  if (here && (namedIn(here, flat, words) || idsIn(here, printed).hits.length)) return { verdict: "OWNS", reason: "This client's name or identifiers are printed on it." };
+  let clash: string | null = null;
+  if (here) {
+    if (idsIn(here, printed).hits.length) return { verdict: "OWNS", basis: "ID", reason: "This client's SSN, EIN or account number is printed on it." };
+    if (namedIn(here, flat, words)) {
+      // The name matches, but the SSN (or EIN) printed on it is not the one on file for this client:
+      // a namesake's return, or the wrong household. Never treated as theirs.
+      const ssnClash = here.ssn4.size > 0 && ssn4.size > 0;
+      const einClash = here.ein4.size > 0 && ein4.size > 0;
+      if (ssnClash || einClash) clash = `The name matches, but the ${ssnClash ? "SSN" : "EIN"} printed on it doesn't match the one on file for this client.`;
+      else return { verdict: "OWNS", basis: "NAME", reason: "This client's name is printed on it (no SSN or EIN on file, or printed, to compare)." };
+    }
+  }
   const strong: { i: Identity; hits: string[]; accountId: string | null }[] = [];
   const idOnly: Identity[] = [];
   for (const i of all) {
@@ -174,9 +191,10 @@ export async function assessOwnership(documentId: string, cache?: { ids?: Identi
   // is isn't proven (that client's SSN isn't on file to compare), so it is held, never guessed.
   const taxDoc = ssn4.size > 0 || ein4.size > 0 || d.category === "TAXES" || d.category === "PAYROLL";
   if (taxDoc) {
-    const people = all.filter((i) => i.id !== d.clientId && i.people.some(([f, l]) => f.length >= 2 && l.length >= 3 && words.has(f) && words.has(l)));
+    const people = all.filter((i) => i.id !== d.clientId && i.people.some(([f, l]) => personNamed(f, l, words)));
     if (people.length) return { verdict: "HOLD", reason: `${people.map((x) => x.label).join(", ")} ${people.length === 1 ? "is" : "are"} named on this tax document and the client it is filed under isn't; no identifier on file proves whose it is.`, candidates: people.map((x) => ({ id: x.id, label: x.label })) };
   }
+  if (clash) return { verdict: "HOLD", reason: clash, candidates: [] };
   return { verdict: "UNKNOWN", reason: "Nothing on it proves it belongs to another client." };
 }
 
