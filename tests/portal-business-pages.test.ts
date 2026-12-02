@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { makeUser, prisma, resetDb } from "./db";
@@ -16,6 +16,12 @@ import { businessDashboardFor } from "@/lib/services/portal-business";
 import { OWNER_PREVIEW_PERMS } from "@/lib/portal/views";
 import { InvoicingPageView, LicensesPageView, NotBusinessNotice, PayrollPageView, YearEndPageView } from "@/components/portal/business-pages";
 import { BusinessDashboardView } from "@/components/portal/business-dashboard";
+
+/** Pins the clock (dates only; timers keep running) to the day this test's fictional dates assume. */
+function pinToday(iso = "2026-11-18T15:00:00Z") {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(iso) });
+  onTestFinished(() => { vi.useRealTimers(); });
+}
 
 /**
  * The portal pages behind the business dashboard's cards: Payroll, Business Licenses, 1099 / W-2
@@ -176,6 +182,7 @@ describe("Payroll page", () => {
 
 describe("Business Licenses page", () => {
   it("an owner sees each license with jurisdiction, status and renewal date, and released license documents; never staff notes", async () => {
+    pinToday(); // its fictional dates were written for mid-November 2026
     const { bakery, other, pat, tabitha } = await world();
     await prisma.businessLicense.createMany({
       data: [

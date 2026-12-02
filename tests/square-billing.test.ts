@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { makeUser, prisma, resetDb } from "./db";
 import { ForbiddenError } from "@/lib/auth/actor";
 import { createClient } from "@/lib/services/clients";
@@ -11,6 +11,12 @@ import {
   addClientToSquareBilling, linkSquareBilling, lookupSquareBilling, NOT_SYNCED, paymentStatus, portalSquareBilling, removeClientFromSquareBilling,
   scheduleText, seriesKeyOf, squareBillingFor, summarizeSeries, syncSquareBilling, verifyExistingAuthorization, type SqInvoice,
 } from "@/lib/services/square-billing";
+
+/** Pins the clock (dates only; timers keep running) to the day this test's fictional dates assume. */
+function pinToday(iso = "2026-11-18T15:00:00Z") {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(iso) });
+  onTestFinished(() => { vi.useRealTimers(); });
+}
 
 // Fictional Square data shaped like Square's recurring invoices ("<series>-R-<n>").
 const inv = (n: string, due: string, status: string, amount = 99500, extra: Partial<SqInvoice> = {}): SqInvoice => ({
@@ -100,6 +106,7 @@ describe("existing Square billing (fictional Steven Cox: one bill for two busine
   });
 
   it("links one Square series to both businesses, reads it only, and verifies the existing authorization", async () => {
+    pinToday(); // its fictional dates were written for mid-November 2026
     const { tabitha, daria, energy, drive, other } = await setup();
     mockSquare();
     const found = await lookupSquareBilling(tabitha, { email: "steven@fictional.example" });
