@@ -25,6 +25,20 @@ export type LetterTemplate = {
   blocks: LetterBlock[];
   closing: string;
   signature: string;
+  /** Lines printed under the signature (e.g. the company name). */
+  signatureLines?: string[];
+  /**
+   * Who the letter is prepared for. BOOKKEEPING (the default): every active client on the Bookkeeping
+   * list. ALL_ACTIVE: every active client (tax-only and bookkeeping), one email per unique address.
+   */
+  audience?: "BOOKKEEPING" | "ALL_ACTIVE";
+  /** A fixed greeting ("Dear Valued Client,") instead of the client's name and address lines. */
+  salutation?: string;
+  /**
+   * An announcement: the email itself carries the whole letter (it holds nothing confidential), and
+   * nothing is filed in the Document Vault or posted to the Message Center.
+   */
+  emailCarriesLetter?: boolean;
   /** The short email and portal message that carry the letter. */
   email: { subject: string; heading: string };
 };
@@ -85,8 +99,72 @@ export const BK_PORTAL_COETHA_V1: LetterTemplate = {
   },
 };
 
+const PORTAL = "https://client.tturnerassociates.com";
+
+export const CLIENT_CONNECT_WELCOME_V1: LetterTemplate = {
+  version: "client-connect-welcome-2026-12-v1",
+  documentTitle: "Client Connect welcome announcement (December 2026)",
+  label: "Season's Greetings & Client Connect announcement: all active clients (December 2026)",
+  letterhead: BK_PORTAL_COETHA_V1.letterhead,
+  reLine: "Re: Season's Greetings, and introducing Client Connect, your secure client portal",
+  audience: "ALL_ACTIVE",
+  salutation: "Dear Valued Client,",
+  emailCarriesLetter: true,
+  blocks: [
+    { text: "As we enter this holiday season, I want to take a moment to thank you for your continued trust and support of T. Turner & Associates, LLC. We truly appreciate you!" },
+    { text: "We are excited to introduce Client Connect, your secure online client portal. Our goal is to make managing your account, accounting, bookkeeping, tax documents and communication with our office easier, faster and more convenient." },
+    {
+      lead: "How to access your Client Connect portal.",
+      bullets: [
+        `Visit ${PORTAL}.`,
+        "At the bottom of the page, select \u201cAlready a client? Activate your portal.\u201d Please don't select \u201cCreate Client Account\u201d; that is for new clients and won't connect to your existing file.",
+        "Enter the email address we have on file for you. We'll send a secure activation link to that address. Open the link to create your password.",
+        "If the link doesn't arrive, or your email address has changed, please contact our office. We'll verify your identity and help you get set up.",
+        "Already set up? Simply sign in with your email address and password.",
+      ],
+    },
+    {
+      lead: "What you'll find in your portal.",
+      bullets: [
+        "Copies of your available tax returns. If you were a client of T. Turner & Associates during tax years 2022 through 2025, the returns available for those years can be found in your portal once you activate your account.",
+        "Your available tax and financial documents.",
+        "Bookkeeping information and banking updates, for our bookkeeping clients.",
+        "Messages, announcements, updates and requests from our office.",
+        "A secure place to upload documents and respond to requests, including audit-related requests.",
+      ],
+    },
+    {
+      lead: "Important change to document submissions.",
+      text: "Going forward, please upload all tax documents, bank statements, financial statements, receipts, audit-related documents and other requested records directly through Client Connect rather than emailing them. I will be retrieving and reviewing newly submitted client documents through the secure portal. Submitting through your account protects your confidential information, keeps your records organized and reduces the chance of a missing document.",
+    },
+    {
+      lead: "Coming soon: secure bank connections.",
+      text: "We are preparing to introduce secure bank connections through Plaid. Once available, eligible bookkeeping clients will be able to securely connect their business bank accounts and credit cards, reducing the need to send monthly transaction information. The connection is read-only: it does not allow our office to withdraw, transfer or move funds. We'll send instructions when this service becomes available.",
+    },
+    {
+      lead: "Please check your portal first.",
+      text: "We want Client Connect to be your first stop whenever you need something from our office. Before calling or emailing to request a tax return, financial document, account update or other available information, please check your client portal.",
+    },
+    {
+      lead: "Need assistance?",
+      text: "If you have any difficulty activating your account, creating your password or finding your way around the portal, please call us at 205-639-1000 or email info@tturnerassociates.com. I'll gladly help.",
+    },
+    { text: "Thank you again for being a valued client. Wishing you and your family a safe, joyful and prosperous holiday season!" },
+  ],
+  closing: "Warm regards,",
+  signature: "Tabitha Turner",
+  signatureLines: ["T. Turner & Associates, LLC", `Client Portal: ${PORTAL}`],
+  email: {
+    subject: "Season's Greetings from T. Turner & Associates, and introducing Client Connect",
+    heading: "Season's Greetings!",
+  },
+};
+
 /** Every approved version, by id. A retired version stays here so letters sent with it can be re-read. */
-export const LETTER_TEMPLATES: Record<string, LetterTemplate> = { [BK_PORTAL_COETHA_V1.version]: BK_PORTAL_COETHA_V1 };
+export const LETTER_TEMPLATES: Record<string, LetterTemplate> = {
+  [BK_PORTAL_COETHA_V1.version]: BK_PORTAL_COETHA_V1,
+  [CLIENT_CONNECT_WELCOME_V1.version]: CLIENT_CONNECT_WELCOME_V1,
+};
 
 /** The letter the Client Letters page prepares now. */
 export const CURRENT_LETTER = BK_PORTAL_COETHA_V1;
@@ -102,12 +180,14 @@ export const letterheadLine = (t: LetterTemplate) => [t.letterhead.name, ...t.le
 
 /** The whole letter as plain text for one client (used for checks and the text fallback). */
 export function letterText(t: LetterTemplate, f: LetterFields): string {
-  const out = [letterheadLine(t), "", f.date, "", f.businessName, `Attn: ${f.ownerName}`, "", t.reLine, "", `Dear ${f.ownerFirstName},`, ""];
+  const out = t.salutation
+    ? [letterheadLine(t), "", f.date, "", t.reLine, "", t.salutation, ""]
+    : [letterheadLine(t), "", f.date, "", f.businessName, `Attn: ${f.ownerName}`, "", t.reLine, "", `Dear ${f.ownerFirstName},`, ""];
   for (const b of t.blocks) {
     if ("bullets" in b) out.push(b.lead, ...b.bullets.map((x) => `• ${x}`), "");
     else out.push(b.lead ? `${b.lead} ${b.text}` : b.text, "");
   }
-  out.push(t.closing, "", t.signature);
+  out.push(t.closing, "", t.signature, ...(t.signatureLines ?? []));
   return out.join("\n");
 }
 

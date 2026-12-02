@@ -6,9 +6,9 @@ import type { ClientLetter } from "@prisma/client";
 import { ActionForm } from "@/components/action-form";
 import { Badge, Button, Card, EmptyState, Field, PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
-import { clientLettersView, FLAG_LABEL, LETTER_STATUS, letterFacts, NOT_VIEWED_DAYS, ROLLOUT_ON_HOLD, SEND_CONFIRM_WORD, type LetterStatus } from "@/lib/services/client-letters";
+import { clientLettersView, FLAG_LABEL, LETTER_STATUS, letterFacts, statusLabel, SAME_EMAIL_REASON, NOT_VIEWED_DAYS, ROLLOUT_ON_HOLD, SEND_CONFIRM_WORD, type LetterStatus } from "@/lib/services/client-letters";
 import { ownerSwitchAction } from "@/app/actions/coetha";
-import { letterDateText, officeDay } from "@/lib/client-letters/templates";
+import { LETTER_TEMPLATES, letterDateText, officeDay } from "@/lib/client-letters/templates";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 import { discardBatchAction, excludeLetterAction, markMailedAction, prepareLettersAction, resendLetterAction, sendBatchAction } from "@/app/actions/client-letters";
 
@@ -27,9 +27,9 @@ const TONE: Record<LetterStatus, "navy" | "gold" | "green" | "red" | "gray" | "a
 const preview = (id: string) => `/api/owner/client-letters/${id}`;
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
-function StatusBadge({ status }: { status: string }) {
+function StatusBadge({ status, version }: { status: string; version?: string }) {
   const s = (status in LETTER_STATUS ? status : "DRAFT") as LetterStatus;
-  return <Badge tone={TONE[s]}>{LETTER_STATUS[s]}</Badge>;
+  return <Badge tone={TONE[s]}>{statusLabel(s, version)}</Badge>;
 }
 
 const when = (d: Date | null | undefined) => (d ? fmtDateTime(d) : null);
@@ -44,12 +44,12 @@ function Steps({ l, superseded }: { l: ClientLetter; superseded: boolean }) {
     : f.email === "ACCEPTED" ? <>Accepted by email service {when(f.emailAcceptedAt)} <span className="text-slate-500">(no delivery report yet)</span></>
     : f.email === "NOT_SENT" ? <span className="text-red-800">Not sent{l.emailError ? `: ${l.emailError}` : ""}</span>
     : <span className="text-amber-800">No email on file</span>;
+  // An announcement is only an email: no filed copy, portal post or viewing to report.
+  const announcement = !!LETTER_TEMPLATES[l.templateVersion]?.emailCarriesLetter;
   const rows: [string, React.ReactNode][] = [
-    ["Filed", f.filedAt ? when(f.filedAt) : <Dash />],
-    ["Portal posted", f.portalPostedAt ? when(f.portalPostedAt) : <span className="text-slate-500">No portal login</span>],
+    ...(announcement ? [] : ([["Filed", f.filedAt ? when(f.filedAt) : <Dash />], ["Portal posted", f.portalPostedAt ? when(f.portalPostedAt) : <span className="text-slate-500">No portal login</span>]] as [string, React.ReactNode][])),
     ["Email", email],
-    ["First viewed", f.firstViewedAt ? when(f.firstViewedAt) : <span className="text-slate-500">Not yet (client&apos;s own login)</span>],
-    ["Acknowledged (optional)", f.acknowledgedAt ? when(f.acknowledgedAt) : <Dash />],
+    ...(announcement ? [] : ([["First viewed", f.firstViewedAt ? when(f.firstViewedAt) : <span className="text-slate-500">Not yet (client&apos;s own login)</span>], ["Acknowledged (optional)", f.acknowledgedAt ? when(f.acknowledgedAt) : <Dash />]] as [string, React.ReactNode][])),
     ["Mailed manually", f.mailedOn ? letterDateText(f.mailedOn) : <Dash />],
   ];
   return (
@@ -75,6 +75,9 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
   const draft = v.draft;
   const included = draft ? draft.letters.filter((l) => !l.excluded) : [];
   const noEmail = included.filter((l) => !l.email).length;
+  const isAnnouncement = !!v.draftTemplate?.emailCarriesLetter;
+  const sameEmail = draft ? draft.letters.filter((l) => l.excludedReason?.startsWith(SAME_EMAIL_REASON)).length : 0;
+  const needsOffice = included.filter((l) => l.email && v.sharedActivation.has(l.email)).length;
   const today = letterDateText(officeDay());
 
   return (
@@ -123,8 +126,23 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
           Approved wording, version <code className="rounded bg-ivory-100 px-1.5 py-0.5 text-xs" data-testid="letter-version">{v.current.version}</code>. Only the date, business name and owner&apos;s name change for each client. Each letter is emailed to the owner (a short notice with a secure sign-in link; documents are never attached to email), posted to the client&apos;s Message Center with the PDF when they have a portal login, and filed in their Documents as “{v.current.documentTitle}”.
         </p>
         {!draft && (
-          <ActionForm action={prepareLettersAction} className="mt-4">
+          <ActionForm action={prepareLettersAction.bind(null, null)} className="mt-4">
             <Button type="submit" data-testid="prepare-letters">Prepare letters for all bookkeeping clients</Button>
+          </ActionForm>
+        )}
+      </Card>
+
+      <Card className="mb-5" title={<span className="flex items-center gap-2"><Send className="size-5 text-gold-600" aria-hidden /> {v.announcement.label}</span>}>
+        <p className="text-sm text-navy-800">
+          A one-time announcement to <strong>every active client</strong> (tax-only and bookkeeping) with an email address, sent <strong>once per email address</strong>. The email itself carries the whole letter, with the portal link; nothing is filed or posted to the portal. Version <code className="rounded bg-ivory-100 px-1.5 py-0.5 text-xs">{v.announcement.version}</code>. Preparing it sends nothing: you review the list and the letter first.
+        </p>
+        <ul className="mt-3 space-y-1 text-sm" data-testid="announcement-readiness">
+          <li>{v.activationReady ? <Badge tone="green">Ready</Badge> : <Badge tone="red">Paused</Badge>} “Already a client? Activate your portal” {v.activationReady ? "emails activation links." : "is paused: confirm email delivery in Settings → Client sign-in before sending, or clients can't activate."}</li>
+          <li>{v.rolloutAuthorized ? <Badge tone="green">On</Badge> : <Badge tone="amber">Off</Badge>} Client rollout authorized (needed to send; you turn it on above when ready).</li>
+        </ul>
+        {!draft && (
+          <ActionForm action={prepareLettersAction.bind(null, v.announcement.version)} className="mt-4">
+            <Button type="submit" data-testid="prepare-announcement">Prepare the announcement for my review</Button>
           </ActionForm>
         )}
       </Card>
@@ -140,15 +158,22 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
           }
         >
           <p className="mb-3 text-sm text-slate-700" data-testid="batch-summary">
-            {included.length} to send · {draft.letters.length - included.length} excluded · {noEmail} with no email (mail or hand deliver; they still get the portal copy and the filed copy). Letters will be dated {today}.
+            {isAnnouncement ? (
+              <>
+                {v.draftTemplate?.label}: {included.length - noEmail} email{included.length - noEmail === 1 ? "" : "s"} to send · {sameEmail} left out because they share an email address with another client (one email covers both) · {noEmail} with no email address on file · {draft.letters.length - included.length - sameEmail} otherwise excluded.
+                {needsOffice > 0 && <span className="mt-1 block text-amber-800" data-testid="needs-office">{needsOffice} address{needsOffice === 1 ? "" : "es"} belong{needsOffice === 1 ? "s" : ""} to more than one client record: when those clients use “Already a client? Activate your portal”, the request comes to the office for review instead of emailing a link (marked below).</span>}
+              </>
+            ) : (
+              <>{included.length} to send · {draft.letters.length - included.length} excluded · {noEmail} with no email (mail or hand deliver; they still get the portal copy and the filed copy). Letters will be dated {today}.</>
+            )}
           </p>
           {/* Phones: one card per client. */}
           <ul className="space-y-3 sm:hidden" data-testid="draft-letters-mobile">
             {draft.letters.map((l) => (
               <li key={l.id} className={`rounded-xl border border-ivory-200 p-3 text-sm ${l.excluded ? "bg-slate-50 text-slate-500" : "bg-white"}`}>
                 <Link href={`/owner/client-letters?client=${l.clientId}#client-record`} className="font-semibold text-navy-900 underline decoration-gold-500 underline-offset-4">{l.businessName}</Link>
-                <p className="mt-1">{l.ownerName === l.businessName ? <Badge tone="amber">No owner name on file</Badge> : l.ownerName} <span className="text-xs text-slate-500">· Dear {l.ownerFirstName},</span></p>
-                <p className="mt-1 [overflow-wrap:anywhere]">{l.email ?? <Badge tone="amber">No email: mail or hand deliver</Badge>}</p>
+                <p className="mt-1">{l.ownerName === l.businessName ? <Badge tone="amber">No owner name on file</Badge> : l.ownerName} <span className="text-xs text-slate-500">· {v.draftTemplate?.salutation ?? `Dear ${l.ownerFirstName},`}</span></p>
+                <p className="mt-1 [overflow-wrap:anywhere]">{l.email ?? <Badge tone="amber">{isAnnouncement ? "No email on file" : "No email: mail or hand deliver"}</Badge>}{l.email && v.sharedActivation.has(l.email) && <Badge tone="amber" className="ml-1">Activation goes to office review</Badge>}</p>
                 <p className="mt-1 text-xs text-slate-600">Portal: {v.hasPortal.has(l.clientId) ? "yes" : "no login yet"}</p>
                 {l.excluded && <p className="mt-1"><Badge tone="gray">Excluded{l.excludedReason ? `: ${l.excludedReason}` : ""}</Badge></p>}
                 <div className="mt-2 flex flex-wrap gap-2">
@@ -180,9 +205,9 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
                     </td>
                     <td className="px-3 py-2.5">
                       {l.ownerName === l.businessName ? <span data-testid="no-owner-name"><Badge tone="amber">No owner name on file</Badge></span> : l.ownerName}
-                      <span className="block text-xs text-slate-500">Dear {l.ownerFirstName},</span>
+                      <span className="block text-xs text-slate-500">{v.draftTemplate?.salutation ?? `Dear ${l.ownerFirstName},`}</span>
                     </td>
-                    <td className="px-3 py-2.5">{l.email ? <span className="[overflow-wrap:anywhere]">{l.email}</span> : <span data-testid="no-email"><Badge tone="amber">No email: mail or hand deliver</Badge></span>}</td>
+                    <td className="px-3 py-2.5">{l.email ? <span className="[overflow-wrap:anywhere]">{l.email}</span> : <span data-testid="no-email"><Badge tone="amber">{isAnnouncement ? "No email on file" : "No email: mail or hand deliver"}</Badge></span>}{l.email && v.sharedActivation.has(l.email) && <span className="mt-1 block" data-testid="shared-activation"><Badge tone="amber">Activation goes to office review</Badge></span>}</td>
                     <td className="px-3 py-2.5">{v.hasPortal.has(l.clientId) ? "Yes" : <span className="text-slate-500">No login yet</span>}</td>
                     <td className="px-3 py-2.5">
                       <div className="flex flex-wrap justify-end gap-2">
@@ -197,7 +222,7 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
               </tbody>
             </table>
           </div>
-          <ActionForm action={sendBatchAction.bind(null, draft.id)} className="mt-5 rounded-xl border border-gold-200 bg-ivory-50 p-4" confirm={`Send ${included.length} letter${included.length === 1 ? "" : "s"} now? Each owner is emailed, the letter is posted to their portal, and a copy is filed in their Documents. This can't be undone.`}>
+          <ActionForm action={sendBatchAction.bind(null, draft.id)} className="mt-5 rounded-xl border border-gold-200 bg-ivory-50 p-4" confirm={isAnnouncement ? `Send the announcement now? ${included.length - noEmail} email${included.length - noEmail === 1 ? "" : "s"} go out, one per address. This can't be undone.` : `Send ${included.length} letter${included.length === 1 ? "" : "s"} now? Each owner is emailed, the letter is posted to their portal, and a copy is filed in their Documents. This can't be undone.`}>
             <p className="flex items-center gap-2 font-semibold text-navy-900"><Send className="size-4 text-gold-600" aria-hidden /> Send {included.length} letter{included.length === 1 ? "" : "s"}</p>
             <div className="mt-2 flex flex-wrap items-end gap-3">
               <Field label={`Type ${SEND_CONFIRM_WORD} to confirm`} className="w-full sm:w-56">
@@ -216,7 +241,7 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
             <ul className="divide-y divide-navy-100 text-sm" data-testid="client-record">
               {v.clientRecord.map((l) => (
                 <li key={l.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                  <span><StatusBadge status={l.status} /> <span className="ml-1">{l.letterDate ? letterDateText(l.letterDate) : `prepared ${fmtDate(l.createdAt)}`}</span> · <code className="text-xs">{l.templateVersion}</code>{l.resendOfId && " · re-send"}{l.excluded && " · excluded"}</span>
+                  <span><StatusBadge status={l.status} version={l.templateVersion} /> <span className="ml-1">{l.letterDate ? letterDateText(l.letterDate) : `prepared ${fmtDate(l.createdAt)}`}</span> · <code className="text-xs">{l.templateVersion}</code>{l.resendOfId && " · re-send"}{l.excluded && " · excluded"}</span>
                   <a href={preview(l.id)} target="_blank" rel="noopener" className="font-semibold underline">{l.documentId ? "Filed copy" : "Preview"}</a>
                 </li>
               ))}
@@ -237,7 +262,7 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
               <Card key={b.id} title={`Sent ${b.sentAt ? fmtDateTime(b.sentAt) : ""}${b.sentById ? ` by ${v.nameOf.get(b.sentById) ?? "the owner"}` : ""}`}>
                 <p className="mb-3 flex flex-wrap gap-2 text-sm">
                   <code className="rounded bg-ivory-100 px-1.5 py-0.5 text-xs">{b.templateVersion}</code>
-                  {(["SENT", "EMAIL_FAILED", "NO_EMAIL", "MAILED_MANUALLY", "FAILED"] as LetterStatus[]).filter((s) => count(s)).map((s) => <span key={s}><Badge tone={TONE[s]}>{count(s)} {LETTER_STATUS[s]}</Badge></span>)}
+                  {(["SENT", "EMAIL_FAILED", "NO_EMAIL", "MAILED_MANUALLY", "FAILED"] as LetterStatus[]).filter((s) => count(s)).map((s) => <span key={s}><Badge tone={TONE[s]}>{count(s)} {statusLabel(s, b.templateVersion)}</Badge></span>)}
                   {b.letters.length - sent.length > 0 && <Badge tone="gray">{b.letters.length - sent.length} excluded</Badge>}
                 </p>
                 {/* Phones: one card per client. */}
@@ -245,7 +270,7 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
                   {b.letters.map((l) => (
                     <li key={l.id} className={`rounded-xl border border-ivory-200 p-3 text-sm ${l.excluded ? "bg-slate-50 text-slate-500" : "bg-white"}`}>
                       <Link href={`/owner/client-letters?client=${l.clientId}#client-record`} className="font-semibold text-navy-900 underline decoration-gold-500 underline-offset-4">{l.businessName}</Link>
-                      <p className="mt-1">{l.excluded ? <Badge tone="gray">Excluded</Badge> : <StatusBadge status={l.status} />}</p>
+                      <p className="mt-1">{l.excluded ? <Badge tone="gray">Excluded</Badge> : <StatusBadge status={l.status} version={l.templateVersion} />}</p>
                       {!l.excluded && (
                         <>
                           <div className="mt-1"><Flags l={l} superseded={v.resentIds.has(l.id)} /></div>
@@ -274,7 +299,7 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
                             <span className="block text-xs text-slate-500">{l.ownerName}{l.resendOfId ? " · re-send" : ""}</span>
                           </td>
                           <td className="px-3 py-2.5 align-top">
-                            {l.excluded ? <Badge tone="gray">Excluded</Badge> : <StatusBadge status={l.status} />}
+                            {l.excluded ? <Badge tone="gray">Excluded</Badge> : <StatusBadge status={l.status} version={l.templateVersion} />}
                             {!l.excluded && <span className="mt-1 block"><Flags l={l} superseded={v.resentIds.has(l.id)} /></span>}
                             {v.resentIds.has(l.id) && <span className="mt-1 block text-xs text-slate-500">Sent again later</span>}
                           </td>

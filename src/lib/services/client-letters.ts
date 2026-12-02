@@ -10,7 +10,7 @@ import { brandedEmailHtml, sendEmail } from "@/lib/email";
 import { appUrl } from "@/lib/integrations";
 import { normalizeEmail } from "@/lib/normalize";
 import { buildLetterPdf } from "@/lib/client-letters/pdf";
-import { CURRENT_LETTER, letterDateText, letterTemplate, officeDay, type LetterFields } from "@/lib/client-letters/templates";
+import { CLIENT_CONNECT_WELCOME_V1, CURRENT_LETTER, LETTER_TEMPLATES, letterDateText, letterTemplate, officeDay, type LetterFields, type LetterTemplate } from "@/lib/client-letters/templates";
 import { ValidationError } from "./clients";
 import { BOOKKEEPING_LIST_WHERE } from "./bookkeeping-clients";
 import { canSend } from "./comm-prefs";
@@ -58,6 +58,18 @@ export const LETTER_STATUS = {
   FAILED: "Not sent",
 } as const;
 export type LetterStatus = keyof typeof LETTER_STATUS;
+/** The same statuses for an announcement, which is only an email (nothing filed or posted). */
+export const ANNOUNCEMENT_STATUS: Record<LetterStatus, string> = {
+  ...LETTER_STATUS,
+  SENT: "Email accepted by email service",
+  EMAIL_FAILED: "Email not sent or bounced",
+  NO_EMAIL: "No email address on file",
+};
+/** The owner-facing label for a letter's status under its version. */
+export function statusLabel(status: string, version?: string | null) {
+  const s = (status in LETTER_STATUS ? status : "DRAFT") as LetterStatus;
+  return (version && LETTER_TEMPLATES[version]?.emailCarriesLetter ? ANNOUNCEMENT_STATUS : LETTER_STATUS)[s];
+}
 /** Statuses that mean this version already went out to the client (so a new batch leaves them out). */
 const ALREADY_SENT: LetterStatus[] = ["SENT", "EMAIL_FAILED", "NO_EMAIL", "MAILED_MANUALLY"];
 
@@ -130,13 +142,25 @@ export async function resolveRecipient(clientId: string): Promise<Recipient> {
   };
 }
 
-/** Every active client on the Bookkeeping list (the same rule as the staff /bookkeeping page). */
-export async function letterRecipients(): Promise<Recipient[]> {
-  const profiles = await prisma.bookkeepingProfile.findMany({ where: BOOKKEEPING_LIST_WHERE, select: { clientId: true }, orderBy: { client: { displayName: "asc" } } });
+/** Active clients that aren't archived or merged into another record (tax-only and bookkeeping alike). */
+export const ALL_ACTIVE_WHERE = { status: "ACTIVE", archivedAt: null, mergedIntoId: null } as const;
+
+/**
+ * BOOKKEEPING (the default): every active client on the Bookkeeping list (the same rule as the staff
+ * /bookkeeping page). ALL_ACTIVE: every active client.
+ */
+export async function letterRecipients(audience: "BOOKKEEPING" | "ALL_ACTIVE" = "BOOKKEEPING"): Promise<Recipient[]> {
+  const ids =
+    audience === "ALL_ACTIVE"
+      ? (await prisma.client.findMany({ where: ALL_ACTIVE_WHERE, select: { id: true } })).map((c) => c.id)
+      : (await prisma.bookkeepingProfile.findMany({ where: BOOKKEEPING_LIST_WHERE, select: { clientId: true } })).map((p) => p.clientId);
   const out: Recipient[] = [];
-  for (const p of profiles) out.push(await resolveRecipient(p.clientId));
+  for (const id of ids) out.push(await resolveRecipient(id));
   return out.sort((a, b) => a.businessName.localeCompare(b.businessName));
 }
+
+/** Excluded-reason prefix for a client whose email address is already covered by another letter in the batch. */
+export const SAME_EMAIL_REASON = "Same email address as";
 
 // --- Prepare and review -------------------------------------------------------------------------
 
@@ -145,28 +169,46 @@ export async function prepareLetterBatch(actor: Actor, opts: { version?: string 
   await assertOwner(actor);
   const t = opts.version ? letterTemplate(opts.version) : CURRENT_LETTER;
   if (await prisma.clientLetterBatch.count({ where: { status: { in: ["DRAFT", "SENDING"] } } })) throw new ValidationError("A batch is already prepared. Send it or discard it before preparing another.");
-  const recipients = await letterRecipients();
-  if (!recipients.length) throw new ValidationError("There are no active clients on the Bookkeeping list.");
+  const audience = t.audience ?? "BOOKKEEPING";
+  const recipients = await letterRecipients(audience);
+  if (!recipients.length) throw new ValidationError(audience === "ALL_ACTIVE" ? "There are no active clients." : "There are no active clients on the Bookkeeping list.");
   // Clients who already have this version are left out (never a duplicate by accident); Tabitha can include them.
   const already = await prisma.clientLetter.findMany({ where: { templateVersion: t.version, status: { in: ALREADY_SENT }, clientId: { in: recipients.map((r) => r.clientId) } }, select: { clientId: true, sentAt: true }, orderBy: { sentAt: "desc" } });
   const sentTo = new Map<string, Date | null>();
   for (const a of already) if (!sentTo.has(a.clientId)) sentTo.set(a.clientId, a.sentAt);
   const now = new Date();
+  // An announcement goes once to each email address: the first client (by name) with an address
+  // gets it; every other client with the same address is left out, naming who covers them.
+  const coveredBy = new Map<string, string>();
+  const firstFor = new Map<string, string>();
+  if (t.emailCarriesLetter) {
+    // Addresses this version already went to (in any earlier batch) are covered too.
+    const earlier = await prisma.clientLetter.findMany({ where: { templateVersion: t.version, status: { in: ALREADY_SENT }, email: { not: null } }, select: { email: true, businessName: true } });
+    for (const e of earlier) if (e.email && !firstFor.has(e.email)) firstFor.set(e.email, `${e.businessName} (already sent)`);
+    for (const r of recipients) {
+      if (!r.email || sentTo.has(r.clientId)) continue;
+      const first = firstFor.get(r.email);
+      if (first) coveredBy.set(r.clientId, first);
+      else firstFor.set(r.email, r.businessName);
+    }
+  }
   const batch = await prisma.$transaction(async (tx) => {
     const b = await tx.clientLetterBatch.create({ data: { templateVersion: t.version, preparedById: actor.id } });
     await tx.clientLetter.createMany({
       data: recipients.map((r) => {
         const prior = sentTo.has(r.clientId);
+        const shared = coveredBy.get(r.clientId);
+        const reason = prior ? `Already sent${sentTo.get(r.clientId) ? ` ${letterDateText(officeDay(sentTo.get(r.clientId)!))}` : ""}` : shared ? `${SAME_EMAIL_REASON} ${shared}: one email covers both` : null;
         return {
           batchId: b.id, clientId: r.clientId, templateVersion: t.version, businessName: r.businessName, ownerName: r.ownerName, ownerFirstName: r.ownerFirstName,
           email: r.email, portalUserId: r.portalUserId,
-          excluded: prior, excludedReason: prior ? `Already sent${sentTo.get(r.clientId) ? ` ${letterDateText(officeDay(sentTo.get(r.clientId)!))}` : ""}` : null, excludedAt: prior ? now : null, excludedById: prior ? actor.id : null,
+          excluded: !!reason, excludedReason: reason, excludedAt: reason ? now : null, excludedById: reason ? actor.id : null,
         };
       }),
     });
     return b;
   });
-  await ownerAudit(actor.id, "client_letters.prepared", "ClientLetterBatch", batch.id, { version: t.version, letters: recipients.length, noEmail: recipients.filter((r) => !r.email).length, alreadySent: sentTo.size });
+  await ownerAudit(actor.id, "client_letters.prepared", "ClientLetterBatch", batch.id, { version: t.version, audience, letters: recipients.length, noEmail: recipients.filter((r) => !r.email).length, alreadySent: sentTo.size, sameEmail: coveredBy.size });
   return batch;
 }
 
@@ -209,8 +251,9 @@ const fieldsOf = (l: Pick<ClientLetter, "businessName" | "ownerName" | "ownerFir
   ownerFirstName: l.ownerFirstName,
 });
 
-export function letterFileName(l: Pick<ClientLetter, "businessName">) {
-  return `Client letter - Bookkeeping portal and Coetha - ${l.businessName}`.replace(/[^\w.\- ()]/g, "_").slice(0, 140) + ".pdf";
+export function letterFileName(l: Pick<ClientLetter, "businessName" | "templateVersion">) {
+  const what = letterTemplate(l.templateVersion).emailCarriesLetter ? "Client Connect welcome" : "Bookkeeping portal and Coetha";
+  return `Client letter - ${what} - ${l.businessName}`.replace(/[^\w.\- ()]/g, "_").slice(0, 140) + ".pdf";
 }
 
 /** The PDF for the owner's Preview: the filed copy once sent, else the letter as it will go out today. */
@@ -228,8 +271,28 @@ export async function letterPdf(actor: Actor, letterId: string): Promise<{ bytes
 
 // --- Sending ------------------------------------------------------------------------------------
 
+/** An announcement's email: the whole letter, with a button to the portal. */
+export function announcementEmail(t: LetterTemplate) {
+  const paragraphs: string[] = [t.salutation ?? "Dear Valued Client,"];
+  for (const b of t.blocks) {
+    if ("bullets" in b) paragraphs.push(b.lead, ...b.bullets.map((x) => `\u2022 ${x}`));
+    else paragraphs.push(b.lead ? `${b.lead} ${b.text}` : b.text);
+  }
+  paragraphs.push(t.closing, [t.signature, ...(t.signatureLines ?? [])].join("\n"));
+  const url = PORTAL_URL;
+  return {
+    subject: t.email.subject,
+    text: `${paragraphs.join("\n\n")}\n`,
+    html: brandedEmailHtml({ heading: t.email.heading, paragraphs, button: { label: "Go to Client Connect", url } }),
+  };
+}
+
+/** The portal address printed in announcements (the official address, whatever host the app runs on). */
+export const PORTAL_URL = "https://client.tturnerassociates.com";
+
 function emailBody(l: Pick<ClientLetter, "ownerFirstName" | "templateVersion">, hasPortal: boolean) {
   const t = letterTemplate(l.templateVersion);
+  if (t.emailCarriesLetter) return announcementEmail(t);
   const where = hasPortal ? "It's in your client portal, in your Message Center and your Documents." : "It's saved in your client portal's Documents. If you haven't set up your portal account yet, use “Already a client? Activate your portal” on the sign-in page, or call us and we'll help.";
   const paragraphs = [
     `Dear ${l.ownerFirstName},`,
@@ -261,7 +324,8 @@ async function deliver(actor: Actor, letterId: string, now = new Date()): Promis
   let messageId: string | null = null;
   let filedAt: Date | null = null;
   let portalPostedAt: Date | null = null;
-  try {
+  // An announcement is the email itself: nothing is filed or posted.
+  if (!t.emailCarriesLetter) try {
     const bytes = await buildLetterPdf(t, fieldsOf({ ...l, letterDate: day }, day), { letterId: l.id });
     const doc = await staffUploadDocument(actor, {
       clientId: l.clientId, category: "OTHER", title: t.documentTitle, year: day.getUTCFullYear(), month: day.getUTCMonth() + 1,
@@ -285,7 +349,19 @@ async function deliver(actor: Actor, letterId: string, now = new Date()): Promis
     await audit(prisma, { actorId: actor.id, action: "client_letter.failed", entityType: "ClientLetter", entityId: l.id, clientId: l.clientId, details: { detail: detail.slice(0, 200), documentId } });
     return "FAILED";
   }
+  return sendLetterEmail(actor, l, r, t, day, now, { documentId, messageId, filedAt, portalPostedAt });
+}
 
+async function sendLetterEmail(
+  actor: Actor,
+  l: ClientLetter,
+  r: Recipient,
+  t: LetterTemplate,
+  day: Date,
+  now: Date,
+  done: { documentId: string | null; messageId: string | null; filedAt: Date | null; portalPostedAt: Date | null },
+): Promise<LetterStatus> {
+  const { documentId, messageId, filedAt, portalPostedAt } = done;
   let status: LetterStatus;
   let emailError: string | null = null;
   let emailProviderId: string | null = null;
@@ -466,7 +542,7 @@ export const FLAG_LABEL: Record<LetterFlag, string> = {
   NOT_VIEWED: `Not viewed after ${NOT_VIEWED_DAYS} days`,
 };
 
-type FactsInput = Pick<ClientLetter, "status" | "excluded" | "sentAt" | "documentId" | "messageId" | "filedAt" | "portalPostedAt" | "emailedAt" | "emailDeliveredAt" | "emailBouncedAt" | "emailComplainedAt" | "followUpFlaggedAt" | "followUpClearedAt" | "firstViewedAt" | "acknowledgedAt" | "mailedOn">;
+type FactsInput = Pick<ClientLetter, "status" | "excluded" | "sentAt" | "documentId" | "messageId" | "filedAt" | "portalPostedAt" | "emailedAt" | "emailDeliveredAt" | "emailBouncedAt" | "emailComplainedAt" | "followUpFlaggedAt" | "followUpClearedAt" | "firstViewedAt" | "acknowledgedAt" | "mailedOn"> & Partial<Pick<ClientLetter, "templateVersion">>;
 
 /** Each step with its date (null = hasn't happened / not reported), the email state, and the flags. */
 export function letterFacts(l: FactsInput, opts: { now?: Date; superseded?: boolean } = {}) {
@@ -484,7 +560,9 @@ export function letterFacts(l: FactsInput, opts: { now?: Date; superseded?: bool
     else if (l.status === "EMAIL_FAILED") flags.push("EMAIL_NOT_SENT");
     if (l.emailComplainedAt && open) flags.push("EMAIL_COMPLAINT");
   }
-  if (live && l.sentAt && !l.firstViewedAt && !l.acknowledgedAt && l.status !== "MAILED_MANUALLY" && now.getTime() - l.sentAt.getTime() > NOT_VIEWED_DAYS * 86_400_000) flags.push("NOT_VIEWED");
+  // An announcement is the email itself (no portal copy to open), so "not opened" doesn't apply.
+  const announcement = !!(l.templateVersion && LETTER_TEMPLATES[l.templateVersion]?.emailCarriesLetter);
+  if (live && !announcement && l.sentAt && !l.firstViewedAt && !l.acknowledgedAt && l.status !== "MAILED_MANUALLY" && now.getTime() - l.sentAt.getTime() > NOT_VIEWED_DAYS * 86_400_000) flags.push("NOT_VIEWED");
   return { filedAt, portalPostedAt, email, emailAcceptedAt: l.emailedAt, emailDeliveredAt: l.emailDeliveredAt, emailBouncedAt: l.emailBouncedAt, emailComplainedAt: l.emailComplainedAt, firstViewedAt: l.firstViewedAt, acknowledgedAt: l.acknowledgedAt, mailedOn: l.mailedOn, flags };
 }
 
@@ -512,12 +590,32 @@ export async function clientLettersView(actor: Actor, opts: { clientId?: string 
     .filter((b) => b.status === "SENT")
     .flatMap((b) => b.letters.map((l) => ({ l, facts: letterFacts(l, { now, superseded: resentIds.has(l.id) }) })))
     .filter((x) => x.facts.flags.length);
+  const draft = batches.find((b) => b.status === "DRAFT" || b.status === "SENDING") ?? null;
+  // Addresses on more than one client record: "Already a client? Activate your portal" can't tell
+  // those records apart, so the request goes to the office's review instead of emailing a link.
+  const { selfServiceAvailable } = await import("./client-signup");
+  const sharedActivation = new Set<string>();
+  if (draft) {
+    const emails = [...new Set(draft.letters.map((l) => l.email).filter((e): e is string => !!e))];
+    const [onClients, onContacts] = await Promise.all([
+      prisma.client.findMany({ where: { emailNormalized: { in: emails }, archivedAt: null }, select: { id: true, emailNormalized: true } }),
+      prisma.contact.findMany({ where: { emailNormalized: { in: emails }, client: { archivedAt: null } }, select: { clientId: true, emailNormalized: true } }),
+    ]);
+    const records = new Map<string, Set<string>>();
+    for (const c of onClients) if (c.emailNormalized) records.set(c.emailNormalized, (records.get(c.emailNormalized) ?? new Set()).add(c.id));
+    for (const c of onContacts) if (c.emailNormalized) records.set(c.emailNormalized, (records.get(c.emailNormalized) ?? new Set()).add(c.clientId));
+    for (const [e, ids] of records) if (ids.size > 1) sharedActivation.add(e);
+  }
   return {
     rolloutAuthorized: await clientRolloutAuthorized(),
+    announcement: CLIENT_CONNECT_WELCOME_V1,
+    draftTemplate: draft ? letterTemplate(draft.templateVersion) : null,
+    activationReady: await selfServiceAvailable(),
+    sharedActivation,
     resentIds,
     flagged,
     current: CURRENT_LETTER,
-    draft: batches.find((b) => b.status === "DRAFT" || b.status === "SENDING") ?? null,
+    draft,
     history: batches.filter((b) => b.status === "SENT"),
     hasPortal,
     nameOf,

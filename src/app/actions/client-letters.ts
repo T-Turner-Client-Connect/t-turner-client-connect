@@ -8,12 +8,12 @@ import { discardLetterBatch, LETTER_STATUS, markLetterMailed, prepareLetterBatch
 // Every service call re-checks that this is the owner herself (assertOwner).
 const refresh = () => revalidatePath("/owner/client-letters");
 
-export async function prepareLettersAction(_prev: ActionState): Promise<ActionState> {
+export async function prepareLettersAction(version: string | null, _prev: ActionState): Promise<ActionState> {
   const actor = await requireUser();
   return run(async () => {
-    await prepareLetterBatch(actor);
+    await prepareLetterBatch(actor, version ? { version } : {});
     refresh();
-    return "Letters prepared. Review them, preview any letter, exclude anyone who shouldn't get it, then send.";
+    return "Prepared for your review. Nothing has been sent. Review the list, preview the letter, exclude anyone who shouldn't get it, then send.";
   });
 }
 
@@ -41,7 +41,7 @@ export async function sendBatchAction(batchId: string, _prev: ActionState, fd: F
     const counts = await sendLetterBatch(actor, batchId, str(fd, "confirm"));
     refresh();
     const parts = Object.entries(counts).map(([k, n]) => `${n} ${LETTER_STATUS[k as keyof typeof LETTER_STATUS] ?? k}`);
-    return `Batch sent: ${parts.join(" · ") || "no letters"}. Every letter was filed in the client's Documents.`;
+    return `Batch sent: ${parts.join(" · ") || "no letters"}.`;
   });
 }
 
@@ -50,7 +50,7 @@ export async function resendLetterAction(letterId: string, _prev: ActionState, f
   return run(async () => {
     const r = await resendLetter(actor, letterId, str(fd, "confirm"));
     refresh();
-    return `Sent again (${LETTER_STATUS[r.status]}). A new copy was filed in the client's Documents.`;
+    return `Sent again (${LETTER_STATUS[r.status]}).`;
   });
 }
 

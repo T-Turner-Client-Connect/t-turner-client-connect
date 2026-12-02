@@ -110,10 +110,12 @@ export async function buildLetterPdf(t: LetterTemplate, f: LetterFields, meta: {
 
   newPage();
   paragraph([{ text: f.date, font }], { after: 10 });
-  paragraph([{ text: f.businessName, font }], { after: 0 });
-  paragraph([{ text: `Attn: ${f.ownerName}`, font }], { after: 12 });
+  if (!t.salutation) {
+    paragraph([{ text: f.businessName, font }], { after: 0 });
+    paragraph([{ text: `Attn: ${f.ownerName}`, font }], { after: 12 });
+  }
   paragraph([{ text: t.reLine, font: bold, color: NAVY }], { after: 10 });
-  paragraph([{ text: `Dear ${f.ownerFirstName},`, font }]);
+  paragraph([{ text: t.salutation ?? `Dear ${f.ownerFirstName},`, font }]);
   for (const b of t.blocks) {
     if ("bullets" in b) {
       ensure(LEAD * 3);
@@ -127,6 +129,7 @@ export async function buildLetterPdf(t: LetterTemplate, f: LetterFields, meta: {
   gap(3);
   paragraph([{ text: t.closing, font }], { after: 16 });
   paragraph([{ text: t.signature, font: bold, color: NAVY }], { after: 0 });
+  for (const line of t.signatureLines ?? []) paragraph([{ text: line, font }], { after: 0 });
 
   pages.forEach((p, i) => {
     p.drawLine({ start: { x: M, y: 52 }, end: { x: W - M, y: 52 }, thickness: 0.6, color: GOLD });
