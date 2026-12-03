@@ -91,11 +91,43 @@ async function assignGl(clientId: string, type: RegistryType, gl: string | null 
 }
 
 /**
- * Gives a registered account its General Ledger account when it has none (for example, it was
- * registered before the books were set up). An unused GL account of the right kind that belongs to
- * no other registered account is used first (e.g. the standard "1000 Business Checking"); otherwise
- * a new one is created. Returns the GL account id, or null when the books aren't set up or the
- * account type has no GL account (merchant, other).
+ * Which existing GL account is this registered account's? Evidence first, never a guess:
+ *   - its ending (last 4) is on the GL account (its last4 field or its name), and the bank on the GL
+ *     account, if any, is the same bank: that GL account, even if it already holds transactions
+ *     (it IS this account's history; a new one would split it in two);
+ *   - otherwise, when this is the business's only registered account of its kind and the business has
+ *     exactly one unlinked GL account of that kind that names no other bank or ending: that one.
+ * Two or more GL accounts fitting equally is AMBIGUOUS: nothing is linked or created.
+ */
+export async function findGlMatch(clientId: string, registryId: string): Promise<{ kind: "MATCH"; id: string; why: string } | { kind: "AMBIGUOUS"; why: string } | { kind: "NONE" }> {
+  const r = await prisma.bookkeepingAccount.findFirstOrThrow({ where: { id: registryId, clientId } });
+  const def = REGISTRY_TYPES[r.accountType as RegistryType];
+  if (!def?.gl) return { kind: "NONE" };
+  const { sameBank, sameEnding } = await import("./bank-reference");
+  const pool = await prisma.ledgerAccount.findMany({ where: { clientId, subtype: def.gl, active: true, registryAccount: null }, orderBy: { code: "asc" } });
+  const endingOf = (a: { last4: string | null; name: string }) => a.last4 || /(?:••|\*|x|#|ending\s*|acct\.?\s*)(\d{2,6})\b/i.exec(a.name)?.[1] || /\b(\d{4})\s*$/.exec(a.name)?.[1] || null;
+  const bankFits = (a: { institution: string | null; name: string }) => !a.institution || sameBank(a.institution, r.institution);
+  if (r.last4) {
+    const hits = pool.filter((a) => sameEnding(endingOf(a), r.last4) && bankFits(a));
+    if (hits.length === 1) return { kind: "MATCH", id: hits[0].id, why: `GL ${hits[0].code} ${hits[0].name} carries the same ending (••${r.last4})` };
+    if (hits.length > 1) return { kind: "AMBIGUOUS", why: `${hits.length} GL accounts carry the ending ••${r.last4}: ${hits.map((h) => h.code).join(", ")}` };
+  }
+  // No ending to go by: only when there is no doubt which account it is.
+  // Checking and savings share one kind of GL account (bank): both count.
+  const kinds = Object.entries(REGISTRY_TYPES).filter(([, d]) => d.gl === def.gl).map(([k]) => k);
+  const sameKind = await prisma.bookkeepingAccount.count({ where: { clientId, active: true, parentAccountId: null, accountType: { in: kinds } } });
+  const plain = pool.filter((a) => !endingOf(a) && bankFits(a));
+  if (sameKind === 1 && plain.length === 1) return { kind: "MATCH", id: plain[0].id, why: `GL ${plain[0].code} ${plain[0].name} is the business's only ${def.label.toLowerCase()} GL account, and this is its only registered ${def.label.toLowerCase()}` };
+  if (plain.length > 1 && sameKind === 1) return { kind: "AMBIGUOUS", why: `${plain.length} ${def.label.toLowerCase()} GL accounts could be it: ${plain.map((h) => h.code).join(", ")}` };
+  return { kind: "NONE" };
+}
+
+/**
+ * Gives a registered account its General Ledger account when it has none: the GL account that is
+ * already its (findGlMatch, even one that holds history), else a new one. A generic GL account
+ * (e.g. the standard "1000 Business Checking") is taken only when it can't be another account's.
+ * When two GL accounts could equally be it, nothing is linked or created (returns null).
+ * Returns null too when the books aren't set up or the account type has no GL account.
  */
 export async function ensureGlLink(clientId: string, registryId: string, actorId: string | null = null): Promise<string | null> {
   const r = await prisma.bookkeepingAccount.findFirst({ where: { id: registryId, clientId } });
@@ -105,17 +137,57 @@ export async function ensureGlLink(clientId: string, registryId: string, actorId
   const def = REGISTRY_TYPES[r.accountType as RegistryType];
   if (!def?.gl) return null;
   if (!(await prisma.ledgerBook.count({ where: { clientId } }))) return null;
-  const candidates = await prisma.ledgerAccount.findMany({ where: { clientId, subtype: def.gl, active: true, registryAccount: null }, orderBy: { code: "asc" } });
-  let glId: string | null = null;
-  for (const c of candidates) {
-    const used = (await prisma.journalLine.count({ where: { accountId: c.id } })) + (await prisma.bankTransaction.count({ where: { accountId: c.id } }));
-    if (!used) { glId = c.id; break; }
+  const m = await findGlMatch(clientId, r.id);
+  if (m.kind === "AMBIGUOUS") return null;
+  let glId: string | null = m.kind === "MATCH" ? m.id : null;
+  let reason = m.kind === "MATCH" ? m.why : "";
+  if (!glId) {
+    glId = await assignGl(clientId, r.accountType as RegistryType, "NEW", registryLabel(r), r.institution, r.last4);
+    reason = "no GL account of its own existed: a new one was created";
   }
-  if (!glId) glId = await assignGl(clientId, r.accountType as RegistryType, "NEW", registryLabel(r), r.institution, r.last4);
   if (!glId) return null;
   await prisma.bookkeepingAccount.update({ where: { id: r.id }, data: { ledgerAccountId: glId } });
-  await audit(prisma, { actorId, action: "banking.account_gl_linked", entityType: "BookkeepingAccount", entityId: r.id, clientId, details: { ledgerAccountId: glId, reason: "registered account had no GL account" } });
+  await audit(prisma, { actorId, action: "banking.account_gl_linked", entityType: "BookkeepingAccount", entityId: r.id, clientId, details: { ledgerAccountId: glId, reason } });
   return glId;
+}
+
+export type GlMatchOutcome = "ALREADY" | "LINKED_EXISTING" | "CREATED" | "AMBIGUOUS" | "NOT_VERIFIED" | "IN_QUESTION" | "NO_BOOKS";
+
+/**
+ * Coetha, across every bookkeeping client (or one): every registered bank, card, line-of-credit and
+ * loan account without a GL account gets its existing GL account (by evidence), or a new one, but
+ * only when the account is verified (its statement, or its own bank through Plaid with the same
+ * ending). An account in question, or one that could be either of two GL accounts, is reported and
+ * left alone. Transactions and reconciliations aren't touched; only the link is added.
+ */
+export async function matchGlAccounts(actor: Actor | null, opts: { clientId?: string } = {}) {
+  const rows = await prisma.bookkeepingAccount.findMany({
+    where: { ledgerAccountId: null, parentAccountId: null, active: true, ...(opts.clientId ? { clientId: opts.clientId } : {}), client: { archivedAt: null, bookkeepingProfile: { is: { active: true } } } },
+    include: { client: { select: { displayName: true, businessName: true } } },
+    orderBy: { createdAt: "asc" },
+  });
+  const out: { clientId: string; client: string; account: string; outcome: GlMatchOutcome; detail: string }[] = [];
+  for (const r of rows) {
+    const def = REGISTRY_TYPES[r.accountType as RegistryType];
+    if (!def?.gl) continue;
+    const label = registryLabel(r);
+    const client = r.client.businessName || r.client.displayName;
+    const push = (outcome: GlMatchOutcome, detail: string) => out.push({ clientId: r.clientId, client, account: label, outcome, detail });
+    if (!(await prisma.ledgerBook.count({ where: { clientId: r.clientId } }))) { push("NO_BOOKS", "The books aren't set up yet."); continue; }
+    if (r.ownershipStatus === "IN_QUESTION") { push("IN_QUESTION", r.ownershipNote ?? "Whose account it is is in question."); continue; }
+    const bankConfirmed = r.last4 ? await prisma.bankConnectionAccount.count({ where: { mask: { endsWith: r.last4.slice(-4) }, connection: { clientId: r.clientId, status: { not: "DISCONNECTED" } } } }) : 0;
+    if (r.ownershipStatus !== "VERIFIED" && !bankConfirmed) { push("NOT_VERIFIED", "Not verified yet: no statement on file shows it, and it isn't connected through Plaid."); continue; }
+    const m = await findGlMatch(r.clientId, r.id);
+    if (m.kind === "AMBIGUOUS") { push("AMBIGUOUS", m.why); continue; }
+    const before = await prisma.ledgerAccount.count({ where: { clientId: r.clientId } });
+    const gl = await ensureGlLink(r.clientId, r.id, actor?.id ?? null);
+    if (!gl) { push("AMBIGUOUS", "No GL account could be chosen without guessing."); continue; }
+    const created = (await prisma.ledgerAccount.count({ where: { clientId: r.clientId } })) > before;
+    const a = await prisma.ledgerAccount.findUniqueOrThrow({ where: { id: gl }, select: { code: true, name: true } });
+    push(created ? "CREATED" : "LINKED_EXISTING", `${created ? "Created" : "Linked to"} GL ${a.code} ${a.name}`);
+  }
+  if (out.length) await audit(prisma, { actorId: actor?.id ?? null, action: "banking.gl_matching_ran", entityType: "Client", entityId: opts.clientId ?? "all", clientId: opts.clientId ?? null, details: Object.fromEntries((["LINKED_EXISTING", "CREATED", "AMBIGUOUS", "NOT_VERIFIED", "IN_QUESTION", "NO_BOOKS"] as const).map((k) => [k, out.filter((o) => o.outcome === k).length])) });
+  return out;
 }
 
 /** Links every registered account that has no GL account yet (run when the books are set up). */
@@ -272,17 +344,39 @@ export async function monitorConnectionAccount(actor: Actor, clientId: string, c
     if (!r) throw new ValidationError("Choose one of this business's registered accounts.");
     ledgerAccountId = r.parentAccount?.ledgerAccountId ?? r.ledgerAccountId;
     regId = r.id;
+    if (!ledgerAccountId && !r.parentAccountId) {
+      // Coetha links its GL account here: the client's own bank, through Plaid, shows this account
+      // with the same ending (or its statement already verified it). Never for an account in question.
+      if (r.ownershipStatus === "IN_QUESTION") throw new ValidationError(`Whose account ${registryLabel(r)} is, is in question${r.ownershipNote ? `: ${r.ownershipNote}` : ""}. Resolve that before it is connected.`);
+      const sameEnding = !!(r.last4 && ca.mask && r.last4.slice(-4) === ca.mask.slice(-4));
+      if (r.ownershipStatus !== "VERIFIED" && !sameEnding) throw new ValidationError(`${registryLabel(r)} isn't verified, and the bank shows a different ending (••${ca.mask ?? "?"}). Choose the matching registered account, or "New account".`);
+      ledgerAccountId = await ensureGlLink(clientId, r.id, actor.id);
+      if (!ledgerAccountId) throw new ValidationError(`Two GL accounts could be ${registryLabel(r)}'s, so none was chosen. Assign it on Manage Accounts.`);
+    }
     if (!ledgerAccountId) throw new ValidationError("Assign a GL account to that registered account first.");
   }
   if (ledgerAccountId && !feedsShared(ca)) {
     const taken = await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId, NOT: { id: ca.id }, OR: [{ sharedWithId: null }, { sharedStatus: "SEPARATE" }] } });
     if (taken) throw new ValidationError("That account already receives another bank account's transactions.");
   }
+  const newlyFed = !!ledgerAccountId && ledgerAccountId !== ca.ledgerAccountId;
   await prisma.bankConnectionAccount.update({ where: { id: ca.id }, data: { ledgerAccountId } });
+  // Retrieval skips an account until it feeds a GL account, but the place it reached moves on; so
+  // when an account starts feeding the books, the connection's history is retrieved again from the
+  // start. Rows already stored (same Plaid transaction) or imported from statements aren't added twice.
+  if (newlyFed) {
+    await prisma.bankConnection.update({ where: { id: ca.connectionId }, data: { cursor: null } });
+    await audit(prisma, { actorId: actor.id, action: "banking.history_reretrieval", entityType: "BankConnection", entityId: ca.connectionId, clientId, details: { reason: "an account started feeding the books", connectionAccountId: ca.id } });
+  }
   // Detected employee cards follow their primary card into the same liability account.
   await prisma.bankConnectionAccount.updateMany({ where: { sharedWithId: ca.id, sharedStatus: { in: ["SUGGESTED", "CONFIRMED"] } }, data: { ledgerAccountId } });
   if (regId) await prisma.bookkeepingAccount.update({ where: { id: regId }, data: { accessStatus: "OFFICIAL_CONNECTION", accessMethod: "OFFICIAL_CONNECTION", monitored: true } });
   await audit(prisma, { actorId: actor.id, action: ledgerAccountId ? "banking.account_monitored" : "banking.account_unmonitored", entityType: "BankConnectionAccount", entityId: ca.id, clientId, details: { registryId: regId, ledgerAccountId } });
+  // Retrieve right away (the same retrieval as the Retrieve button); a failure is recorded and retried later.
+  if (newlyFed) {
+    const { syncConnection } = await import("./banking");
+    await syncConnection(ca.connectionId, "MANUAL", actor).catch(() => undefined);
+  }
 }
 
 // --- Registry view -------------------------------------------------------------------------------
@@ -533,4 +627,101 @@ export function isCardPaymentReceived(description: string, amountCents: number) 
 export async function cardRefs(clientId: string): Promise<CardRef[]> {
   const rows = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, accountType: { in: ["CREDIT_CARD", "LINE_OF_CREDIT", "LOAN"] }, ledgerAccountId: { not: null } }, select: { ledgerAccountId: true, institution: true, nickname: true, last4: true, accountType: true } });
   return rows.map((r) => ({ ...r, ledgerAccountId: r.ledgerAccountId! }));
+}
+
+// --- Duplicate GL accounts (audit of earlier links) --------------------------------------------------
+
+const FEED_KINDS = ["BANK", "CREDIT_CARD", "LINE_OF_CREDIT", "LOAN"];
+
+/**
+ * Everything that records activity on a GL account, found from the database itself (every table
+ * with a foreign key to LedgerAccount), except the two links that only point an account at it.
+ */
+async function glActivity(ledgerAccountId: string) {
+  const refs = await prisma.$queryRaw<{ tbl: string; col: string }[]>`
+    SELECT c.conrelid::regclass::text AS tbl, a.attname AS col
+    FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+    WHERE c.contype = 'f' AND c.confrelid = '"LedgerAccount"'::regclass`;
+  let n = 0;
+  const what: string[] = [];
+  for (const r of refs) {
+    const tbl = r.tbl.replace(/^"|"$/g, "");
+    if ((tbl === "BookkeepingAccount" || tbl === "BankConnectionAccount") && r.col === "ledgerAccountId") continue;
+    if (tbl === "LedgerAccount") continue;
+    // Identifiers come from the database catalog; the id is a bound parameter.
+    const rows = await prisma.$queryRawUnsafe<{ n: bigint }[]>(`SELECT count(*)::bigint AS n FROM "${tbl}" WHERE "${r.col}" = $1`, ledgerAccountId);
+    const k = Number(rows[0]?.n ?? 0);
+    if (k) { n += k; what.push(`${k} ${tbl.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()} row${k === 1 ? "" : "s"}`); }
+  }
+  return { n, what };
+}
+
+export type GlDuplicateFinding = {
+  clientId: string;
+  client: string;
+  account: string;
+  registryId: string;
+  linkedTo: { id: string; code: string; name: string; activity: string[] };
+  history: { id: string; code: string; name: string; activity: string[] };
+  fixable: boolean;
+  why: string;
+};
+
+/**
+ * Registered accounts linked to one GL account while ANOTHER GL account carries the same ending at the
+ * same bank and belongs to no registered account: most likely a duplicate the earlier linker made
+ * (it skipped GL accounts with history). Read-only. Never matched on a generic number or name alone.
+ */
+export async function glDuplicateFindings(opts: { clientId?: string } = {}): Promise<GlDuplicateFinding[]> {
+  const { sameBank, sameEnding } = await import("./bank-reference");
+  const regs = await prisma.bookkeepingAccount.findMany({
+    where: { ledgerAccountId: { not: null }, parentAccountId: null, active: true, last4: { not: null }, ...(opts.clientId ? { clientId: opts.clientId } : {}), client: { archivedAt: null, bookkeepingProfile: { is: { active: true } } } },
+    include: { ledgerAccount: true, client: { select: { displayName: true, businessName: true } } },
+  });
+  const out: GlDuplicateFinding[] = [];
+  for (const r of regs) {
+    const linked = r.ledgerAccount!;
+    const others = await prisma.ledgerAccount.findMany({ where: { clientId: r.clientId, id: { not: linked.id }, subtype: linked.subtype ?? undefined, active: true, registryAccount: null } });
+    const endingOf = (a: { last4: string | null; name: string }) => a.last4 || /(?:••|\*|x|#|ending\s*|acct\.?\s*)(\d{2,6})\b/i.exec(a.name)?.[1] || /\b(\d{4})\s*$/.exec(a.name)?.[1] || null;
+    const twins = others.filter((a) => FEED_KINDS.includes(a.subtype ?? "") && sameEnding(endingOf(a), r.last4) && (!a.institution || sameBank(a.institution, r.institution)));
+    if (twins.length !== 1) continue;
+    const hist = twins[0];
+    const [la, ha] = await Promise.all([glActivity(linked.id), glActivity(hist.id)]);
+    // An unlinked GL account with no activity holds no history to recover (e.g. an empty duplicate
+    // already set aside): nothing to correct or decide.
+    if (ha.n === 0) continue;
+    const bankConfirmed = !!(await prisma.bankConnectionAccount.count({ where: { mask: { endsWith: r.last4!.slice(-4) }, connection: { clientId: r.clientId, status: { not: "DISCONNECTED" } } } }));
+    const verified = r.ownershipStatus === "VERIFIED" || (bankConfirmed && r.ownershipStatus !== "IN_QUESTION");
+    const fixable = verified && la.n === 0;
+    const why = !verified
+      ? "The account isn't verified (statement or the client's own bank through Plaid), so the link isn't changed."
+      : la.n > 0
+        ? `Both GL accounts hold activity; moving it would change the books. Proposed: move ${linked.code}'s ${la.what.join(", ")} to ${hist.code} with documented reclassifying entries (or keep both and mark ${linked.code} as this account's from a cut-off date), for your decision.`
+        : `${linked.code} has no activity; ${hist.code} carries the same ending at the same bank and holds the account's history.`;
+    out.push({ clientId: r.clientId, client: r.client.businessName || r.client.displayName, account: registryLabel(r), registryId: r.id, linkedTo: { id: linked.id, code: linked.code, name: linked.name, activity: la.what }, history: { id: hist.id, code: hist.code, name: hist.name, activity: ha.what }, fixable, why });
+  }
+  return out;
+}
+
+/**
+ * Corrects the findings that are safe: the registered account (and its bank feed) points back to the
+ * GL account that holds its history. The empty duplicate stays (nothing deleted or deactivated) and
+ * is listed; its feed's history is retrieved again into the right account without doubling rows.
+ */
+export async function fixGlDuplicates(actor: Actor | null, opts: { clientId?: string } = {}) {
+  const findings = await glDuplicateFindings(opts);
+  const fixed: GlDuplicateFinding[] = [];
+  for (const f of findings.filter((x) => x.fixable)) {
+    const feeds = await prisma.bankConnectionAccount.findMany({ where: { ledgerAccountId: f.linkedTo.id }, select: { id: true, connectionId: true } });
+    await prisma.$transaction(async (tx) => {
+      await tx.bookkeepingAccount.update({ where: { id: f.registryId }, data: { ledgerAccountId: f.history.id } });
+      for (const c of feeds) {
+        await tx.bankConnectionAccount.update({ where: { id: c.id }, data: { ledgerAccountId: f.history.id } });
+        await tx.bankConnection.update({ where: { id: c.connectionId }, data: { cursor: null } });
+      }
+    });
+    await audit(prisma, { actorId: actor?.id ?? null, action: "banking.gl_duplicate_corrected", entityType: "BookkeepingAccount", entityId: f.registryId, clientId: f.clientId, details: { account: f.account, from: `${f.linkedTo.code} ${f.linkedTo.name}`, to: `${f.history.code} ${f.history.name}`, emptyDuplicateLeftInPlace: f.linkedTo.id, feedsMoved: feeds.length } });
+    fixed.push(f);
+  }
+  return { fixed, proposals: findings.filter((x) => !x.fixable) };
 }

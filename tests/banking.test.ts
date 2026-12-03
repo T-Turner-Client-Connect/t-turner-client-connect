@@ -248,3 +248,27 @@ describe("daily retrieval", () => {
     await expect(retrieveNow(s.daria, s.vessel.id)).rejects.toThrow(/No bank connection/);
   });
 });
+
+describe("an account mapped after a retrieval still gets its whole history (once)", () => {
+  it("rows skipped while the account fed no GL account arrive when it is mapped; nothing already stored is added twice", async () => {
+    const s = await setup();
+    const conn = await completeBankLink(s.daria, s.vessel.id, { publicToken: "public-sandbox-late", authorizedByName: "Mario Example", authorizationMethod: "CLIENT_PRESENT", institutionName: "Fictional Bank", confirmed: true });
+    const ca = (pid: string) => conn.accounts.find((a) => a.providerAccountId === pid)!.id;
+    // Only the card is mapped at first: the checking account's rows are skipped, and the place moves on.
+    await mapBankAccount(s.daria, s.vessel.id, ca("acc-card"), s.card);
+    const history = [tx("t-chk-1", "acc-chk", 12.5, "2026-01-05", "Fictional Supply"), tx("t-chk-2", "acc-chk", -900, "2026-02-01", "Fictional Deposit"), tx("t-card-1", "acc-card", 40, "2026-01-07", "Fictional Diner")];
+    pages = [{ added: history }];
+    await syncConnection(conn.id, "WEBHOOK");
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(0);
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.card } })).toBe(1);
+    expect((await prisma.bankConnection.findUniqueOrThrow({ where: { id: conn.id } })).cursor).not.toBeNull();
+    // Mapping the checking account restarts retrieval from the beginning of the history.
+    await mapBankAccount(s.daria, s.vessel.id, ca("acc-chk"), s.checking);
+    expect((await prisma.bankConnection.findUniqueOrThrow({ where: { id: conn.id } })).cursor).toBeNull();
+    pages = [{ added: history }]; // Plaid sends the whole history again from the start
+    await syncConnection(conn.id, "DAILY");
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(2);
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.card } })).toBe(1); // not doubled
+    expect(await prisma.auditLog.count({ where: { action: "banking.history_reretrieval", entityId: conn.id } })).toBe(2); // the card, then the checking account
+  });
+});

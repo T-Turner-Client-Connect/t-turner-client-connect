@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { requireUser } from "@/lib/auth/session";
 import { run, str, type ActionState } from "@/lib/action";
 import { ValidationError } from "@/lib/services/clients";
+import { ForbiddenError } from "@/lib/auth/actor";
 import { approveCoethaProposal, decideCoethaProposals, rejectCoethaProposal, runCoetha } from "@/lib/services/coetha";
 import { setOwnerSwitch, SWITCH_LABEL, type OwnerSwitch } from "@/lib/services/owner-switches";
 import { clearCoethaOptOut, setCoethaOptOut } from "@/lib/services/coetha-opt-out";
@@ -280,5 +281,20 @@ export async function undoFamilyAction(clientId: string, _prev: ActionState, fd:
     const p = await prepareFromRecords(actor, clientId);
     refresh(clientId);
     return `Reversed ${n} posting${n === 1 ? "" : "s"}; they're waiting again. ${preparedText(p)}`;
+  });
+}
+
+/** Owner's Office → Coetha & bank feeds: link every verified bank/card account to its GL account now. */
+export async function matchGlAccountsAction(_prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { isReportApprover } = await import("@/lib/services/bookkeeping-clients");
+    if (!(await isReportApprover(actor))) throw new ForbiddenError("Only Tabitha runs this.");
+    const { fixGlDuplicates, matchGlAccounts } = await import("@/lib/services/bank-accounts");
+    const d = await fixGlDuplicates(actor);
+    const r = await matchGlAccounts(actor);
+    revalidatePath("/owner/automation");
+    const n = (k: string) => r.filter((x) => x.outcome === k).length;
+    return `Duplicate links corrected: ${d.fixed.length} · Linked to existing GL accounts: ${n("LINKED_EXISTING")} · New GL accounts created: ${n("CREATED")} · Left for you (in question, unclear, not verified, or duplicates holding activity): ${n("IN_QUESTION") + n("AMBIGUOUS") + n("NOT_VERIFIED") + d.proposals.length}.`;
   });
 }

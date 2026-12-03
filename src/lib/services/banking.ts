@@ -117,6 +117,12 @@ export async function mapBankAccount(actor: Actor, clientId: string, connectionA
   }
   await prisma.bankConnectionAccount.update({ where: { id: ca.id }, data: { ledgerAccountId } });
   await audit(prisma, { actorId: actor.id, action: "banking.account_mapped", entityType: "BankConnectionAccount", entityId: ca.id, clientId, details: { ledgerAccountId } });
+  // Retrieval skipped this account while it fed no GL account, but its place moved on: the history
+  // is retrieved again from the start (rows already stored aren't added twice).
+  if (ledgerAccountId && ledgerAccountId !== ca.ledgerAccountId) {
+    await prisma.bankConnection.update({ where: { id: ca.connectionId }, data: { cursor: null } });
+    await audit(prisma, { actorId: actor.id, action: "banking.history_reretrieval", entityType: "BankConnection", entityId: ca.connectionId, clientId, details: { reason: "an account started feeding the books", connectionAccountId: ca.id } });
+  }
 }
 
 /** Admins (or Tabitha) disconnect; the bank is told to revoke access and the token is wiped. History stays. */
@@ -365,7 +371,7 @@ export async function runDailyBankRetrieval(now = new Date()) {
     // Every business the office keeps books for (Managed Business or active Bookkeeping Client).
     const managed = await officeBookClientIds();
     const due = await prisma.bankConnection.findMany({
-      where: { environment: env, status: { in: ["ACTIVE", "ERROR"] }, clientId: { in: managed }, OR: [{ lastSuccessAt: null }, { lastSuccessAt: { lt: new Date(now.getTime() - 20 * 3600_000) } }] },
+      where: { environment: env, status: { in: ["ACTIVE", "ERROR"] }, clientId: { in: managed }, OR: [{ lastSuccessAt: null }, { cursor: null }, { lastSuccessAt: { lt: new Date(now.getTime() - 20 * 3600_000) } }] },
       orderBy: [{ lastSuccessAt: { sort: "asc", nulls: "first" } }],
       select: { id: true },
       take: 200,
