@@ -29,11 +29,17 @@ import { readDocumentBytes } from "./documents";
  * packages, released reports) and identity / owner-private documents are never moved here.
  */
 
-type Identity = { id: string; label: string; businessNames: string[]; people: [string, string][]; ssn4: Set<string>; ein4: Set<string>; acct4: Map<string, string> };
+type Identity = { id: string; label: string; businessNames: string[]; people: [string, string][]; ssn4: Set<string>; ein4: Set<string>; acct4: Map<string, string>; firm?: boolean; preparerPeople?: Set<string> };
+
+/**
+ * The firm's own names (current and former), as printed in a return's Paid Preparer section.
+ * A client record for the firm itself is never taken as "another client" named on a document.
+ */
+export const FIRM_NAMES = ["T. Turner & Associates, LLC", "TTurner & Associates Group, LLC", "T Turner & Associates", "TTurner & Associates"];
 
 export type OwnershipVerdict =
-  | { verdict: "OWNS" | "UNKNOWN" | "UNREADABLE" | "EXCLUDED"; reason: string; basis?: "ID" | "NAME" }
-  | { verdict: "MOVE"; to: { id: string; label: string }; accountId: string | null; proof: string[] }
+  | { verdict: "OWNS" | "UNKNOWN" | "UNREADABLE" | "EXCLUDED"; reason: string; basis?: "ID" | "NAME"; printedIds?: string[] }
+  | { verdict: "MOVE"; to: { id: string; label: string }; accountId: string | null; proof: string[]; firmRecord?: boolean }
   | { verdict: "HOLD"; reason: string; candidates: { id: string; label: string }[] };
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\b(llc|inc|co|corp|corporation|company|the|pllc|lp|llp|ltd)\b/g, " ").replace(/\s+/g, " ").trim();
@@ -54,6 +60,10 @@ async function identities(): Promise<Identity[]> {
     where: { archivedAt: null },
     select: { id: true, displayName: true, businessName: true, firstName: true, preferredName: true, lastName: true, spouseFirstName: true, spouseLastName: true },
   });
+  const firm = new Set(FIRM_NAMES.map(norm));
+  // Preparers sign returns: the office's staff (current and former) are named on them as preparer.
+  const staff = await prisma.user.findMany({ select: { name: true } });
+  const preparers = new Set(staff.map((u) => norm(u.name)).filter((n) => n.split(" ").length >= 2));
   const [profiles, summaries, accounts] = await Promise.all([
     prisma.bookkeepingProfile.findMany({ select: { clientId: true, legalName: true, dba: true, einLast4: true } }),
     prisma.taxReturnSummary.findMany({ where: { OR: [{ taxpayerSsnLast4: { not: null } }, { spouseSsnLast4: { not: null } }] }, select: { clientId: true, taxpayerSsnLast4: true, spouseSsnLast4: true } }),
@@ -81,7 +91,12 @@ async function identities(): Promise<Identity[]> {
     const i = byId.get(a.clientId); if (!i || !a.last4) continue;
     if (!i.acct4.has(a.last4) || !a.parentAccountId) i.acct4.set(a.last4, a.id);
   }
-  for (const i of byId.values()) i.businessNames = [...new Set(i.businessNames.filter((n) => n.length >= 6))];
+  for (const i of byId.values()) {
+    i.businessNames = [...new Set(i.businessNames.filter((n) => n.length >= 6))];
+    i.firm = i.businessNames.some((n) => firm.has(n));
+    // A client who is also one of our preparers: their name on the preparer line isn't them as taxpayer.
+    i.preparerPeople = new Set(i.people.map(([f, l]) => `${f} ${l}`).filter((n) => preparers.has(n)));
+  }
   return [...byId.values()];
 }
 
@@ -128,7 +143,7 @@ function excludedReason(d: NonNullable<DocRow>): string | null {
   return null;
 }
 
-async function documentText(d: NonNullable<DocRow>): Promise<string | null> {
+export async function documentText(d: NonNullable<DocRow>): Promise<string | null> {
   if (d.file && /pdf/i.test(d.file.mimeType)) {
     const bytes = await readDocumentBytes(d.file).catch(() => null);
     const lines = bytes ? await pdfLines(bytes, { maxPages: 6 }).catch(() => null) : null;
@@ -140,13 +155,20 @@ async function documentText(d: NonNullable<DocRow>): Promise<string | null> {
   return job?.text?.trim() ? job.text : null;
 }
 
+/** The document's readable text by id (PDF text, or what Coetha's reading job already read). */
+export async function documentTextById(documentId: string) {
+  const d = await loadDoc(documentId);
+  return d ? documentText(d) : null;
+}
+
 /** Whose document is this? Reads only the document itself and the identifiers on file. Never guesses. */
-export async function assessOwnership(documentId: string, cache?: { ids?: Identity[] }): Promise<OwnershipVerdict> {
+export async function assessOwnership(documentId: string, cache?: { ids?: Identity[] }, opts: { text?: string | null; includeFirmRecords?: boolean } = {}): Promise<OwnershipVerdict> {
   const d = await loadDoc(documentId);
   if (!d) return { verdict: "EXCLUDED", reason: "not found" };
   const ex = excludedReason(d);
-  if (ex) return { verdict: "EXCLUDED", reason: ex };
-  const text = await documentText(d);
+  // The tax audit also checks documents tied to firm records (e.g. a signed 8879), read-only.
+  if (ex && !(opts.includeFirmRecords && ex.startsWith("tied to"))) return { verdict: "EXCLUDED", reason: ex };
+  const text = opts.text ?? (await documentText(d));
   if (!text) return { verdict: "UNREADABLE", reason: "Its text can't be read here (a picture or scan Coetha hasn't read yet)." };
   const flat = ` ${norm(text)} `;
   const words = new Set(flat.trim().split(" "));
@@ -158,29 +180,40 @@ export async function assessOwnership(documentId: string, cache?: { ids?: Identi
   const all = cache?.ids ?? (await identities());
   if (cache && !cache.ids) cache.ids = all;
   const here = all.find((i) => i.id === d.clientId);
+  // Other clients, as candidates: never the firm itself (it's the preparer on every return).
+  const others = all.filter((i) => i.id !== d.clientId && !i.firm);
+  // A person named only because they prepared the return isn't a taxpayer on it.
+  const namedAsTaxpayer = (i: Identity) =>
+    i.businessNames.some((n) => flat.includes(` ${n} `)) || i.people.some(([f, l]) => !i.preparerPeople?.has(`${f} ${l}`) && personNamed(f, l, words));
+  const printedIds = [...ssn4, ...ein4];
   let clash: string | null = null;
   if (here) {
-    if (idsIn(here, printed).hits.length) return { verdict: "OWNS", basis: "ID", reason: "This client's SSN, EIN or account number is printed on it." };
+    if (idsIn(here, printed).hits.length) return { verdict: "OWNS", basis: "ID", printedIds, reason: "This client's SSN, EIN or account number is printed on it." };
     if (namedIn(here, flat, words)) {
       // The name matches, but the SSN (or EIN) printed on it is not the one on file for this client:
       // a namesake's return, or the wrong household. Never treated as theirs.
       const ssnClash = here.ssn4.size > 0 && ssn4.size > 0;
       const einClash = here.ein4.size > 0 && ein4.size > 0;
       if (ssnClash || einClash) clash = `The name matches, but the ${ssnClash ? "SSN" : "EIN"} printed on it doesn't match the one on file for this client.`;
-      else return { verdict: "OWNS", basis: "NAME", reason: "This client's name is printed on it (no SSN or EIN on file, or printed, to compare)." };
+      else {
+        // A conflicting identifier: the SSN/EIN printed on it is on file for ANOTHER client, who
+        // isn't also named on it (a joint return naming both spouses is fine).
+        const owner = others.find((i) => (i.ssn4.size || i.ein4.size) && [...i.ssn4, ...i.ein4].some((n) => ssn4.has(n) || ein4.has(n)) && !namedAsTaxpayer(i));
+        if (owner) clash = `The name matches this client, but an SSN or EIN printed on it is the one on file for ${owner.label}.`;
+        else return { verdict: "OWNS", basis: "NAME", printedIds, reason: "This client's name is printed on it (no SSN or EIN on file, or printed, to compare)." };
+      }
     }
   }
   const strong: { i: Identity; hits: string[]; accountId: string | null }[] = [];
   const idOnly: Identity[] = [];
-  for (const i of all) {
-    if (i.id === d.clientId) continue;
+  for (const i of others) {
     const { hits, accountId } = idsIn(i, printed);
     if (!hits.length) continue;
-    if (namedIn(i, flat, words)) strong.push({ i, hits, accountId }); else idOnly.push(i);
+    if (namedAsTaxpayer(i)) strong.push({ i, hits, accountId }); else idOnly.push(i);
   }
   if (strong.length === 1 && !idOnly.length) {
     const s = strong[0];
-    return { verdict: "MOVE", to: { id: s.i.id, label: s.i.label }, accountId: s.accountId, proof: [`${s.i.label}'s name`, ...s.hits] };
+    return { verdict: "MOVE", to: { id: s.i.id, label: s.i.label }, accountId: s.accountId, proof: [`${s.i.label}'s name`, ...s.hits], firmRecord: !!ex };
   }
   if (strong.length) {
     const c = [...strong.map((s) => s.i), ...idOnly];
@@ -191,7 +224,7 @@ export async function assessOwnership(documentId: string, cache?: { ids?: Identi
   // is isn't proven (that client's SSN isn't on file to compare), so it is held, never guessed.
   const taxDoc = ssn4.size > 0 || ein4.size > 0 || d.category === "TAXES" || d.category === "PAYROLL";
   if (taxDoc) {
-    const people = all.filter((i) => i.id !== d.clientId && i.people.some(([f, l]) => personNamed(f, l, words)));
+    const people = others.filter((i) => i.people.some(([f, l]) => !i.preparerPeople?.has(`${f} ${l}`) && personNamed(f, l, words)));
     if (people.length) return { verdict: "HOLD", reason: `${people.map((x) => x.label).join(", ")} ${people.length === 1 ? "is" : "are"} named on this tax document and the client it is filed under isn't; no identifier on file proves whose it is.`, candidates: people.map((x) => ({ id: x.id, label: x.label })) };
   }
   if (clash) return { verdict: "HOLD", reason: clash, candidates: [] };

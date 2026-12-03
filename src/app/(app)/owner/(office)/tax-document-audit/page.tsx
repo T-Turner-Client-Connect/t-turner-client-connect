@@ -6,13 +6,13 @@ import { ActionForm } from "@/components/action-form";
 import { Badge, Button, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
 import { AUDIT_YEARS, OUTCOME_LABEL, taxDocumentAuditReport, type AuditOutcome } from "@/lib/services/tax-document-audit";
-import { startTaxAuditAction } from "@/app/actions/tax-document-audit";
+import { releaseNameOnlyAction, startTaxAuditAction } from "@/app/actions/tax-document-audit";
 import { fmtDateTime } from "@/lib/format";
 
 export const metadata = { title: "Tax document audit" };
 
-const ORDER: AuditOutcome[] = ["VERIFIED_ID", "VERIFIED_NAME", "MOVED", "HELD", "HIDDEN_UNVERIFIED", "SKIPPED"];
-const TONE: Record<AuditOutcome, "green" | "amber" | "red" | "gray" | "navy"> = { VERIFIED_ID: "green", VERIFIED_NAME: "green", MOVED: "amber", HELD: "red", HIDDEN_UNVERIFIED: "amber", SKIPPED: "gray" };
+const ORDER: AuditOutcome[] = ["VERIFIED_ID", "VERIFIED_CONSISTENT", "VERIFIED_NAME", "MOVED", "HELD", "HIDDEN_UNVERIFIED", "SKIPPED"];
+const TONE: Record<AuditOutcome, "green" | "amber" | "red" | "gray" | "navy"> = { VERIFIED_ID: "green", VERIFIED_CONSISTENT: "green", VERIFIED_NAME: "navy", MOVED: "amber", HELD: "red", HIDDEN_UNVERIFIED: "amber", SKIPPED: "gray" };
 
 export default async function TaxDocumentAuditPage() {
   await connection();
@@ -20,7 +20,6 @@ export default async function TaxDocumentAuditPage() {
   if (!access.isOwner) notFound();
   const r = await taxDocumentAuditReport(actor);
   const reviewed = Object.values(r.counts).reduce((a, b) => a + b, 0);
-  const errors = (r.counts.MOVED ?? 0) + (r.counts.HELD ?? 0);
   const running = r.run && !r.run.finishedAt;
 
   return (
@@ -49,12 +48,26 @@ export default async function TaxDocumentAuditPage() {
       {r.run && (
         <>
           <Card className="mb-5" title="Summary">
-            <dl className="grid gap-2 text-sm sm:grid-cols-4" data-testid="audit-summary">
-              <div><dt className="text-slate-600">Reviewed</dt><dd className="text-2xl font-bold text-navy-900">{reviewed}</dd></div>
-              <div><dt className="text-slate-600">Verified</dt><dd className="text-2xl font-bold text-emerald-800">{(r.counts.VERIFIED_ID ?? 0) + (r.counts.VERIFIED_NAME ?? 0)}</dd></div>
-              <div><dt className="text-slate-600">Errors found (wrong client)</dt><dd className="text-2xl font-bold text-red-800">{errors}</dd></div>
-              <div><dt className="text-slate-600">Hidden, couldn&apos;t verify</dt><dd className="text-2xl font-bold text-amber-800">{r.counts.HIDDEN_UNVERIFIED ?? 0}</dd></div>
-            </dl>
+            {r.summary && (
+              <dl className="grid gap-3 text-sm sm:grid-cols-4" data-testid="audit-summary">
+                <div><dt className="text-slate-600">Reviewed</dt><dd className="text-2xl font-bold text-navy-900">{reviewed}</dd></div>
+                <div><dt className="text-slate-600">Strongly verified (SSN/EIN)</dt><dd className="text-2xl font-bold text-emerald-800">{r.summary.strong}</dd></div>
+                <div><dt className="text-slate-600">Name only</dt><dd className="text-2xl font-bold text-navy-900">{r.summary.nameOnly}</dd></div>
+                <div><dt className="text-slate-600">Questionable (on hold)</dt><dd className="text-2xl font-bold text-red-800">{r.summary.questionable}</dd></div>
+                <div><dt className="text-slate-600">Hidden, couldn&apos;t verify</dt><dd className="text-2xl font-bold text-amber-800">{r.summary.hidden}</dd></div>
+                <div><dt className="text-slate-600">Corrected (moved to the right client)</dt><dd className="text-2xl font-bold text-amber-800">{r.summary.corrected}</dd></div>
+                <div><dt className="text-slate-600">Released on strong evidence</dt><dd className="text-2xl font-bold text-emerald-800">{r.summary.released}</dd></div>
+                <div><dt className="text-slate-600">Unresolved</dt><dd className="text-2xl font-bold text-red-800">{r.summary.questionable + r.summary.hidden + r.summary.nameOnlyStillHidden}</dd></div>
+              </dl>
+            )}
+            {r.summary && r.summary.nameOnlyStillHidden > 0 && !running && (
+              <div className="mt-4 rounded-xl border border-navy-100 bg-ivory-50 p-3 text-sm">
+                <p><strong>{r.summary.nameOnlyStillHidden}</strong> document{r.summary.nameOnlyStillHidden === 1 ? " was" : "s were"} hidden earlier and now match their client by name only, with no conflicting SSN/EIN. They stay hidden unless you release them.</p>
+                <ActionForm action={releaseNameOnlyAction} className="mt-2" confirm={`Release ${r.summary.nameOnlyStillHidden} name-only verified document(s) back to their clients' portals?`}>
+                  <Button type="submit" variant="secondary">Release the name-only verified documents</Button>
+                </ActionForm>
+              </div>
+            )}
             <ul className="mt-4 space-y-1 text-sm">
               {ORDER.filter((o) => r.counts[o]).map((o) => <li key={o}><Badge tone={TONE[o]}>{r.counts[o]}</Badge> {OUTCOME_LABEL[o]}</li>)}
             </ul>
@@ -64,7 +77,7 @@ export default async function TaxDocumentAuditPage() {
                 <tbody className="divide-y divide-ivory-200">
                   {r.byYear.map((y) => {
                     const c = y as unknown as Record<string, number>;
-                    return <tr key={y.year}><td className="py-1 font-semibold">{y.year || "—"}</td><td>{(c.VERIFIED_ID ?? 0) + (c.VERIFIED_NAME ?? 0)}</td><td>{c.MOVED ?? 0}</td><td>{c.HELD ?? 0}</td><td>{c.HIDDEN_UNVERIFIED ?? 0}</td></tr>;
+                    return <tr key={y.year}><td className="py-1 font-semibold">{y.year || "—"}</td><td>{(c.VERIFIED_ID ?? 0) + (c.VERIFIED_CONSISTENT ?? 0)} strong · {c.VERIFIED_NAME ?? 0} name</td><td>{c.MOVED ?? 0}</td><td>{c.HELD ?? 0}</td><td>{c.HIDDEN_UNVERIFIED ?? 0}</td></tr>;
                   })}
                 </tbody>
               </table>
@@ -87,6 +100,20 @@ export default async function TaxDocumentAuditPage() {
             <p className="mt-3 text-xs text-slate-600">
               Held documents: decide in <Link className="underline" href="/owner/coetha-review">Coetha review → Documents held for ownership review</Link> (keep with this client and restore, or move). Moved documents stay staff-only until someone publishes them from the right client&apos;s Documents tab. Hidden documents: once you&apos;ve confirmed one, publish it again from that client&apos;s Documents tab.
             </p>
+          </Card>
+
+          <Card className="mb-5" title={`Possible confidentiality exposures · ${r.exposures.length}`}>
+            <p className="mb-2 text-xs text-slate-600">From the document access log: a client portal login that opened a document while it was filed under the wrong client, before the audit corrected or hid it. A login that also belongs to the document&apos;s true owner (for example a spouse on both records) isn&apos;t listed.</p>
+            {r.exposures.length === 0 ? <p className="text-sm text-emerald-800" data-testid="no-exposures">None found: no client opened another taxpayer&apos;s document.</p> : (
+              <ul className="divide-y divide-ivory-200 text-sm" data-testid="exposures">
+                {r.exposures.map((e, i) => (
+                  <li key={i} className="py-2">
+                    <Badge tone={e.certain ? "red" : "amber"}>{e.certain ? "Exposure" : "Possible exposure"}</Badge> <strong>{e.title}</strong>{e.year ? ` · ${e.year}` : ""} · filed under {e.filedUnder}{e.owner ? ` · belongs to ${e.owner}` : " · owner not yet established"}
+                    <span className="block text-xs text-slate-600">{e.action === "DOWNLOAD" ? "Downloaded" : "Viewed"} by {e.viewer} on {fmtDateTime(e.at)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </Card>
 
           <Card className="mb-5" title={`Portal logins to check · ${r.loginMismatches.length}`}>

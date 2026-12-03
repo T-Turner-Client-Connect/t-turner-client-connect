@@ -729,3 +729,54 @@ export async function callBankingListReader(lines: string[], opts: { timeoutMs?:
   if (!msg.parsed_output) throw new CoethaModelError("The banking list wasn't returned in the expected format.", "PARSE");
   return { output: msg.parsed_output, model: msg.model || model };
 }
+
+// --- Whose tax document is this? (identity only, for the tax document audit) -------------------------
+
+export const TaxDocIdentity = z.object({
+  readable: z.boolean().describe("false if the page can't be read well enough to tell whose document it is"),
+  kind: z.string().describe("what the document is, e.g. 'Form 1040 page 1', 'tax questionnaire', 'W-2', 'Schedule C'"),
+  taxpayers: z.array(z.object({
+    name: z.string().describe("the name exactly as printed or handwritten"),
+    role: z.enum(["TAXPAYER", "SPOUSE", "BUSINESS", "DEPENDENT", "EMPLOYER_OR_PAYER", "OTHER"]),
+  })).describe("the people and businesses the document is ABOUT; never the preparer or the tax firm"),
+  ids: z.array(z.object({
+    last4: z.string().describe("ONLY the last 4 digits of the SSN, ITIN or EIN as printed"),
+    role: z.enum(["TAXPAYER", "SPOUSE", "BUSINESS", "DEPENDENT", "EMPLOYER_OR_PAYER", "PREPARER", "UNKNOWN"]),
+  })),
+  preparer: z.array(z.string()).describe("names in the paid preparer / firm section (firm, preparer, PTIN holder); these are not taxpayers"),
+});
+export type TaxDocIdentityT = z.infer<typeof TaxDocIdentity>;
+
+const TAX_IDENTITY_SYSTEM = `You look at one tax document (a scanned or photographed return page, form, or a client's tax questionnaire) for a tax firm that must confirm it is filed under the right client. Report only WHOSE document it is:
+- taxpayers: the people and businesses the document is about (taxpayer, spouse, business; dependents, employers and payers marked as such), names exactly as written.
+- ids: for each SSN, ITIN or EIN shown, ONLY its last 4 digits and whose it is. Never output more than the last 4 digits of any number.
+- preparer: the paid preparer, the tax firm, or anyone in the "Paid Preparer Use Only" section. They are never taxpayers.
+Never output income, amounts, addresses, birth dates, bank details or any other information. If you can't read it well enough, set readable to false.`;
+
+/** Reads only who a tax document belongs to (names and last 4 digits). Read-only; tests replace global fetch. */
+export async function callTaxDocIdentity(file: { mediaType: string; base64: string }, opts: { timeoutMs?: number } = {}): Promise<{ output: TaxDocIdentityT; model: string }> {
+  const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
+  if (!apiKey) throw new CoethaModelError("Coetha needs an Anthropic API key — add ANTHROPIC_API_KEY in Netlify.", "NO_KEY");
+  const model = coethaModel();
+  const client = new Anthropic({ apiKey, maxRetries: 0, timeout: opts.timeoutMs ?? 60_000 });
+  const block: Anthropic.Beta.BetaContentBlockParam = file.mediaType === "application/pdf"
+    ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: file.base64 } }
+    : { type: "image", source: { type: "base64", media_type: file.mediaType as "image/png" | "image/jpeg" | "image/gif" | "image/webp", data: file.base64 } };
+  let msg;
+  try {
+    msg = await client.beta.messages.parse({
+      model,
+      max_tokens: 2000,
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      output_config: { effort: "low", format: betaZodOutputFormat(TaxDocIdentity) },
+      system: TAX_IDENTITY_SYSTEM,
+      messages: [{ role: "user", content: [block, { type: "text", text: "Whose document is this?" }] }],
+    });
+  } catch (err) {
+    throw chatError(err, model);
+  }
+  if (msg.stop_reason === "refusal") throw new CoethaModelError("Claude declined to read this document.", "REFUSAL");
+  if (!msg.parsed_output) throw new CoethaModelError("The document wasn't returned in the expected format.", "PARSE");
+  return { output: msg.parsed_output, model: msg.model || model };
+}

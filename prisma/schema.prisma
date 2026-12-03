@@ -7081,6 +7081,8 @@ model TaxDocumentAuditRun {
   startedAt   DateTime               @default(now())
   finishedAt  DateTime?
   total       Int                    @default(0)
+  // One worker at a time: the run is leased while a worker is checking documents.
+  leaseUntil  DateTime?
   items       TaxDocumentAuditItem[]
 
   @@index([startedAt])
@@ -7099,8 +7101,23 @@ model TaxDocumentAuditItem {
   action           String?
   movedToClientId  String?
   visibilityBefore String?
+  // The tax year, and keyed hashes of the SSN/EIN last fours printed on it (never the digits).
+  year             Int?
+  idHashes         String[]            @default([])
   createdAt        DateTime            @default(now())
 
   @@unique([runId, documentId])
   @@index([runId, outcome])
+}
+
+/// What Coetha read from a picture or scan to tell whose tax document it is: the taxpayer and
+/// business names and masked SSN/EIN last fours only (never the preparer). Read once per document.
+model DocumentIdentityRead {
+  id         String   @id @default(cuid())
+  documentId String   @unique
+  readable   Boolean
+  text       String
+  kind       String?
+  model      String?
+  createdAt  DateTime @default(now())
 }

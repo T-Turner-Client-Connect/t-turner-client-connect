@@ -4,7 +4,8 @@ import { audit } from "@/lib/audit";
 import type { Actor } from "@/lib/auth/actor";
 import { ForbiddenError } from "@/lib/auth/actor";
 import { ValidationError } from "./clients";
-import { assessOwnership, holdForOwnershipReview, relocateDocument } from "./document-ownership";
+import { sign } from "@/lib/crypto";
+import { assessOwnership, decideHeldDocument, documentTextById, holdForOwnershipReview, relocateDocument } from "./document-ownership";
 
 /**
  * Tax document audit (Tabitha's Priority 1 before any client announcement): every tax document
@@ -25,12 +26,15 @@ import { assessOwnership, holdForOwnershipReview, relocateDocument } from "./doc
  */
 
 export const AUDIT_YEARS = { from: 2022, to: 2025 } as const;
+/** Audits started before this revision of the checks are re-run once, automatically. */
+export const AUDIT_REVISION_AT = new Date("2026-12-03T12:00:00Z");
 
-export type AuditOutcome = "VERIFIED_ID" | "VERIFIED_NAME" | "MOVED" | "HELD" | "HIDDEN_UNVERIFIED" | "SKIPPED";
+export type AuditOutcome = "VERIFIED_ID" | "VERIFIED_CONSISTENT" | "VERIFIED_NAME" | "MOVED" | "HELD" | "HIDDEN_UNVERIFIED" | "SKIPPED";
 
 export const OUTCOME_LABEL: Record<AuditOutcome, string> = {
-  VERIFIED_ID: "Verified: SSN or EIN on the document matches the client",
-  VERIFIED_NAME: "Verified by the name printed on the document (no SSN/EIN on file to compare)",
+  VERIFIED_ID: "Strong: the SSN or EIN on the document matches the one on file",
+  VERIFIED_CONSISTENT: "Strong: the client's name, and the same SSN/EIN on this client's returns for two or more tax years",
+  VERIFIED_NAME: "Name only: the client's name is printed on it, no SSN/EIN on file or repeated to confirm it, and nothing conflicts",
   MOVED: "Filed under the wrong client: moved to the right client (hidden until reviewed)",
   HELD: "Ownership in question: hidden, needs your decision",
   HIDDEN_UNVERIFIED: "Couldn't be verified (unreadable or no identifying details): hidden",
@@ -67,13 +71,27 @@ export async function startTaxDocumentAudit(actor: Actor, opts: { scheduled?: bo
  * concurrently: each document is recorded once per run (unique runId + documentId).
  */
 export async function continueTaxDocumentAudit(actor: Actor, opts: { budgetMs: number; limit?: number }) {
+  // One worker at a time (the scheduler can fire twice at once): a second caller simply returns.
+  // A transaction-level advisory lock would end with its transaction, so this takes a short lease
+  // on the run row instead and gives it back when done.
+  const leaseUntil = new Date(Date.now() + opts.budgetMs + 60_000);
   const run = await prisma.taxDocumentAuditRun.findFirst({ where: { finishedAt: null }, orderBy: { startedAt: "asc" } });
   if (!run) return { runId: null, checked: 0, done: true };
+  const took = await prisma.taxDocumentAuditRun.updateMany({ where: { id: run.id, finishedAt: null, OR: [{ leaseUntil: null }, { leaseUntil: { lt: new Date() } }] }, data: { leaseUntil } });
+  if (!took.count) return { runId: run.id, checked: 0, done: false, busy: true };
+  try {
+    return await continueRun(actor, run, opts);
+  } finally {
+    await prisma.taxDocumentAuditRun.updateMany({ where: { id: run.id }, data: { leaseUntil: null } }).catch(() => {});
+  }
+}
+
+async function continueRun(actor: Actor, run: { id: string; fromYear: number; toYear: number }, opts: { budgetMs: number; limit?: number }) {
   const started = Date.now();
   const doneIds = new Set((await prisma.taxDocumentAuditItem.findMany({ where: { runId: run.id }, select: { documentId: true } })).map((i) => i.documentId));
   const docs = (
     await prisma.document.findMany({ where: scope(run.fromYear, run.toYear), orderBy: { createdAt: "asc" }, select: { id: true } })
-  ).filter((d) => !doneIds.has(d.id)).slice(0, opts.limit ?? 100);
+  ).filter((d) => !doneIds.has(d.id)).slice(0, opts.limit ?? 500);
   const cache: { ids?: never } = {};
   let checked = 0;
   for (const d of docs) {
@@ -85,7 +103,8 @@ export async function continueTaxDocumentAudit(actor: Actor, opts: { budgetMs: n
     checked++;
   }
   const remaining = docs.length - checked;
-  if (remaining === 0 && docs.length < (opts.limit ?? 100)) {
+  if (remaining === 0 && docs.length < (opts.limit ?? 500)) {
+    await consistencyPass(actor, run.id);
     const counts = await prisma.taxDocumentAuditItem.groupBy({ by: ["outcome"], where: { runId: run.id }, _count: true });
     await prisma.taxDocumentAuditRun.update({ where: { id: run.id }, data: { finishedAt: new Date(), total: doneIds.size + checked } });
     await audit(prisma, { actorId: actor.id, action: "tax_document_audit.finished", entityType: "TaxDocumentAuditRun", entityId: run.id, details: Object.fromEntries(counts.map((c) => [c.outcome, c._count])) });
@@ -104,7 +123,7 @@ async function hide(actor: Actor, documentId: string, reason: string) {
   return d.publishAfterCheck ? "PUBLISHED" : d.visibility;
 }
 
-async function record(actor: Actor, runId: string, documentId: string, outcome: AuditOutcome, detail: string, extra: { action?: string; movedToClientId?: string | null; visibilityBefore?: string | null; clientId?: string } = {}) {
+async function record(actor: Actor, runId: string, documentId: string, outcome: AuditOutcome, detail: string, extra: { action?: string; movedToClientId?: string | null; visibilityBefore?: string | null; clientId?: string; idHashes?: string[]; year?: number | null } = {}) {
   const d = await prisma.document.findUnique({ where: { id: documentId }, select: { clientId: true, visibility: true } });
   let visibilityBefore = extra.visibilityBefore ?? d?.visibility ?? null;
   let action = extra.action ?? null;
@@ -114,29 +133,145 @@ async function record(actor: Actor, runId: string, documentId: string, outcome: 
   }
   await prisma.taxDocumentAuditItem.upsert({
     where: { runId_documentId: { runId, documentId } },
-    create: { runId, documentId, clientId: extra.clientId ?? d?.clientId ?? "", outcome, detail: detail.slice(0, 500), action, movedToClientId: extra.movedToClientId ?? null, visibilityBefore },
+    create: { runId, documentId, clientId: extra.clientId ?? d?.clientId ?? "", outcome, detail: detail.slice(0, 500), action, movedToClientId: extra.movedToClientId ?? null, visibilityBefore, idHashes: extra.idHashes ?? [], year: extra.year ?? null },
     update: {},
   });
 }
 
+/** Hashes of the SSN/EIN last fours printed on a document (never the digits themselves). */
+const idHash = (last4: string) => sign(`tax-audit-id:${last4}`).slice(0, 24);
+
+/**
+ * Text for a document whose PDF has no text layer, or a picture (e.g. a photographed tax
+ * questionnaire): Coetha reads ONLY whose it is (names and last 4 digits; the preparer is kept
+ * apart). Saved once per document, so a re-run never sends it again.
+ */
+async function identityText(documentId: string): Promise<string | null> {
+  const prior = await prisma.documentIdentityRead.findUnique({ where: { documentId } });
+  if (prior) return prior.readable ? prior.text : null;
+  if (!process.env.ANTHROPIC_API_KEY?.trim()) return null;
+  const doc = await prisma.document.findUnique({ where: { id: documentId }, include: { file: true } });
+  if (!doc?.file || doc.scanStatus !== "CLEAN" || !/^(image\/(png|jpeg|gif|webp)|application\/pdf)$/.test(doc.file.mimeType)) return null;
+  const { readDocumentBytes } = await import("./documents");
+  const bytes = await readDocumentBytes(doc.file);
+  if (!bytes || bytes.length > 4_500_000) return null;
+  const { callTaxDocIdentity } = await import("@/lib/coetha-model");
+  const { output, model } = await callTaxDocIdentity({ mediaType: doc.file.mimeType, base64: Buffer.from(bytes).toString("base64") });
+  const lines: string[] = [];
+  for (const t of output.taxpayers) if (["TAXPAYER", "SPOUSE", "BUSINESS"].includes(t.role)) lines.push(t.name);
+  for (const i of output.ids) {
+    const d4 = i.last4.replace(/\D/g, "").slice(-4);
+    if (d4.length !== 4) continue;
+    if (i.role === "TAXPAYER" || i.role === "SPOUSE") lines.push(`SSN XXX-XX-${d4}`);
+    else if (i.role === "BUSINESS") lines.push(`EIN XX-XXX${d4}`);
+  }
+  const readable = output.readable && lines.length > 0;
+  const text = lines.join("\n");
+  await prisma.documentIdentityRead.create({ data: { documentId, readable, text: readable ? text : "", kind: output.kind.slice(0, 120), model } });
+  await audit(prisma, { actorId: null, action: "tax_document_audit.identity_read", entityType: "Document", entityId: documentId, clientId: doc.clientId, details: { readable, kind: output.kind.slice(0, 120), model } });
+  return readable ? text : null;
+}
+
+/** Whether the audit (or an ownership hold) hid this document, and what it was before. */
+async function hiddenEarlier(documentId: string) {
+  const d = await prisma.document.findUniqueOrThrow({ where: { id: documentId }, select: { visibility: true, ownershipHold: true, scanStatus: true } });
+  if (d.visibility === "PUBLISHED") return null;
+  const hold = d.ownershipHold as { visibilityBefore?: string } | null;
+  if (hold) return { by: "hold" as const, before: hold.visibilityBefore ?? "STAFF_ONLY", clean: d.scanStatus === "CLEAN" };
+  const earlier = await prisma.taxDocumentAuditItem.findFirst({ where: { documentId, visibilityBefore: "PUBLISHED", action: { startsWith: "Hidden" } }, orderBy: { createdAt: "asc" } });
+  return earlier ? { by: "audit" as const, before: "PUBLISHED", clean: d.scanStatus === "CLEAN" } : null;
+}
+
+/** Puts back the access a document had before the audit or a hold hid it. Only on strong evidence. */
+async function release(actor: Actor, documentId: string, why: string) {
+  const h = await hiddenEarlier(documentId);
+  if (!h) return null;
+  if (h.by === "hold") await decideHeldDocument(actor, documentId, { moveTo: null });
+  else if (h.clean) await prisma.document.update({ where: { id: documentId }, data: { visibility: "PUBLISHED", needsReview: false } });
+  else return null;
+  const d = await prisma.document.findUniqueOrThrow({ where: { id: documentId }, select: { clientId: true, visibility: true } });
+  await audit(prisma, { actorId: actor.id, action: "tax_document_audit.released", entityType: "Document", entityId: documentId, clientId: d.clientId, details: { why, restoredVisibility: d.visibility } });
+  return d.visibility === "PUBLISHED" ? "Released: visible to the client again" : "Hold cleared (it was staff-only before)";
+}
+
 async function auditOne(actor: Actor, runId: string, documentId: string, cache: object) {
-  const before = await prisma.document.findUniqueOrThrow({ where: { id: documentId }, select: { visibility: true, publishAfterCheck: true, ownershipHold: true, clientId: true } });
+  const before = await prisma.document.findUniqueOrThrow({ where: { id: documentId }, select: { visibility: true, publishAfterCheck: true, ownershipHold: true, clientId: true, year: true } });
   const visibilityBefore = before.publishAfterCheck ? "PUBLISHED" : before.visibility;
-  const v = await assessOwnership(documentId, cache as never);
+  // Pictures and scans: Coetha reads whose it is.
+  let text = await documentTextById(documentId);
+  let read = false;
+  if (!text) { text = await identityText(documentId); read = !!text; }
+  const v = await assessOwnership(documentId, cache as never, { text: text ?? undefined, includeFirmRecords: true });
   const by = "Tax document audit (Tabitha's authorization)";
-  if (v.verdict === "OWNS") return record(actor, runId, documentId, v.basis === "ID" ? "VERIFIED_ID" : "VERIFIED_NAME", v.reason, { action: "None needed", visibilityBefore });
-  if (v.verdict === "MOVE") {
+  const how = read ? " (read by Coetha from the picture/scan)" : "";
+  const base = { visibilityBefore, year: before.year };
+  if (v.verdict === "OWNS") {
+    const hashes = (v.printedIds ?? []).map(idHash);
+    if (v.basis === "ID") {
+      const released = await release(actor, documentId, "The SSN or EIN on it matches the one on file.");
+      return record(actor, runId, documentId, "VERIFIED_ID", v.reason + how, { ...base, idHashes: hashes, action: released ?? "None needed" });
+    }
+    // Name only: stays as it is (hidden ones stay hidden until strong evidence, or your release).
+    const still = await hiddenEarlier(documentId);
+    return record(actor, runId, documentId, "VERIFIED_NAME", v.reason + how, { ...base, idHashes: hashes, action: still ? "Still hidden: name match only (release in bulk if you agree)" : "None needed" });
+  }
+  // A document tied to a firm record (a signed 8879, a report, a notice) is never moved automatically.
+  if (v.verdict === "MOVE" && !v.firmRecord) {
     await relocateDocument(actor, documentId, v.to, { accountId: v.accountId, proof: v.proof, by });
-    return record(actor, runId, documentId, "MOVED", `Belongs to ${v.to.label}: ${v.proof.join(", ")}.`, { action: `Moved to ${v.to.label} (staff-only until reviewed); removed from the wrong client`, movedToClientId: v.to.id, visibilityBefore, clientId: before.clientId });
+    return record(actor, runId, documentId, "MOVED", `Belongs to ${v.to.label}: ${v.proof.join(", ")}${how}.`, { ...base, action: `Moved to ${v.to.label} (staff-only until reviewed); removed from the wrong client`, movedToClientId: v.to.id, clientId: before.clientId });
   }
-  if (v.verdict === "HOLD") {
-    if (!before.ownershipHold) await holdForOwnershipReview(actor, documentId, v.reason, v.candidates, by);
-    else await hide(actor, documentId, v.reason); // already on hold, but published since: hidden again
-    return record(actor, runId, documentId, "HELD", v.reason, { action: "Hidden; listed for your decision in Owner's Office → Coetha review → Documents held for ownership review", visibilityBefore });
+  if (v.verdict === "HOLD" || v.verdict === "MOVE") {
+    const reason = v.verdict === "MOVE" ? `It looks like ${v.to.label}'s (${v.proof.join(", ")}), but it's tied to a firm record, so it isn't moved automatically.` : v.reason;
+    const candidates = v.verdict === "MOVE" ? [{ id: v.to.id, label: v.to.label }] : v.candidates;
+    if (!before.ownershipHold) await holdForOwnershipReview(actor, documentId, reason, candidates, by);
+    else await hide(actor, documentId, reason); // already on hold, but published since: hidden again
+    return record(actor, runId, documentId, "HELD", reason + how, { ...base, action: "Hidden; listed for your decision in Owner's Office → Coetha review → Documents held for ownership review" });
   }
-  if (v.verdict === "EXCLUDED") return record(actor, runId, documentId, "SKIPPED", v.reason, { visibilityBefore });
+  if (v.verdict === "EXCLUDED") return record(actor, runId, documentId, "SKIPPED", v.reason, base);
   // UNREADABLE or UNKNOWN: ownership can't be verified, so it stays hidden until resolved.
-  return record(actor, runId, documentId, "HIDDEN_UNVERIFIED", v.verdict === "UNREADABLE" ? v.reason : "Nothing printed on it names or identifies the client it's filed under.");
+  return record(actor, runId, documentId, "HIDDEN_UNVERIFIED", v.verdict === "UNREADABLE" ? "It can't be read: no text, and Coetha couldn't read whose it is from the picture." : `Nothing printed on it names or identifies the client it's filed under${how}.`, base);
+}
+
+/**
+ * After every document is checked: a name-only match whose SSN/EIN (last 4, hashed) is also printed
+ * on the same client's returns for another tax year is strong evidence (the same taxpayer, year
+ * after year). Those documents are upgraded, and released if the audit or a hold had hidden them.
+ */
+async function consistencyPass(actor: Actor, runId: string) {
+  const items = await prisma.taxDocumentAuditItem.findMany({ where: { runId, outcome: { in: ["VERIFIED_ID", "VERIFIED_NAME", "VERIFIED_CONSISTENT"] } } });
+  const byClient = new Map<string, typeof items>();
+  for (const i of items) byClient.set(i.clientId, [...(byClient.get(i.clientId) ?? []), i]);
+  let upgraded = 0;
+  for (const list of byClient.values()) {
+    const years = new Map<string, Set<number>>();
+    for (const i of list) for (const h of i.idHashes) if (i.year) years.set(h, (years.get(h) ?? new Set()).add(i.year));
+    for (const i of list) {
+      if (i.outcome !== "VERIFIED_NAME") continue;
+      if (!i.idHashes.some((h) => (years.get(h)?.size ?? 0) >= 2)) continue;
+      const released = await release(actor, i.documentId, "The same SSN/EIN appears on this client's returns for two or more tax years.");
+      await prisma.taxDocumentAuditItem.update({ where: { id: i.id }, data: { outcome: "VERIFIED_CONSISTENT", action: released ?? "None needed", detail: "The client's name is printed on it, and the same SSN/EIN appears on this client's returns for two or more tax years." } });
+      upgraded++;
+    }
+  }
+  return upgraded;
+}
+
+/** Name-only matches that an earlier check had hidden: released together when Tabitha agrees. */
+export async function releaseNameOnlyVerified(actor: Actor) {
+  await owner(actor);
+  const run = await prisma.taxDocumentAuditRun.findFirst({ where: { finishedAt: { not: null } }, orderBy: { startedAt: "desc" } });
+  if (!run) throw new ValidationError("Run the audit first.");
+  const items = await prisma.taxDocumentAuditItem.findMany({ where: { runId: run.id, outcome: "VERIFIED_NAME", action: { startsWith: "Still hidden" } } });
+  let released = 0;
+  for (const i of items) {
+    const r = await release(actor, i.documentId, "Tabitha released name-only verified documents after the audit.");
+    if (r) {
+      released++;
+      await prisma.taxDocumentAuditItem.update({ where: { id: i.id }, data: { action: `${r} (by you)` } });
+    }
+  }
+  await audit(prisma, { actorId: actor.id, action: "tax_document_audit.name_only_released", entityType: "TaxDocumentAuditRun", entityId: run.id, details: { released } });
+  return released;
 }
 
 /** Portal logins whose person isn't named on the client record they open (possible wrong link). */
@@ -166,11 +301,46 @@ async function loginMismatches() {
   return out;
 }
 
+/**
+ * Possible confidentiality exposures: a document the audit moved to another client, or held because
+ * it may be someone else's, that a client portal login opened (viewed or downloaded) while it was
+ * filed under the wrong client. Taken from the document access log, which records every opening.
+ */
+async function exposures() {
+  const items = await prisma.taxDocumentAuditItem.findMany({ where: { outcome: { in: ["MOVED", "HELD"] } }, orderBy: { createdAt: "asc" } });
+  const firstByDoc = new Map<string, (typeof items)[number]>();
+  for (const i of items) if (!firstByDoc.has(i.documentId)) firstByDoc.set(i.documentId, i);
+  const docIds = [...firstByDoc.keys()];
+  if (!docIds.length) return [];
+  const logs = await prisma.documentAccessLog.findMany({ where: { documentId: { in: docIds }, portalUserId: { not: null }, action: { in: ["VIEW", "DOWNLOAD"] } }, orderBy: { createdAt: "asc" } });
+  if (!logs.length) return [];
+  const users = await prisma.portalUser.findMany({ where: { id: { in: [...new Set(logs.map((l) => l.portalUserId!))] } }, select: { id: true, name: true, email: true, access: { where: { revokedAt: null }, select: { clientId: true } } } });
+  const userById = new Map(users.map((u) => [u.id, u]));
+  const docs = await prisma.document.findMany({ where: { id: { in: docIds } }, select: { id: true, title: true, year: true, clientId: true } });
+  const docById = new Map(docs.map((d) => [d.id, d]));
+  const clientIds = [...new Set(items.flatMap((i) => [i.clientId, i.movedToClientId]).filter((x): x is string => !!x))];
+  const names = new Map((await prisma.client.findMany({ where: { id: { in: clientIds } }, select: { id: true, displayName: true } })).map((c) => [c.id, c.displayName]));
+  const out: { documentId: string; title: string; year: number | null; filedUnder: string; owner: string | null; viewer: string; viewerClientIds: string[]; action: string; at: Date; certain: boolean }[] = [];
+  for (const l of logs) {
+    const item = firstByDoc.get(l.documentId)!;
+    // Only openings before the audit corrected or hid it.
+    if (l.createdAt > item.createdAt) continue;
+    const u = userById.get(l.portalUserId!);
+    const owner = item.movedToClientId;
+    const viewerClients = u?.access.map((a) => a.clientId) ?? [];
+    // A login that also belongs to the true owner (e.g. a spouse on both records) isn't an exposure.
+    if (owner && viewerClients.includes(owner)) continue;
+    const d = docById.get(l.documentId);
+    out.push({ documentId: l.documentId, title: d?.title ?? "(document)", year: d?.year ?? null, filedUnder: names.get(item.clientId) ?? "(client)", owner: owner ? names.get(owner) ?? null : null, viewer: u ? `${u.name ?? ""} <${u.email}>`.trim() : "(login removed)", viewerClientIds: viewerClients, action: l.action, at: l.createdAt, certain: !!owner });
+  }
+  return out;
+}
+
 /** The report for Tabitha's page. */
 export async function taxDocumentAuditReport(actor: Actor) {
   await owner(actor);
   const run = await prisma.taxDocumentAuditRun.findFirst({ orderBy: { startedAt: "desc" } });
-  if (!run) return { run: null, counts: {} as Record<string, number>, attention: [], byYear: [], loginMismatches: [], inScope: await prisma.document.count({ where: scope(AUDIT_YEARS.from, AUDIT_YEARS.to) }) };
+  if (!run) return { run: null, counts: {} as Record<string, number>, attention: [], byYear: [], loginMismatches: [], exposures: [], summary: null, inScope: await prisma.document.count({ where: scope(AUDIT_YEARS.from, AUDIT_YEARS.to) }) };
   const items = await prisma.taxDocumentAuditItem.findMany({ where: { runId: run.id }, orderBy: { createdAt: "asc" } });
   const counts: Record<string, number> = {};
   for (const i of items) counts[i.outcome] = (counts[i.outcome] ?? 0) + 1;
@@ -204,6 +374,17 @@ export async function taxDocumentAuditReport(actor: Actor) {
     attention,
     byYear: [...byYear.entries()].sort((a, b) => a[0] - b[0]).map(([year, c]) => ({ year, ...c })),
     loginMismatches: await loginMismatches(),
+    exposures: await exposures(),
+    summary: {
+      strong: (counts.VERIFIED_ID ?? 0) + (counts.VERIFIED_CONSISTENT ?? 0),
+      nameOnly: counts.VERIFIED_NAME ?? 0,
+      nameOnlyStillHidden: items.filter((i) => i.outcome === "VERIFIED_NAME" && i.action?.startsWith("Still hidden")).length,
+      questionable: counts.HELD ?? 0,
+      hidden: counts.HIDDEN_UNVERIFIED ?? 0,
+      corrected: counts.MOVED ?? 0,
+      released: items.filter((i) => i.action?.startsWith("Released") || i.action?.startsWith("Hold cleared")).length,
+      notChecked: counts.SKIPPED ?? 0,
+    },
     inScope: await prisma.document.count({ where: scope(run.fromYear, run.toYear) }),
   };
 }
@@ -222,6 +403,19 @@ export async function runScheduledTaxAudit(budgetMs: number) {
   const { ownerActor } = await import("./coetha-decisions");
   const actor = await ownerActor();
   if (!actor) return { skipped: "no owner" };
-  if (!(await prisma.taxDocumentAuditRun.count())) await startTaxDocumentAudit(actor, { scheduled: true });
+  // The first audit, and once again after this revision of the checks (preparer names, pictures,
+  // conflicting and repeated identifiers), start on their own.
+  const latest = await prisma.taxDocumentAuditRun.findFirst({ orderBy: { startedAt: "desc" } });
+  if (!latest || (latest.finishedAt && latest.startedAt < AUDIT_REVISION_AT)) await startTaxDocumentAudit(actor, { scheduled: true });
   return continueTaxDocumentAudit(actor, { budgetMs });
+}
+
+/** Starts the background worker (up to 15 minutes of continuous checking). Never throws. */
+export async function kickTaxAuditWorker() {
+  const url = process.env.URL;
+  const secret = process.env.CRON_SECRET;
+  if (!url || !secret || process.env.VITEST) return false;
+  if (!(await prisma.taxDocumentAuditRun.count({ where: { finishedAt: null } }))) return false;
+  await fetch(`${url}/.netlify/functions/tax-audit-background`, { method: "POST", headers: { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(5000) }).catch(() => {});
+  return true;
 }
