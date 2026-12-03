@@ -183,6 +183,11 @@ export function exchangePublicToken(publicToken: string) {
   return call<{ access_token: string; item_id: string }>("/item/public_token/exchange", { public_token: publicToken });
 }
 
+/** Which products this connection (Item) may use, as Plaid records them (read-only, no charge). */
+export function itemGet(accessToken: string) {
+  return call<{ item: { products?: string[]; consented_products?: string[]; billed_products?: string[]; available_products?: string[] } }>("/item/get", { access_token: accessToken });
+}
+
 export function getAccounts(accessToken: string) {
   return call<{ accounts: PlaidAccount[]; item: { institution_id?: string | null } }>("/accounts/get", { access_token: accessToken });
 }

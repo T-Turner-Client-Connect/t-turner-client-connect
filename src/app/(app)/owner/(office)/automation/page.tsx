@@ -56,6 +56,7 @@ export default async function OwnerAutomationPage() {
   const keyOk = coethaKeyPresent();
   const { bankFeedSummary, glDuplicateFindings } = await import("@/lib/services/bank-accounts");
   const feeds = await bankFeedSummary();
+  const statementsOn = (process.env.PLAID_STATEMENTS_ENABLED ?? "").trim().toLowerCase() === "true";
   const dupes = await glDuplicateFindings();
   const corrected = await prisma.auditLog.findMany({ where: { action: "banking.gl_duplicate_corrected" }, orderBy: { createdAt: "desc" }, take: 50, select: { id: true, createdAt: true, details: true, client: { select: { displayName: true, businessName: true } } } });
   // Registered bank/card accounts of active bookkeeping clients with no GL account yet (Plaid can't feed them).
@@ -101,6 +102,11 @@ export default async function OwnerAutomationPage() {
                 <div key={c.id} className="rounded-xl border border-ivory-200 p-3 text-sm">
                   <p className="font-semibold text-navy-900"><a className="underline" href={`/bookkeeping/${c.clientId}/banking`}>{c.client}</a> · {c.institution ?? "Bank"} · {c.environment === "PRODUCTION" ? "live" : "sandbox"} · {c.status === "ACTIVE" ? "connected" : c.status === "NEEDS_REAUTH" ? "client must sign in again" : c.status.toLowerCase()}</p>
                   <p className="text-xs text-slate-600">Last successful retrieval: {c.lastSuccessAt ? fmtDateTime(c.lastSuccessAt) : "never"}{c.lastRun ? ` · last run ${fmtDateTime(c.lastRun.startedAt)}: ${c.lastRun.status.toLowerCase()}, ${c.lastRun.added} added, ${c.lastRun.matched} matched to statement rows, ${c.lastRun.skipped} skipped` : ""}{c.lastError ? ` · ${c.lastError}` : ""}</p>
+                  <p className="mt-1 text-xs" data-testid="feed-products">
+                    Plaid products on this connection: {c.products.consented.length ? c.products.consented.join(", ") : "—"}
+                    {" · "}Statements: {c.products.statements === "YES" ? <span className="font-semibold text-emerald-800">consented</span> : c.products.statements === "NO" ? <span className="font-semibold text-amber-800">not consented: the client signs in once through Reconnect to approve it</span> : <span className="text-slate-600">couldn&apos;t check{c.products.error ? ` (${c.products.error})` : ""}</span>}
+                    {" · "}Client Connect statement retrieval: {statementsOn ? <span className="font-semibold text-emerald-800">on</span> : <span className="font-semibold text-amber-800">off (Netlify PLAID_STATEMENTS_ENABLED)</span>}
+                  </p>
                   <table className="mt-2 w-full text-xs">
                     <thead className="text-left uppercase text-slate-500"><tr><th className="py-1">Account</th><th>Feeds GL</th><th>Transactions</th><th>Earliest</th><th>Latest</th><th>Duplicates</th></tr></thead>
                     <tbody className="divide-y divide-ivory-200">

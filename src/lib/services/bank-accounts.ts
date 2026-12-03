@@ -808,7 +808,22 @@ export async function bankFeedSummary() {
       const dupes = await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*)::bigint AS n FROM (SELECT "providerId" FROM "BankTransaction" WHERE "clientId" = ${c.clientId} AND "providerAccountId" = ${a.providerAccountId} AND "providerId" IS NOT NULL GROUP BY "accountId", "providerId" HAVING count(*) > 1) d`;
       accounts.push({ id: a.id, name: a.name, mask: a.mask, gl: gl ? `${gl.code} ${gl.name}` : null, rows: agg._count, earliest: agg._min.date, latest: agg._max.date, duplicates: Number(dupes[0]?.n ?? 0) });
     }
-    out.push({ id: c.id, clientId: c.clientId, client: names.get(c.clientId) ?? "(client)", institution: c.institutionName, environment: c.environment, status: c.status, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, lastRun: c.runs[0] ?? null, accounts });
+    // What this connection may use (Transactions, Statements...), straight from Plaid.
+    let products: { consented: string[]; statements: "YES" | "NO" | "UNKNOWN"; error?: string } = { consented: [], statements: "UNKNOWN" };
+    if (c.status !== "DISCONNECTED" && c.accessTokenEnc) {
+      try {
+        const { decryptSecret } = await import("@/lib/crypto");
+        const { itemGet, currentPlaidMode, envOfMode } = await import("@/lib/plaid");
+        if (envOfMode(await currentPlaidMode()) === c.environment) {
+          const { item } = await itemGet(decryptSecret(c.accessTokenEnc));
+          const consented = [...new Set([...(item.products ?? []), ...(item.consented_products ?? []), ...(item.billed_products ?? [])])];
+          products = { consented, statements: consented.includes("statements") ? "YES" : "NO" };
+        }
+      } catch (err) {
+        products = { consented: [], statements: "UNKNOWN", error: err instanceof Error ? err.message.slice(0, 160) : "Plaid didn't answer" };
+      }
+    }
+    out.push({ id: c.id, clientId: c.clientId, client: names.get(c.clientId) ?? "(client)", products, institution: c.institutionName, environment: c.environment, status: c.status, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, lastRun: c.runs[0] ?? null, accounts });
   }
   return out;
 }

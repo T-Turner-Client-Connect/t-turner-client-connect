@@ -42,6 +42,7 @@ beforeEach(async () => {
       return json({ added: p.added ?? [], modified: p.modified ?? [], removed: p.removed ?? [], next_cursor: `cursor-${i + 1}`, has_more: pages.length > 0 && !!pages[0] && failOnPage !== null });
     }
     if (path === "/item/remove") return json({ request_id: "r1" });
+    if (path === "/item/get") return json({ item: { products: ["transactions"], consented_products: ["transactions"], billed_products: ["transactions"] } });
     return json({ error_code: "NOT_FOUND" }, 404);
   }));
 });
@@ -301,6 +302,8 @@ describe("Coetha repairs a connection that lost its history (one client, no new 
     expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(3);
     const sum = (await bankFeedSummary()).find((c) => c.id === conn.id)!;
     expect(sum.accounts.find((a) => a.mask === "4094")).toMatchObject({ rows: 3, duplicates: 0, gl: expect.stringContaining("1000") });
+    // Whether this connection's own consent covers Statements, as Plaid records it.
+    expect(sum.products).toMatchObject({ consented: ["transactions"], statements: "NO" });
     expect(sum.accounts.find((a) => a.mask === "4094")!.earliest!.toISOString().slice(0, 10)).toBe("2026-01-02");
     expect(sum.accounts.find((a) => a.mask === "4094")!.latest!.toISOString().slice(0, 10)).toBe("2026-11-30");
   });
