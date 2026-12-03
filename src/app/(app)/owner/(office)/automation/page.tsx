@@ -11,7 +11,7 @@ import { COETHA_PRIVACY } from "@/lib/services/coetha";
 import { PLAID_MODE_TEXT, plaidMode } from "@/lib/plaid";
 import { matchGlAccountsAction, ownerSwitchAction } from "@/app/actions/coetha";
 import { prisma } from "@/lib/prisma";
-import { fmtDateTime } from "@/lib/format";
+import { fmtDate, fmtDateTime } from "@/lib/format";
 
 export const metadata = { title: "Coetha & bank feeds" };
 
@@ -54,7 +54,8 @@ export default async function OwnerAutomationPage() {
   const live = connCounts.filter((c) => c.environment === "PRODUCTION").reduce((n, c) => n + c._count, 0);
   const needs = connCounts.filter((c) => c.status === "NEEDS_REAUTH").reduce((n, c) => n + c._count, 0);
   const keyOk = coethaKeyPresent();
-  const { glDuplicateFindings } = await import("@/lib/services/bank-accounts");
+  const { bankFeedSummary, glDuplicateFindings } = await import("@/lib/services/bank-accounts");
+  const feeds = await bankFeedSummary();
   const dupes = await glDuplicateFindings();
   const corrected = await prisma.auditLog.findMany({ where: { action: "banking.gl_duplicate_corrected" }, orderBy: { createdAt: "desc" }, take: 50, select: { id: true, createdAt: true, details: true, client: { select: { displayName: true, businessName: true } } } });
   // Registered bank/card accounts of active bookkeeping clients with no GL account yet (Plaid can't feed them).
@@ -89,6 +90,36 @@ export default async function OwnerAutomationPage() {
               </ActionForm>
             )}
           </div>
+        </section>
+
+        <section className={clsx(card, "lg:col-span-2")} data-testid="bank-feeds">
+          <h2 className="flex items-center gap-3 font-serif text-xl font-bold text-navy-900"><Building2 className="size-7 text-gold-600" aria-hidden /> Bank connections: what has arrived</h2>
+          <p className="mt-1 text-sm text-navy-800">Each connected bank, each of its accounts, the GL account it feeds, and the transactions retrieved (count, earliest and latest date). &quot;Duplicates&quot; counts any bank transaction stored twice; it should always be 0.</p>
+          {feeds.length === 0 ? <p className="mt-3 text-sm text-slate-600">No bank connections.</p> : (
+            <div className="mt-3 space-y-4">
+              {feeds.map((c) => (
+                <div key={c.id} className="rounded-xl border border-ivory-200 p-3 text-sm">
+                  <p className="font-semibold text-navy-900"><a className="underline" href={`/bookkeeping/${c.clientId}/banking`}>{c.client}</a> · {c.institution ?? "Bank"} · {c.environment === "PRODUCTION" ? "live" : "sandbox"} · {c.status === "ACTIVE" ? "connected" : c.status === "NEEDS_REAUTH" ? "client must sign in again" : c.status.toLowerCase()}</p>
+                  <p className="text-xs text-slate-600">Last successful retrieval: {c.lastSuccessAt ? fmtDateTime(c.lastSuccessAt) : "never"}{c.lastRun ? ` · last run ${fmtDateTime(c.lastRun.startedAt)}: ${c.lastRun.status.toLowerCase()}, ${c.lastRun.added} added, ${c.lastRun.matched} matched to statement rows, ${c.lastRun.skipped} skipped` : ""}{c.lastError ? ` · ${c.lastError}` : ""}</p>
+                  <table className="mt-2 w-full text-xs">
+                    <thead className="text-left uppercase text-slate-500"><tr><th className="py-1">Account</th><th>Feeds GL</th><th>Transactions</th><th>Earliest</th><th>Latest</th><th>Duplicates</th></tr></thead>
+                    <tbody className="divide-y divide-ivory-200">
+                      {c.accounts.map((a) => (
+                        <tr key={a.id}>
+                          <td className="py-1">{a.name}{a.mask ? ` ••${a.mask}` : ""}</td>
+                          <td>{a.gl ?? <span className="text-red-800">not linked (its rows are skipped)</span>}</td>
+                          <td>{a.rows}</td>
+                          <td>{a.earliest ? fmtDate(a.earliest) : "—"}</td>
+                          <td>{a.latest ? fmtDate(a.latest) : "—"}</td>
+                          <td className={a.duplicates ? "font-bold text-red-800" : "text-emerald-800"}>{a.duplicates}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className={card} data-testid="gl-matching">

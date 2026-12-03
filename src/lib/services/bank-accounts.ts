@@ -725,3 +725,90 @@ export async function fixGlDuplicates(actor: Actor | null, opts: { clientId?: st
   }
   return { fixed, proposals: findings.filter((x) => !x.fixable) };
 }
+
+// --- Bank feeds: link, recover, summarize ----------------------------------------------------------
+
+const KIND_OF_FEED = (ca: { type: string; subtype: string | null }) => registryTypeOf(ca);
+
+/**
+ * For existing Plaid connections only (never connects a bank): a bank account the client's own bank
+ * shows that feeds no GL account yet, whose ending matches exactly ONE registered account of the same
+ * kind for that business, starts feeding that account's GL account (linked by evidence if needed).
+ * Accounts in question and unclear matches are left for staff. Starting a feed re-retrieves the
+ * connection's history (rows already stored aren't added twice).
+ */
+export async function autoMapConnectionAccounts(actor: Actor | null) {
+  const books = (await prisma.client.findMany({ where: { archivedAt: null, bookkeepingProfile: { is: { active: true } } }, select: { id: true } })).map((c) => c.id);
+  const cas = await prisma.bankConnectionAccount.findMany({
+    where: { ledgerAccountId: null, sharedWithId: null, mask: { not: null }, connection: { status: { in: ["ACTIVE", "ERROR"] }, clientId: { in: books } } },
+    include: { connection: { select: { id: true, clientId: true } } },
+  });
+  const out: { connectionAccountId: string; clientId: string; result: string }[] = [];
+  for (const ca of cas) {
+    const clientId = ca.connection.clientId;
+    const kind = KIND_OF_FEED(ca);
+    const regs = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, last4: { not: null } } });
+    const hits = regs.filter((r) => r.last4!.slice(-4) === ca.mask!.slice(-4) && REGISTRY_TYPES[r.accountType as RegistryType]?.gl === REGISTRY_TYPES[kind as RegistryType]?.gl);
+    if (hits.length !== 1) { out.push({ connectionAccountId: ca.id, clientId, result: hits.length ? "several registered accounts share this ending: left for staff" : "no registered account with this ending: left for staff" }); continue; }
+    const r = hits[0];
+    if (r.ownershipStatus === "IN_QUESTION") { out.push({ connectionAccountId: ca.id, clientId, result: "account in question: left for you" }); continue; }
+    const gl = r.ledgerAccountId ?? (await ensureGlLink(clientId, r.id, actor?.id ?? null));
+    if (!gl) { out.push({ connectionAccountId: ca.id, clientId, result: "two GL accounts could be its: left for staff" }); continue; }
+    const taken = await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId: gl, NOT: { id: ca.id }, OR: [{ sharedWithId: null }, { sharedStatus: "SEPARATE" }] } });
+    if (taken) { out.push({ connectionAccountId: ca.id, clientId, result: "its GL account already receives another bank account: left for staff" }); continue; }
+    await prisma.$transaction([
+      prisma.bankConnectionAccount.update({ where: { id: ca.id }, data: { ledgerAccountId: gl } }),
+      prisma.bankConnectionAccount.updateMany({ where: { sharedWithId: ca.id, sharedStatus: { in: ["SUGGESTED", "CONFIRMED"] } }, data: { ledgerAccountId: gl } }),
+      prisma.bookkeepingAccount.update({ where: { id: r.id }, data: { accessStatus: "OFFICIAL_CONNECTION", accessMethod: "OFFICIAL_CONNECTION", monitored: true } }),
+      prisma.bankConnection.update({ where: { id: ca.connectionId }, data: { cursor: null } }),
+    ]);
+    await audit(prisma, { actorId: actor?.id ?? null, action: "banking.account_monitored", entityType: "BankConnectionAccount", entityId: ca.id, clientId, details: { registryId: r.id, ledgerAccountId: gl, by: "Coetha: the bank's ending matches the registered account" } });
+    await audit(prisma, { actorId: actor?.id ?? null, action: "banking.history_reretrieval", entityType: "BankConnection", entityId: ca.connectionId, clientId, details: { reason: "an account started feeding the books", connectionAccountId: ca.id } });
+    out.push({ connectionAccountId: ca.id, clientId, result: `linked to ${registryLabel(r)} and its GL account; history re-retrieved` });
+  }
+  return out;
+}
+
+/**
+ * The lost-history repair for connections made before it existed: an account that began feeding the
+ * books AFTER a retrieval had already skipped rows, with no re-retrieval since, gets its connection's
+ * history retrieved again from the start, once. Rows already stored aren't added twice.
+ */
+export async function recoverSkippedHistory(actor: Actor | null) {
+  const conns = await prisma.bankConnection.findMany({ where: { status: { in: ["ACTIVE", "ERROR"] }, cursor: { not: null } }, include: { accounts: { where: { ledgerAccountId: { not: null } }, select: { id: true } } } });
+  const recovered: string[] = [];
+  for (const c of conns) {
+    const skippedRun = await prisma.bankSyncRun.findFirst({ where: { connectionId: c.id, status: "OK", skipped: { gt: 0 } }, orderBy: { startedAt: "asc" } });
+    if (!skippedRun) continue;
+    const mappedLater = await prisma.auditLog.findFirst({ where: { action: { in: ["banking.account_mapped", "banking.account_monitored"] }, entityId: { in: c.accounts.map((a) => a.id) }, createdAt: { gt: skippedRun.startedAt } }, orderBy: { createdAt: "desc" } });
+    if (!mappedLater) continue;
+    const since = await prisma.auditLog.count({ where: { action: "banking.history_reretrieval", entityId: c.id, createdAt: { gte: mappedLater.createdAt } } });
+    if (since) continue;
+    await prisma.bankConnection.update({ where: { id: c.id }, data: { cursor: null } });
+    await audit(prisma, { actorId: actor?.id ?? null, action: "banking.history_reretrieval", entityType: "BankConnection", entityId: c.id, clientId: c.clientId, details: { reason: "recovery: an account was mapped after a retrieval had skipped its rows" } });
+    recovered.push(c.id);
+  }
+  return recovered;
+}
+
+/** Each connection, its accounts, the GL account each feeds, and what has arrived (for the owner's check). */
+export async function bankFeedSummary() {
+  const conns = await prisma.bankConnection.findMany({
+    where: { status: { not: "DISCONNECTED" } },
+    orderBy: { createdAt: "asc" },
+    include: { accounts: { orderBy: { name: "asc" } }, runs: { orderBy: { startedAt: "desc" }, take: 1 } },
+  });
+  const names = new Map((await prisma.client.findMany({ where: { id: { in: conns.map((c) => c.clientId) } }, select: { id: true, displayName: true, businessName: true } })).map((c) => [c.id, c.businessName || c.displayName]));
+  const out = [];
+  for (const c of conns) {
+    const accounts = [];
+    for (const a of c.accounts) {
+      const gl = a.ledgerAccountId ? await prisma.ledgerAccount.findUnique({ where: { id: a.ledgerAccountId }, select: { code: true, name: true } }) : null;
+      const agg = await prisma.bankTransaction.aggregate({ where: { providerAccountId: a.providerAccountId, clientId: c.clientId, source: "PLAID" }, _count: true, _min: { date: true }, _max: { date: true } });
+      const dupes = await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*)::bigint AS n FROM (SELECT "providerId" FROM "BankTransaction" WHERE "clientId" = ${c.clientId} AND "providerAccountId" = ${a.providerAccountId} AND "providerId" IS NOT NULL GROUP BY "accountId", "providerId" HAVING count(*) > 1) d`;
+      accounts.push({ id: a.id, name: a.name, mask: a.mask, gl: gl ? `${gl.code} ${gl.name}` : null, rows: agg._count, earliest: agg._min.date, latest: agg._max.date, duplicates: Number(dupes[0]?.n ?? 0) });
+    }
+    out.push({ id: c.id, clientId: c.clientId, client: names.get(c.clientId) ?? "(client)", institution: c.institutionName, environment: c.environment, status: c.status, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, lastRun: c.runs[0] ?? null, accounts });
+  }
+  return out;
+}

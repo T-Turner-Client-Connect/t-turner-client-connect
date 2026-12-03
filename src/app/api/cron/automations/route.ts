@@ -30,6 +30,14 @@ export async function POST(req: Request) {
   const squareInvoices = await reconcileSquareInvoices().catch(() => ({ error: "failed" }));
   // Automatic read-only bank retrieval: every authorized connection at least once a day (real
   // banks only with the Plaid production keys AND Tabitha's "Live bank connections" switch).
+  // First, on existing connections only: bank accounts whose ending matches one registered account
+  // start feeding its GL account, and history skipped before an account was linked is retrieved again.
+  const feeds = await (async () => {
+    const ba = await import("@/lib/services/bank-accounts");
+    const mapped = await ba.autoMapConnectionAccounts(null).catch(() => []);
+    const recovered = await ba.recoverSkippedHistory(null).catch(() => []);
+    return { mapped: mapped.filter((m) => m.result.startsWith("linked")).length, recovered: recovered.length };
+  })().catch(() => ({ error: "failed" }));
   const bank = await runDailyBankRetrieval().catch(() => ({ error: "failed" }));
   // Then Coetha drafts proposals for businesses with newly retrieved rows (her switch and an
   // Anthropic key are required; drafts only, nothing is posted).
@@ -51,5 +59,5 @@ export async function POST(req: Request) {
   const payrollReminders = await runPayrollReminders().catch(() => ({ error: "failed" }));
   // Audit response deadlines 14 and 7 days out, and passed: one office task each (idempotent).
   const auditDeadlines = await auditDeadlineAlerts().catch(() => ({ error: "failed" }));
-  return Response.json({ ok: true, summary, square, squareInvoices, bank, coetha, workflow, schedules, accessReview, payrollCycles, payrollReminders, auditDeadlines, compliance });
+  return Response.json({ ok: true, summary, square, squareInvoices, feeds, bank, coetha, workflow, schedules, accessReview, payrollCycles, payrollReminders, auditDeadlines, compliance });
 }

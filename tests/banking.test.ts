@@ -272,3 +272,55 @@ describe("an account mapped after a retrieval still gets its whole history (once
     expect(await prisma.auditLog.count({ where: { action: "banking.history_reretrieval", entityId: conn.id } })).toBe(2); // the card, then the checking account
   });
 });
+
+describe("Coetha repairs a connection that lost its history (one client, no new connections)", () => {
+  it("links the bank's 5502-style account to the one registered account with that ending, re-retrieves the history once, and reports it", async () => {
+    const s = await setup();
+    const { registerAccount, autoMapConnectionAccounts, recoverSkippedHistory, bankFeedSummary } = await import("@/lib/services/bank-accounts");
+    // The client's registered checking account (ending as the bank prints it) with its GL account.
+    await registerAccount(s.daria, s.vessel.id, { institution: "Fictional Bank", accountType: "CHECKING", last4: "4094", gl: s.checking } as never);
+    await prisma.bookkeepingProfile.upsert({ where: { clientId: s.vessel.id }, create: { clientId: s.vessel.id, active: true }, update: { active: true } });
+    // Connected, but the checking account wasn't linked: the first retrieval skipped its rows.
+    const conn = await completeBankLink(s.daria, s.vessel.id, { publicToken: "public-sandbox-5502", authorizedByName: "Mario Example", authorizationMethod: "CLIENT_PRESENT", institutionName: "Fictional Bank", confirmed: true });
+    const history = [tx("h1", "acc-chk", 20, "2026-01-02", "Fictional Office Supply"), tx("h2", "acc-chk", -1500, "2026-06-15", "Fictional Client Payment"), tx("h3", "acc-chk", 75, "2026-11-30", "Fictional Utility")];
+    pages = [{ added: history }];
+    await syncConnection(conn.id, "WEBHOOK");
+    expect(await prisma.bankTransaction.count({ where: { clientId: s.vessel.id } })).toBe(0);
+
+    // Hourly: Coetha links it (ending matches exactly one registered account), and the history comes again.
+    const mapped = await autoMapConnectionAccounts(null);
+    expect(mapped.find((m) => m.result.startsWith("linked"))).toBeTruthy();
+    expect(mapped.filter((m) => m.result.startsWith("linked"))).toHaveLength(1); // the card and savings have no registered account: left alone
+    pages = [{ added: history }];
+    await runDailyBankRetrieval();
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(3);
+    // Nothing more to recover, and a second run never doubles anything.
+    expect(await recoverSkippedHistory(null)).toEqual([]);
+    pages = [{ added: history }];
+    await syncConnection(conn.id, "DAILY");
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(3);
+    const sum = (await bankFeedSummary()).find((c) => c.id === conn.id)!;
+    expect(sum.accounts.find((a) => a.mask === "4094")).toMatchObject({ rows: 3, duplicates: 0, gl: expect.stringContaining("1000") });
+    expect(sum.accounts.find((a) => a.mask === "4094")!.earliest!.toISOString().slice(0, 10)).toBe("2026-01-02");
+    expect(sum.accounts.find((a) => a.mask === "4094")!.latest!.toISOString().slice(0, 10)).toBe("2026-11-30");
+  });
+
+  it("a connection whose account was mapped by hand after a skipping retrieval (before this repair existed) is recovered once", async () => {
+    const s = await setup();
+    const { recoverSkippedHistory } = await import("@/lib/services/bank-accounts");
+    const conn = await completeBankLink(s.daria, s.vessel.id, { publicToken: "public-sandbox-old", authorizedByName: "Mario Example", authorizationMethod: "CLIENT_PRESENT", institutionName: "Fictional Bank", confirmed: true });
+    const ca = conn.accounts.find((a) => a.providerAccountId === "acc-chk")!;
+    pages = [{ added: [tx("o1", "acc-chk", 9, "2026-02-03", "Fictional Coffee")] }];
+    await syncConnection(conn.id, "WEBHOOK"); // skipped: not mapped
+    // Mapped the old way (no reset back then), then the place stayed past the skipped rows.
+    await prisma.bankConnectionAccount.update({ where: { id: ca.id }, data: { ledgerAccountId: s.checking } });
+    await prisma.bankSyncRun.updateMany({ where: { connectionId: conn.id }, data: { startedAt: new Date(Date.now() - 60_000) } });
+    await prisma.auditLog.create({ data: { actorId: s.daria.id, action: "banking.account_mapped", entityType: "BankConnectionAccount", entityId: ca.id, clientId: s.vessel.id, createdAt: new Date(Date.now() - 30_000) } });
+    expect(await recoverSkippedHistory(null)).toEqual([conn.id]);
+    expect((await prisma.bankConnection.findUniqueOrThrow({ where: { id: conn.id } })).cursor).toBeNull();
+    pages = [{ added: [tx("o1", "acc-chk", 9, "2026-02-03", "Fictional Coffee")] }];
+    await syncConnection(conn.id, "DAILY");
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(1);
+    expect(await recoverSkippedHistory(null)).toEqual([]); // once
+  });
+});
