@@ -419,3 +419,44 @@ export async function kickTaxAuditWorker() {
   await fetch(`${url}/.netlify/functions/tax-audit-background`, { method: "POST", headers: { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(5000) }).catch(() => {});
   return true;
 }
+
+/**
+ * Tabitha's restore: every document the audit HID because it couldn't verify it (unreadable, nothing
+ * identifying, or a name-only match) goes back exactly as it was before the audit, using the
+ * visibility the audit recorded. Never restored: documents the audit MOVED to another client, and
+ * documents HELD because they show another client's SSN, EIN or name (releasing those could show
+ * one client another's return); those stay for her decision. Nothing is deleted or moved here.
+ */
+export async function restoreAuditHidden(actor: Actor) {
+  await owner(actor);
+  const items = await prisma.taxDocumentAuditItem.findMany({ orderBy: { createdAt: "desc" } });
+  // Each document's latest finding, and whether any run found it belongs elsewhere.
+  const latest = new Map<string, (typeof items)[number]>();
+  const elsewhere = new Set<string>();
+  for (const i of items) {
+    if (!latest.has(i.documentId)) latest.set(i.documentId, i);
+    if (i.outcome === "MOVED" || i.outcome === "HELD") elsewhere.add(i.documentId);
+  }
+  // Whether the audit hid it, and what it was before (the earliest record).
+  const hiddenBy = new Map<string, string>();
+  for (const i of [...items].reverse()) {
+    if (i.action?.startsWith("Hidden") && i.visibilityBefore && !hiddenBy.has(i.documentId)) hiddenBy.set(i.documentId, i.visibilityBefore);
+  }
+  let restored = 0, alreadyVisible = 0, kept = 0;
+  for (const [documentId, before] of hiddenBy) {
+    if (elsewhere.has(documentId)) { kept++; continue; }
+    const d = await prisma.document.findUnique({ where: { id: documentId }, select: { visibility: true, deletedAt: true, scanStatus: true, clientId: true, ownershipHold: true } });
+    if (!d || d.deletedAt) continue;
+    if (d.ownershipHold) { kept++; continue; }
+    if (d.visibility === before) { alreadyVisible++; continue; }
+    if (before === "PUBLISHED" && d.scanStatus !== "CLEAN") { kept++; continue; }
+    await prisma.document.update({ where: { id: documentId }, data: { visibility: before as "PUBLISHED" | "STAFF_ONLY", needsReview: false, ownershipCheckedAt: new Date() } });
+    await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restored", entityType: "Document", entityId: documentId, clientId: d.clientId, details: { restoredVisibility: before, latestFinding: latest.get(documentId)?.outcome ?? null } });
+    restored++;
+  }
+  // Held or moved without being "hidden" first: also waiting for her decision.
+  const others = [...elsewhere].filter((id) => !hiddenBy.has(id));
+  if (others.length) kept += await prisma.document.count({ where: { id: { in: others }, deletedAt: null, visibility: "STAFF_ONLY" } });
+  await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restore_ran", entityType: "TaxDocumentAuditRun", entityId: "all", details: { restored, alreadyVisible, keptForDecision: kept } });
+  return { restored, alreadyVisible, keptForDecision: kept };
+}

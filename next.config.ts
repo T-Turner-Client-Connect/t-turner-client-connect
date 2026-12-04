@@ -10,6 +10,10 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // The production build type-checks the app only (tsconfig.build.json leaves out tests and scripts).
+  // Type-checking everything ran Node out of memory on Netlify ("Failed to type check").
+  // `npm run typecheck` still checks the whole project, tests included.
+  typescript: { tsconfigPath: "tsconfig.build.json" },
   // Version-skew protection: Netlify sets DEPLOY_ID for every build. When a
   // page from an older deploy talks to a newer one, Next.js reloads the page
   // instead of calling a form action that no longer exists.

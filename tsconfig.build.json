@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "incremental": false },
+  "exclude": ["node_modules", "tests", "e2e", "scripts", "prisma", "playwright.config.ts", "vitest.config.mts", "vitest.config.ts"]
+}
