@@ -59,9 +59,9 @@ describe("financial report approval", () => {
     expect((await prisma.document.findUniqueOrThrow({ where: { id: pl.id } })).reviewStatus).toBe("CHANGES_REQUESTED");
     await submitReportForReview(daria, pl.id);
     await approveReport(tabitha, pl.id);
-    expect((await portalDocuments(owner, bakery.id)).some((d) => d.id === pl.id)).toBe(false); // approved, not yet delivered
-    await deliverReport(daria, pl.id);
+    // Tabitha's approval is the release: published to the client's portal with no separate step.
     expect((await portalDocuments(owner, bakery.id)).some((d) => d.id === pl.id)).toBe(true);
+    await deliverReport(daria, pl.id); // already delivered: nothing more happens
     await setPeriodStatus(daria, p.id, "READY_FOR_REVIEW");
     expect(await prisma.auditLog.count({ where: { action: { in: ["bookkeeping.report_submitted", "bookkeeping.report_approved", "bookkeeping.report_delivered"] } } })).toBe(4);
     // Approving reports doesn't open the Owner's Office for anyone else.

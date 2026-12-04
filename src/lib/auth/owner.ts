@@ -87,6 +87,10 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     // Coetha Accounting Review: internal findings, requests and approvals across bookkeeping clients.
     // Exceptions: only what Coetha couldn't resolve, why, and what she checked (owner only).
     { href: "/owner/exceptions", label: "Exceptions", show: access.isOwner },
+    // Statements approval: each reconciled month's P&L and Balance Sheet; one Approve publishes them.
+    { href: "/owner/statement-approvals", label: "Statements approval", show: access.isOwner },
+    // Books completion: every bookkeeping client, months reconciled, awaiting approval, published.
+    { href: "/owner/books-completion", label: "Books completion", show: access.isOwner },
     { href: "/owner/coetha-review", label: "Coetha Accounting Review", show: access.isOwner || c("coetha", "view") },
     { href: "/owner/automation", label: "Coetha & bank feeds", show: access.isOwner },
     { href: "/owner/bank-diagnostics", label: "Bank diagnostics", show: access.isOwner },

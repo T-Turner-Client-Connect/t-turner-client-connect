@@ -250,7 +250,7 @@ export async function reportStepAction(clientId: string, documentId: string, ste
     else if (step === "approve") await approveReport(actor, documentId);
     else await deliverReport(actor, documentId);
     refresh(clientId);
-    return step === "submit" ? "Sent to Tabitha for review." : step === "approve" ? "Approved. Staff can now deliver it to the client." : "Delivered to the client's portal.";
+    return step === "submit" ? "Sent to Tabitha for review." : step === "approve" ? "Approved and published to the client's portal; the client was notified." : "Delivered to the client's portal.";
   });
 }
 
@@ -429,5 +429,31 @@ export async function reviseTargetAction(clientId: string, periodId: string, _pr
     await reviseTarget(actor, clientId, periodId, { targetOn: str(fd, "targetOn"), reason: str(fd, "reason") });
     refresh(clientId);
     return "Revised estimate recorded. The original target stays on record.";
+  });
+}
+
+// --- Owner's Office: monthly statements approval ---------------------------------------------
+
+/** One Approve: finalizes, publishes to the client's portal under the month, notifies the client. */
+export async function approveMonthStatementsAction(clientId: string, year: number, month: number, _prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { approveMonthStatements } = await import("@/lib/services/statement-approvals");
+    const r = await approveMonthStatements(actor, clientId, year, month);
+    refresh(clientId);
+    revalidatePath("/owner", "layout");
+    return `Approved. ${r.published} statements for ${r.month} are published to the client's portal and the client was notified.`;
+  });
+}
+
+/** Return to Coetha for correction; nothing is published. */
+export async function returnMonthStatementsAction(clientId: string, year: number, month: number, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { returnMonthStatements } = await import("@/lib/services/statement-approvals");
+    await returnMonthStatements(actor, clientId, year, month, str(fd, "note"));
+    refresh(clientId);
+    revalidatePath("/owner", "layout");
+    return "Returned to Coetha with your note. Nothing was published.";
   });
 }

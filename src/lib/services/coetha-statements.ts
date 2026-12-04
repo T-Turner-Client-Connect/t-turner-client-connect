@@ -131,7 +131,7 @@ export async function runAutomaticStatements(opts: { today?: string; budgetMs?: 
   const failed: { clientId: string; month: string; error: string }[] = [];
   for (const { clientId } of clients) {
     for (const month of await monthsReadyForStatements(clientId, today)) {
-      if (Date.now() - started > budget) return { built, failed, more: true };
+      if (Date.now() - started > budget) return { built, failed, submitted: [], more: true };
       try {
         await prepareStatementsFromBooks(owner as Actor, clientId, month);
         await audit(prisma, { actorId: owner.id, action: "statements.auto_prepared", entityType: "Client", entityId: clientId, clientId, details: { month } });
@@ -141,5 +141,22 @@ export async function runAutomaticStatements(opts: { today?: string; budgetMs?: 
       }
     }
   }
-  return { built, failed, more: false };
+  // Coetha submits each reconciled month's statements to the Owner's Office approval queue.
+  const { submitMonthIfReady } = await import("./statement-approvals");
+  const submitted: { clientId: string; month: string }[] = [];
+  const [ty, tm] = today.split("-").map(Number);
+  for (const { clientId } of clients) {
+    const months = await prisma.document.findMany({ where: { clientId, reportType: "FINANCIAL_PACKET", deletedAt: null, supersededAt: null, visibility: "STAFF_ONLY", OR: [{ reviewStatus: null }, { reviewStatus: { in: ["DRAFT", "CHANGES_REQUESTED"] } }] }, select: { year: true, month: true } });
+    for (const { year, month } of months) {
+      if (Date.now() - started > budget) return { built, failed, submitted, more: true };
+      if (!year || !month || year * 12 + month >= ty * 12 + tm) continue;
+      try {
+        const r = await submitMonthIfReady(owner as Actor, clientId, year, month);
+        if (r.submitted) submitted.push({ clientId, month: ymOf(year, month) });
+      } catch (e) {
+        failed.push({ clientId, month: ymOf(year, month), error: e instanceof Error ? e.message.slice(0, 200) : "failed" });
+      }
+    }
+  }
+  return { built, failed, submitted, more: false };
 }

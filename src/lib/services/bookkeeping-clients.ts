@@ -375,12 +375,14 @@ export async function submitReportForReview(actor: Actor, documentId: string) {
   await audit(prisma, { actorId: actor.id, action: "bookkeeping.report_submitted", entityType: "Document", entityId: documentId, clientId: doc.clientId });
 }
 
-export async function approveReport(actor: Actor, documentId: string) {
+export async function approveReport(actor: Actor, documentId: string, opts: { deliver?: boolean; notify?: boolean } = {}) {
   await assertApprover(actor);
   const doc = await loadReport(documentId);
   if (doc.reviewStatus !== "AWAITING_REVIEW") throw new ValidationError("Only reports awaiting review can be approved.");
   await prisma.document.update({ where: { id: documentId }, data: { reviewStatus: "APPROVED", approvedAt: new Date(), approvedById: actor.id } });
   await audit(prisma, { actorId: actor.id, action: "bookkeeping.report_approved", entityType: "Document", entityId: documentId, clientId: doc.clientId });
+  // Tabitha's approval is the release: no separate publishing step.
+  if (opts.deliver !== false) await deliverReport(actor, documentId, { notify: opts.notify });
 }
 
 export async function requestReportChanges(actor: Actor, documentId: string, note: string) {
@@ -394,7 +396,7 @@ export async function requestReportChanges(actor: Actor, documentId: string, not
 }
 
 /** Publishes an approved report to the client's portal and sends the usual generic notice. */
-export async function deliverReport(actor: Actor, documentId: string) {
+export async function deliverReport(actor: Actor, documentId: string, opts: { notify?: boolean } = {}) {
   const doc = await loadReport(documentId);
   if (doc.reviewStatus !== "APPROVED") throw new ValidationError("Tabitha must approve this report before it's delivered.");
   if (doc.scanStatus !== "CLEAN") throw new ValidationError("This file hasn't passed the malware scan, so it can't be delivered.");
@@ -410,7 +412,7 @@ export async function deliverReport(actor: Actor, documentId: string) {
     ]),
     prisma.auditLog.create({ data: { actorId: actor.id, action: "bookkeeping.report_delivered", entityType: "Document", entityId: documentId, clientId: doc.clientId, details: older.length ? { replacedDelivered: older.map((o) => o.id) } : undefined } }),
   ]);
-  if (doc.scanStatus === "CLEAN") await notifyClientUsers(doc.clientId, "NEW_DOCUMENT", doc.id, doc.category);
+  if (doc.scanStatus === "CLEAN" && opts.notify !== false) await notifyClientUsers(doc.clientId, "NEW_DOCUMENT", doc.id, doc.category);
 }
 
 /** Delivers every approved report in a month (or one reporting period of it) — one notice per report, as usual. */
