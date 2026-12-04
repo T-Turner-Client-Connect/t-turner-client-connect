@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeUser, prisma, resetDb } from "./db";
 import { createClient } from "@/lib/services/clients";
+import { setAskClientOpen, setOwnerSwitch } from "@/lib/services/owner-switches";
 import { acceptPortalInvite, invitePortalUser } from "@/lib/services/portal-accounts";
 import { authorizeDownload, downloadToken, staffUploadDocument } from "@/lib/services/documents";
 import { linkSubmission, taxYearStatuses } from "@/lib/services/tax-center";
-import { addPerson, ensureClientPerson, identityCompletion, moveIdentityDocument, removeIdentityDocument, verifyIdentityDocument, identityOverview, ipPinStatus, revealIpPin, saveIpPin, setHasIpPin, uploadIdentityDocument } from "@/lib/services/identity";
+import { addPerson, ensureClientPerson, identityCompletion, moveIdentityDocument, removeIdentityDocument, verifyIdentityDocument, identityOverview, ipPinStatus, requestMissingIdentity, revealIpPin, saveIpPin, setHasIpPin, uploadIdentityDocument } from "@/lib/services/identity";
 import { classifyIdQuestion, fileQuestionnaireUploadByHand, moveQuestionnaireIdentity, spouseNameFrom } from "@/lib/services/identity-import";
 
 // Fictional clients, people and files only. A fake Jotform API serves the submissions and files.
@@ -167,6 +168,16 @@ describe("IRS IP PIN, Completed, and missing items", () => {
     expect(c.missing).toEqual(["Rowan Example's social security card"]); // license received (pending); birth certificate only asked for dependents
     expect(await prisma.task.count({ where: { clientId: s.client.id, title: { startsWith: "Identity documents still needed" } } })).toBe(1);
     expect(await prisma.notification.count({ where: { kind: "ID_NEEDS_ATTENTION" } })).toBe(0);
+    // Authorizing letters and announcements, or opening the client for bookkeeping questions, doesn't start
+    // identity notices: they have their own switch.
+    await prisma.ownerAccess.create({ data: { userId: s.admin.id, isPrimary: true } });
+    await setOwnerSwitch(s.admin, "clientRollout", true);
+    await setAskClientOpen(s.admin, s.client.id, true);
+    await requestMissingIdentity(s.client.id);
+    expect(await prisma.notification.count({ where: { kind: "ID_NEEDS_ATTENTION" } })).toBe(0);
+    await setOwnerSwitch(s.admin, "identityNotices", true);
+    await requestMissingIdentity(s.client.id);
+    expect(await prisma.notification.count({ where: { kind: "ID_NEEDS_ATTENTION", portalUserId: s.login.id } })).toBeGreaterThan(0);
   });
 
   it("the 2026 questionnaire isn't finished until the missing identity documents are uploaded (2025 and earlier unchanged)", async () => {

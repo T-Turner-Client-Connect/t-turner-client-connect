@@ -12,7 +12,9 @@ import { notifyClientUsers, staffUploadDocument } from "./documents";
 import { assertCanSendClientRequests } from "./bk-permissions";
 import { registryLabel } from "./bank-accounts";
 import { assertCoethaAllowed } from "./coetha-opt-out";
-import { clientRolloutAuthorized } from "./owner-switches";
+import { askClientOpen } from "./owner-switches";
+
+export const ASK_CLIENT_CLOSED = "This client isn't open for bookkeeping questions yet. Tabitha opens a client on its Ask Client page; nothing goes to the client until then.";
 
 /**
  * Targeted document requests to a business: monthly statements Coetha could not retrieve,
@@ -206,9 +208,9 @@ export async function createClientRequest(actor: Actor | null, clientId: string,
   if (!createdById) throw new ValidationError("No staff account to record the request under.");
   // Coetha's requests carry an explicit routing; staff requests are the staff member's own decision.
   const routing = source === "COETHA" ? classifyRequest({ kind: input.kind, docType: input.docType, bookkeepingAccountId: input.bookkeepingAccountId, accountType: acct?.accountType ?? null, ...input.routingHints, evidence: [input.routingHints?.evidence, input.instructions].filter(Boolean).join(" ") || null }) : null;
-  // Ask Client items never reach the client before Tabitha authorizes client communications.
-  // The office's other requests (including supporting requests) work as before.
-  const held = !!input.askClient && !(await clientRolloutAuthorized());
+  // Bookkeeping questions (Ask Client) are always prepared as drafts: only Tabitha sends them,
+  // one client at a time. The office's other requests (including supporting requests) work as before.
+  const held = !!input.askClient;
   const send = (opts.send ?? !!actor) && routing?.routing !== "REVIEW" && !held;
   const req = await prisma.documentRequest.create({
     data: {
@@ -232,8 +234,14 @@ export async function sendClientRequest(actor: Actor | null, clientId: string, r
   if (!draft) throw new ValidationError("Only a draft request can be sent.");
   // Unusual, sensitive or unclear requests: only Tabitha sends them, never Coetha on her own.
   if (draft.routing === "REVIEW" && !(actor && (await canApproveCoethaWork(actor)))) throw new ForbiddenError("Tabitha reviews this request before it goes to the client.");
-  if (draft.askClient && !(await clientRolloutAuthorized())) throw new ValidationError("Client communications are on hold. Nothing goes to the client until Tabitha authorizes client communications and rollout in the Owner's Office.");
+  if (draft.askClient) {
+    // Bookkeeping questions: never sent automatically; only Tabitha sends, and only to a client she opened.
+    if (!actor || !(await canApproveCoethaWork(actor))) throw new ForbiddenError("Only Tabitha sends bookkeeping questions to clients.");
+    if (!(await askClientOpen(clientId))) throw new ValidationError(ASK_CLIENT_CLOSED);
+  }
   if (!actor) {
+    // Coetha sends routine requests on her own only to clients Tabitha opened for questions.
+    if (!(await askClientOpen(clientId))) throw new ValidationError(ASK_CLIENT_CLOSED);
     // Coetha never sends anything on her own for a client who prefers no Coetha.
     await assertCoethaAllowed(clientId);
     // Coetha never sends what was already received or what isn't due yet.
