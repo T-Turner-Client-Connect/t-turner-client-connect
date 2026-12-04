@@ -83,8 +83,6 @@ async function coethaAuthor(clientId: string) {
 
 // --- Routing: which of Coetha's requests may go out on their own -----------------------------
 
-/** Deposits Coetha asks about: up to this total the request is routine; above it, Tabitha reviews first. */
-export const DEPOSIT_REVIEW_THRESHOLD_CENTS = 250_000;
 /** Below this confidence Coetha never sends anything on her own. */
 export const MIN_AUTO_CONFIDENCE = 0.7;
 /** Personal or tax-sensitive wording in the request or the transactions behind it. */
@@ -137,7 +135,8 @@ export function classifyRequest(r: RoutingInput): Routing {
     case "LOAN_AGREEMENT":
       return r.bookkeepingAccountId && (r.accountType === "LOAN" || r.accountType === "LINE_OF_CREDIT") ? routine("Loan documents for a registered loan account.") : review("Loan documents not tied to a known loan account.");
     case "BK_OTHER":
-      if (r.topic === "DEPOSITS") return (r.amountCents ?? Infinity) <= DEPOSIT_REVIEW_THRESHOLD_CENTS ? routine("Explanation of small deposits.") : review("Unexplained deposits above the review threshold.");
+      // No dollar threshold (Tabitha's policy): what a deposit was is a routine question at any amount.
+      if (r.topic === "DEPOSITS") return routine("Explanation of deposits.");
       if (r.topic === "TRANSFERS") return review("Transfers to an account we don't know — may be owner or related-party.");
       return review("Not a routine request.");
     default:

@@ -13,10 +13,9 @@ import { officeBookClientIds } from "./ledger";
  *      accounts whose ownership is VERIFIED (a statement shows the bank, the ending and the business);
  *      possible duplicates and flagged rows are never posted. There is no dollar limit: Tabitha's
  *      operating policy is exceptions-based. A row is held for her only when it is an exception
- *      (see postingException): a duplicate, an unidentified transfer or owner item, or payroll
- *      without its verified payroll report or with the owner's compensation unclassified. Rows
- *      below her confidence (an uncertain account classification) stay proposals. No dollar
- *      thresholds: none may be added without Tabitha's authorization;
+ *      (see postingException): a duplicate, or payroll while the business's tax classification
+ *      isn't set. Rows Coetha can't classify with confidence stay proposals for Tabitha. No dollar
+ *      thresholds or other approval steps may be added without Tabitha's authorization;
  *   2. reconciles each ended month of the year that isn't reconciled yet: a month is completed only
  *      when the bank's statement on file, read to the cent, agrees with the books (the existing rule).
  * Questions and exceptions stay as drafts for Tabitha. Everything is audited.
@@ -37,28 +36,17 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; ownFeedGls: Set<string>; classified: boolean }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean }): Promise<PostingException | null> {
   const checked = ["The bank account is verified from its statement.", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
   if (copies > 1) return { reason: "Duplicate: the same bank transaction is stored under more than one GL account.", checked };
   if (!target) return { reason: "Uncertain classification: no GL account proposed.", checked };
-  // Transfers, loans and owner items: routine only between the business's own connected accounts
-  // (e.g. a credit-card payment to a card whose own feed is in the books).
-  if (["ASSET", "LIABILITY", "EQUITY"].includes(target.type)) {
-    const own = ctx.ownFeedGls.has(target.id);
-    checked.push(own ? `${target.code} is one of the business's connected accounts.` : `${target.code} ${target.name} isn't one of the business's connected bank or card accounts.`);
-    if (!own) return { reason: target.type === "EQUITY" ? "Professional judgment: owner item (draw, contribution or distribution)." : "Unidentified transfer: the other side isn't one of the business's connected accounts.", checked };
-  }
-  // Payroll: posted from verified payroll reports, with the owner's compensation classified.
+  // Payroll: the owner's compensation is recorded by the business's tax classification (wages for an
+  // S corporation, a draw otherwise), so payroll waits only while that classification isn't set.
   if (PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) {
     checked.push(ctx.classified ? "The business's tax classification is set." : "The business's tax classification (entity type) isn't set.");
-    if (!ctx.classified) return { reason: "Professional judgment: payroll with the owner's compensation unclassified (tax classification not set).", checked };
-    const y = row.date.getUTCFullYear(), m = row.date.getUTCMonth() + 1;
-    const report = await prisma.document.findFirst({ where: { clientId, deletedAt: null, scanStatus: { not: "INFECTED" }, OR: [{ docType: "PAYROLL_REPORT" }, { category: "PAYROLL" }], AND: [{ OR: [{ year: y, month: m }, { periodStart: { lte: row.date }, periodEnd: { gte: row.date } }, { year: y, month: null }] }] }, select: { title: true } });
-    const ym = `${y}-${String(m).padStart(2, "0")}`;
-    checked.push(report ? `Payroll report on file: ${report.title}.` : `Searched the client's documents: no payroll report covering ${ym}.`);
-    if (!report) return { reason: `Missing documentation: no payroll report on file covering ${ym}.`, checked };
+    if (!ctx.classified) return { reason: "Payroll: the business's tax classification isn't set, so the owner's pay can't be recorded as wages or a draw yet.", checked };
   }
   return null;
 }
@@ -97,7 +85,6 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids } }, select: { providerId: true, accountId: true } }) : [];
       const twins = new Map<string, Set<string>>();
       for (const t of copies) twins.set(t.providerId!, (twins.get(t.providerId!) ?? new Set()).add(t.accountId));
-      const ownFeedGls = new Set((await prisma.bankConnectionAccount.findMany({ where: { connection: { clientId, status: { not: "DISCONNECTED" } }, ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!));
       const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });
       const classified = !!profile?.taxClassification && profile.taxClassification !== "OTHER_REVIEW";
       const full = await prisma.coethaProposal.findMany({ where: { id: { in: props.map((p) => p.id) } }, select: { id: true, payload: true } });
@@ -108,7 +95,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of props) {
         const r = byRow.get(p.bankTransactionId!);
         if (!r) continue;
-        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, ownFeedGls, classified });
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified });
         if (!ex) { ok.add(r.id); continue; }
         const kind = ex.reason.split(":")[0];
         held[kind] = (held[kind] ?? 0) + 1;

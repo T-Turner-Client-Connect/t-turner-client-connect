@@ -82,7 +82,7 @@ describe("Coetha's daily bookkeeping (standing authorization)", () => {
     const twin = await w.row("Fictional Utility", -4_000, 0.99, { providerId: "plaid-t1", source: "PLAID" });
     const second = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "1090", name: "Checking (duplicate feed)", type: "ASSET", subtype: "BANK" } });
     await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: second.id, date: new Date("2026-03-10"), amountCents: -4_000, description: "Fictional Utility", fingerprint: "fp-twin", providerId: "plaid-t1", source: "PLAID" } });
-    // A transfer to an account that isn't one of the business's connected accounts: unidentified.
+    // A transfer Coetha classified with confidence posts too (she asks only when she can't tell).
     const transfer = await w.row("ONLINE TRANSFER W849 (fictional)", -208_401, 0.99);
     await prisma.coethaProposal.update({ where: { id: transfer.p.id }, data: { payload: { ...(transfer.p.payload as object), accountId: second.id } } });
 
@@ -99,9 +99,7 @@ describe("Coetha's daily bookkeeping (standing authorization)", () => {
     expect((await why(payroll.p.id)).exception?.reason).toMatch(/tax classification/);
     expect(await status(twin.t.id)).toBe("UNREVIEWED");
     expect((await why(twin.p.id)).exception?.reason).toMatch(/^Duplicate/);
-    expect(await status(transfer.t.id)).toBe("UNREVIEWED");
-    expect((await why(transfer.p.id)).exception?.reason).toMatch(/^Unidentified transfer/);
-    expect((await why(transfer.p.id)).exception?.checked.join(" ")).toMatch(/isn't one of the business's connected/);
+    expect(await status(transfer.t.id)).toBe("POSTED");
     expect(await status(novel.t.id)).toBe("POSTED");
 
     // Classified, and a payroll report for March on file: routine payroll posts the next day.
