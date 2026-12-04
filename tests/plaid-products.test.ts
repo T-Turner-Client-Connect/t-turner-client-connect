@@ -7,6 +7,8 @@ import { completeBankLink, startBankLink, startBankReauth, syncConnection } from
 import { monitorConnectionAccount, prepareReconciliation, registerAccount } from "@/lib/services/bank-accounts";
 import { runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { optionalProducts } from "@/lib/plaid";
+import { PDFDocument, StandardFonts } from "pdf-lib";
+import { postYearEndOpening, runYearEndStatements } from "@/lib/services/coetha-year-end";
 
 /**
  * Plaid Statements and Liabilities (simulated Plaid; fictional data). Both stay off unless their
@@ -19,12 +21,14 @@ let statementsError: string | null = null;
 let linkRefusesStatements = false;
 let listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
 const PDF = new TextEncoder().encode("%PDF-1.4\n% fictional statement from the bank\n");
+let downloadBytes: Uint8Array = PDF;
 
 beforeEach(async () => {
   await resetDb();
   calls.length = 0;
   statementsError = null;
   linkRefusesStatements = false;
+  downloadBytes = PDF;
   listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
   process.env.PLAID_CLIENT_ID = "fictional-client-id";
   process.env.PLAID_SECRET = "fictional-sandbox-secret";
@@ -47,7 +51,7 @@ beforeEach(async () => {
         if (statementsError) return new Response(JSON.stringify({ error_code: statementsError, error_message: "fictional" }), { status: 400 });
         return json({ accounts: [{ account_id: "p-chk", account_mask: "0042", statements: listed }] });
       case "/statements/refresh": return json({ request_id: "refresh-fictional" });
-      case "/statements/download": return new Response(PDF, { status: 200, headers: { "Content-Type": "application/pdf" } });
+      case "/statements/download": return new Response(downloadBytes, { status: 200, headers: { "Content-Type": "application/pdf" } });
       case "/liabilities/get": return json({ accounts: [], liabilities: { credit: [{ account_id: "p-card", aprs: [{ apr_percentage: 21.99, apr_type: "purchase_apr" }], is_overdue: true, last_statement_balance: 642.18, last_statement_issue_date: "2026-10-31", minimum_payment_amount: 35, next_payment_due_date: "2026-11-25" }], mortgage: null, student: null } });
       default: return new Response(JSON.stringify({ error_code: "NOT_FOUND" }), { status: 404 });
     }
@@ -200,5 +204,67 @@ describe("Statements on an existing connection (Cheryle's case)", () => {
     const before = calls.filter((c) => c.path === "/statements/download").length;
     await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-06" });
     expect(calls.filter((c) => c.path === "/statements/download").length).toBe(before);
+  });
+});
+
+async function decemberPdf(name: string) {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage([612, 700]);
+  const rows = ["Pretend National Bank", name, "BUSINESS CHECKING", "Account ending 0042", "December 1, 2025 through December 31, 2025", "SUMMARY", "Beginning Balance $1,000.00", "Deposits & Credits $500.00 +", "Withdrawals $0.00 -", "Ending Balance $1,500.00", "DEPOSITS & CREDITS", "12/15 Mobile Deposit 500.00", "Total Deposits & Credits $500.00"];
+  let y = 680;
+  for (const l of rows) {
+    const m = /^(.*?)\s(\$?[\d,]+\.\d{2}.*)$/.exec(l);
+    if (m) { page.drawText(m[1], { x: 40, y, size: 9, font }); page.drawText(m[2], { x: 380, y, size: 9, font }); } else page.drawText(l, { x: 40, y, size: 9, font });
+    y -= 14;
+  }
+  return pdf.save();
+}
+
+describe("the prior year's December statement, through Plaid", () => {
+  it("is retrieved once, verifies the account, records the December 31 balance; the opening is posted only on Tabitha's confirmation", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    listed = [{ statement_id: "st-dec", month: 12, year: 2025, date_posted: "2026-01-03" }];
+    downloadBytes = await decemberPdf("LAKESIDE PRETEND BAKERY LLC");
+    const now = new Date("2026-12-04T18:00:00Z");
+    const r = await runYearEndStatements(now, { clientIds: [w.biz.id] });
+    expect(r.year).toBe(2025);
+    expect(calls.filter((c) => c.path === "/statements/download").map((c) => c.body.statement_id)).toEqual(["st-dec"]);
+    const doc = await prisma.document.findFirstOrThrow({ where: { clientId: w.biz.id, bookkeepingAccountId: w.chk.id, year: 2025, month: 12 } });
+    expect(doc).toMatchObject({ docType: "BANK_STATEMENT", visibility: "STAFF_ONLY" });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ownershipStatus).toBe("VERIFIED");
+    const { yearEndBalance } = await import("@/lib/services/coetha-year-end");
+    expect(await yearEndBalance(w.chk.id, 2025)).toMatchObject({ endingCents: 150000 });
+    // Retrieving posts nothing.
+    expect(await prisma.journalEntry.count({ where: { clientId: w.biz.id } })).toBe(0);
+    // Never downloaded (or paid for) again.
+    await runYearEndStatements(new Date("2026-12-05T18:00:00Z"), { clientIds: [w.biz.id] });
+    expect(calls.filter((c) => c.path === "/statements/download")).toHaveLength(1);
+    // Staff can't post the opening; Tabitha can, once.
+    await expect(postYearEndOpening(w.daria, w.biz.id, w.chk.id, 2025)).rejects.toThrow(/Only Tabitha/);
+    expect(await postYearEndOpening(w.tabitha, w.biz.id, w.chk.id, 2025)).toEqual({ date: "2026-01-01", cents: 150000 });
+    await expect(postYearEndOpening(w.tabitha, w.biz.id, w.chk.id, 2025)).rejects.toThrow(/already posted/);
+  });
+
+  it("when Plaid can't provide it, the specific reason is recorded; nothing is posted or verified", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    statementsError = "ADDITIONAL_CONSENT_REQUIRED";
+    await runYearEndStatements(new Date("2026-12-04T18:00:00Z"), { clientIds: [w.biz.id] });
+    const miss = await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.statement_unavailable", entityId: w.chk.id } });
+    expect((miss.details as { month: string; reason: string })).toMatchObject({ month: "2025-12", reason: expect.stringMatching(/hasn't consented to Statements.*Reconnect/) });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ownershipStatus).not.toBe("VERIFIED");
+    await expect(postYearEndOpening(w.tabitha, w.biz.id, w.chk.id, 2025)).rejects.toThrow(/isn't verified/);
+  });
+
+  it("a statement showing another business never verifies the account or gives an opening", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    listed = [{ statement_id: "st-dec", month: 12, year: 2025, date_posted: "2026-01-03" }];
+    downloadBytes = await decemberPdf("SOMEONE ELSE PRETEND LLC");
+    await runYearEndStatements(new Date("2026-12-04T18:00:00Z"), { clientIds: [w.biz.id] });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ownershipStatus).not.toBe("VERIFIED");
+    await expect(postYearEndOpening(w.tabitha, w.biz.id, w.chk.id, 2025)).rejects.toThrow(/isn't verified/);
   });
 });
