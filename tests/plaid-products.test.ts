@@ -51,7 +51,7 @@ beforeEach(async () => {
         if (statementsError) return new Response(JSON.stringify({ error_code: statementsError, error_message: "fictional" }), { status: 400 });
         return json({ accounts: [{ account_id: "p-chk", account_mask: "0042", statements: listed }] });
       case "/statements/refresh": return json({ request_id: "refresh-fictional" });
-      case "/statements/download": return new Response(downloadBytes, { status: 200, headers: { "Content-Type": "application/pdf" } });
+      case "/statements/download": return new Response(downloadBytes as unknown as BodyInit, { status: 200, headers: { "Content-Type": "application/pdf" } });
       case "/liabilities/get": return json({ accounts: [], liabilities: { credit: [{ account_id: "p-card", aprs: [{ apr_percentage: 21.99, apr_type: "purchase_apr" }], is_overdue: true, last_statement_balance: 642.18, last_statement_issue_date: "2026-10-31", minimum_payment_amount: 35, next_payment_due_date: "2026-11-25" }], mortgage: null, student: null } });
       default: return new Response(JSON.stringify({ error_code: "NOT_FOUND" }), { status: 404 });
     }
