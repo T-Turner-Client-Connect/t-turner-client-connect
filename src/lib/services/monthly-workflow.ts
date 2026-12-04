@@ -291,6 +291,9 @@ export async function runWorkflowMonitor(actor: Actor | null, clientId: string, 
     const rec = await prepareReconciliation(clientId, a.id, year, month, { today });
     if (!rec || !ended || rec.statementStatus !== "MISSING" || rec.endingBalanceCents != null) continue;
     const w = statementWindow(year, month, a.statementDay);
+    // A statement already filed for this account and month is never downloaded (or paid for) again.
+    const onFile = await prisma.document.count({ where: { clientId, deletedAt: null, bookkeepingAccountId: a.id, docType: { in: ["BANK_STATEMENT", "CARD_STATEMENT"] }, year, month } });
+    if (onFile) continue;
     const feed = a.ledgerAccountId ? await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId: a.ledgerAccountId, connection: { clientId, status: "ACTIVE" } }, select: { connectionId: true, providerAccountId: true } }) : null;
     const got = feed ? await activeStatementSource().fetchMonthly({ connectionId: feed.connectionId, providerAccountId: feed.providerAccountId, year, month }) : { available: false as const, reason: "Not connected" };
     if (got.available) {

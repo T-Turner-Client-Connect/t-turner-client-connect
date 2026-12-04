@@ -78,3 +78,21 @@ describe("Coetha's monthly monitor covers the whole year", () => {
     expect(new Set(all).size).toBe(all.length);
   });
 });
+
+describe("interrupted or repeated runs never post twice", () => {
+  it("two runs at once, or a rerun after an interruption: each proposal is posted once", async () => {
+    const w = await world();
+    await setOwnerSwitch(w.tabitha, "coetha", true);
+    await setOwnerSwitch(w.tabitha, "coethaAutoPost", true);
+    await prisma.bookkeepingAccount.update({ where: { id: w.acct.id }, data: { ownershipStatus: "VERIFIED" } });
+    const a = await w.row("Fictional Office Supply", -2500, 0.97);
+    const b = await w.row("Fictional Printer Paper", -1800, 0.95);
+    await Promise.all([runDailyCoethaBookkeeping(), runDailyCoethaBookkeeping()]);
+    // As if the day's run were interrupted and started again.
+    await prisma.auditLog.deleteMany({ where: { action: "coetha.daily_bookkeeping" } });
+    await runDailyCoethaBookkeeping();
+    for (const r of [a, b]) {
+      expect(await prisma.journalLine.count({ where: { entry: { clientId: w.biz.id }, accountId: w.supplies.id, debitCents: -r.t.amountCents } })).toBe(1);
+    }
+  });
+});

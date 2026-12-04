@@ -34,8 +34,9 @@ export const PLAID_STATEMENTS: StatementSource = {
       const st = acct?.statements?.find((s) => s.year === q.year && s.month === q.month);
       if (!st) {
         // Not gathered yet: ask Plaid to fetch the account's statements from the bank (at most once a
-        // day per connection). They arrive in Plaid's list later; the next check downloads them.
-        const recent = await prisma.auditLog.count({ where: { action: "banking.statements_refresh_requested", entityId: q.connectionId, createdAt: { gt: new Date(Date.now() - 24 * 3600_000) } } });
+        // week per connection). They arrive in Plaid's list later; the next check downloads them.
+        // At most once a week per connection: gathering may be billed, and the bank's statements don't change.
+        const recent = await prisma.auditLog.count({ where: { action: "banking.statements_refresh_requested", entityId: q.connectionId, createdAt: { gt: new Date(Date.now() - 7 * 24 * 3600_000) } } });
         if (!recent) {
           const start = `${q.year - 1}-12-01`;
           const end = new Date().toISOString().slice(0, 10);

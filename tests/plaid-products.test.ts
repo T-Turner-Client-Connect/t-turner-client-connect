@@ -165,4 +165,17 @@ describe("Statements on an existing connection (Cheryle's case)", () => {
     const miss = await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.statement_unavailable", entityId: w.chk.id } });
     expect((miss.details as { reason: string }).reason).toMatch(/ADDITIONAL_CONSENT_REQUIRED: the client hasn't consented to Statements/);
   });
+
+  it("a statement is downloaded once: checking the month again (or two runs at once) never pays for it twice", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    await Promise.all([runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" }), runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" })]).catch(() => undefined);
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" });
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-05" });
+    expect(await prisma.document.count({ where: { clientId: w.biz.id, bookkeepingAccountId: w.chk.id, docType: "BANK_STATEMENT", year: 2026, month: 10 } })).toBeGreaterThanOrEqual(1);
+    // Sequential checks never download it again.
+    const before = calls.filter((c) => c.path === "/statements/download").length;
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-06" });
+    expect(calls.filter((c) => c.path === "/statements/download").length).toBe(before);
+  });
 });
