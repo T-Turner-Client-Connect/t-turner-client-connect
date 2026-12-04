@@ -3,7 +3,7 @@ import { makeUser, prisma, resetDb } from "./db";
 import { createClient } from "@/lib/services/clients";
 import { saveProfile } from "@/lib/services/bookkeeping-clients";
 import { setupLedger } from "@/lib/services/ledger";
-import { completeBankLink, startBankLink, syncConnection } from "@/lib/services/banking";
+import { completeBankLink, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
 import { monitorConnectionAccount, prepareReconciliation, registerAccount } from "@/lib/services/bank-accounts";
 import { runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { optionalProducts } from "@/lib/plaid";
@@ -15,11 +15,15 @@ import { optionalProducts } from "@/lib/plaid";
  */
 
 const calls: { path: string; body: Record<string, unknown> }[] = [];
+let statementsError: string | null = null;
+let listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
 const PDF = new TextEncoder().encode("%PDF-1.4\n% fictional statement from the bank\n");
 
 beforeEach(async () => {
   await resetDb();
   calls.length = 0;
+  statementsError = null;
+  listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
   process.env.PLAID_CLIENT_ID = "fictional-client-id";
   process.env.PLAID_SECRET = "fictional-sandbox-secret";
   process.env.PLAID_ENV = "sandbox";
@@ -35,7 +39,10 @@ beforeEach(async () => {
       case "/item/public_token/exchange": return json({ access_token: "access-sandbox-fictional", item_id: "item-fictional" });
       case "/accounts/get": return json({ accounts: [{ account_id: "p-chk", name: "Operating", mask: "0042", type: "depository", subtype: "checking" }, { account_id: "p-card", name: "Pretend Card", mask: "7001", type: "credit", subtype: "credit card" }], item: {} });
       case "/transactions/sync": return json({ added: [], modified: [], removed: [], next_cursor: "c-1", has_more: false });
-      case "/statements/list": return json({ accounts: [{ account_id: "p-chk", account_mask: "0042", statements: [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }] }] });
+      case "/statements/list":
+        if (statementsError) return new Response(JSON.stringify({ error_code: statementsError, error_message: "fictional" }), { status: 400 });
+        return json({ accounts: [{ account_id: "p-chk", account_mask: "0042", statements: listed }] });
+      case "/statements/refresh": return json({ request_id: "refresh-fictional" });
       case "/statements/download": return new Response(PDF, { status: 200, headers: { "Content-Type": "application/pdf" } });
       case "/liabilities/get": return json({ accounts: [], liabilities: { credit: [{ account_id: "p-card", aprs: [{ apr_percentage: 21.99, apr_type: "purchase_apr" }], is_overdue: true, last_statement_balance: 642.18, last_statement_issue_date: "2026-10-31", minimum_payment_amount: 35, next_payment_due_date: "2026-11-25" }], mortgage: null, student: null } });
       default: return new Response(JSON.stringify({ error_code: "NOT_FOUND" }), { status: 404 });
@@ -79,7 +86,7 @@ describe("off by default", () => {
 
 describe("when Tabitha enables them", () => {
   it("Link adds consent for the enabled products only", () => {
-    expect(optionalProducts({ PLAID_STATEMENTS_ENABLED: "true" }, new Date("2026-11-04T12:00:00Z"))).toEqual({ additional_consented_products: ["statements"], statements: { start_date: "2025-11-04", end_date: "2026-11-04" } });
+    expect(optionalProducts({ PLAID_STATEMENTS_ENABLED: "true" }, new Date("2026-11-04T12:00:00Z"))).toEqual({ additional_consented_products: ["statements"], statements: { start_date: "2025-01-01", end_date: "2026-11-04" } });
     expect(optionalProducts({ PLAID_LIABILITIES_ENABLED: "true" })).toEqual({ additional_consented_products: ["liabilities"] });
     expect(optionalProducts({})).toEqual({});
   });
@@ -118,5 +125,57 @@ describe("when Tabitha enables them", () => {
     calls.length = 0;
     await expect(syncConnection(w.conn.id, "MANUAL", w.daria)).rejects.toThrow();
     expect(calls.length).toBe(0);
+  });
+});
+
+describe("Statements on an existing connection (Cheryle's case)", () => {
+  it("Reconnect asks for Statements consent too, so a connection made before Statements was on can gain it", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    const body = calls.find((c) => c.path === "/link/token/create")!.body;
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", additional_consented_products: ["statements"] });
+  });
+
+  it("a month the bank hasn't provided yet: Plaid is asked to gather the statements, once a day; the reason is recorded", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    listed = []; // nothing gathered yet
+    await runWorkflowMonitor(null, w.biz.id, 2026, 9, { today: "2026-11-04" });
+    expect(calls.filter((c) => c.path === "/statements/refresh")).toHaveLength(1);
+    expect(calls.find((c) => c.path === "/statements/refresh")!.body).toMatchObject({ start_date: "2025-12-01" });
+    const miss = await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.statement_unavailable", entityId: w.chk.id } });
+    expect((miss.details as { reason: string }).reason).toMatch(/Plaid was asked to gather/);
+    // The same day: not asked again.
+    await runWorkflowMonitor(null, w.biz.id, 2026, 8, { today: "2026-11-04" });
+    expect(calls.filter((c) => c.path === "/statements/refresh")).toHaveLength(1);
+    // Once Plaid has them, the next check downloads the month.
+    listed = [{ statement_id: "st-sep", month: 9, year: 2026, date_posted: "2026-10-02" }];
+    await prisma.auditLog.deleteMany({ where: { action: "coetha.workflow_checked" } });
+    await runWorkflowMonitor(null, w.biz.id, 2026, 9, { today: "2026-11-04" });
+    expect(calls.filter((c) => c.path === "/statements/download").map((c) => c.body.statement_id)).toContain("st-sep");
+  });
+
+  it("missing consent is reported in plain words (the client signs in once through Reconnect)", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    statementsError = "ADDITIONAL_CONSENT_REQUIRED";
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" });
+    const miss = await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.statement_unavailable", entityId: w.chk.id } });
+    expect((miss.details as { reason: string }).reason).toMatch(/ADDITIONAL_CONSENT_REQUIRED: the client hasn't consented to Statements/);
+  });
+
+  it("a statement is downloaded once: checking the month again (or two runs at once) never pays for it twice", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const w = await world();
+    await Promise.all([runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" }), runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" })]).catch(() => undefined);
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-04" });
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-05" });
+    expect(await prisma.document.count({ where: { clientId: w.biz.id, bookkeepingAccountId: w.chk.id, docType: "BANK_STATEMENT", year: 2026, month: 10 } })).toBeGreaterThanOrEqual(1);
+    // Sequential checks never download it again.
+    const before = calls.filter((c) => c.path === "/statements/download").length;
+    await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: "2026-11-06" });
+    expect(calls.filter((c) => c.path === "/statements/download").length).toBe(before);
   });
 });

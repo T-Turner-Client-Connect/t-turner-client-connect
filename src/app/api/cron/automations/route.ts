@@ -5,7 +5,6 @@ import { syncStaleSquareBilling } from "@/lib/services/square-billing";
 import { reconcileSquareInvoices } from "@/lib/services/square-invoicing";
 import { runDailyBankRetrieval } from "@/lib/services/banking";
 import { runDailyCoetha } from "@/lib/services/coetha";
-import { runDailyWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { runBillingSchedules } from "@/lib/services/billing-schedules";
 import { runAccessReviewReminders } from "@/lib/services/access-review";
 import { generateCycles } from "@/lib/services/payroll-taxes";
@@ -44,7 +43,9 @@ export async function POST(req: Request) {
   const coetha = await runDailyCoetha().catch(() => ({ error: "failed" }));
   // Coetha's monthly workflow monitor (rules only, no AI call): reconciliations, draft requests and
   // recommendations for Tabitha. Requests go out only if Tabitha's auto-send setting is on.
-  const workflow = await runDailyWorkflowMonitor().catch(() => ({ error: "failed" }));
+  // Coetha's monthly monitor (every month of the year not reconciled yet) and her daily bookkeeping
+  // run in their own hourly job (netlify/functions/coetha-daily-cron.mts), each with its own time budget.
+  const workflow = { movedTo: "coetha-daily" };
   // Recurring invoice schedules and payment plans Tabitha approved: each due cycle becomes one draft
   // invoice (idempotent). Sent only if she turned on auto-send AND live sending is on; Square only
   // through the existing send path with its own switch. Bookkeeping subscriptions in Square are untouched.

@@ -2,7 +2,7 @@ import "server-only";
 import { prisma } from "@/lib/prisma";
 import { audit } from "@/lib/audit";
 import { decryptSecret } from "@/lib/crypto";
-import { currentPlaidMode, envOfMode, liabilitiesFlag, liabilitiesGet, PlaidError, statementsDownload, statementsFlag, statementsList } from "@/lib/plaid";
+import { currentPlaidMode, envOfMode, liabilitiesFlag, liabilitiesGet, PlaidError, statementsDownload, statementsFlag, statementsList, statementsRefresh } from "@/lib/plaid";
 import { REQUEST_FROM_CLIENT, statementSource, type StatementQuery, type StatementResult, type StatementSource } from "@/lib/statement-retrieval";
 
 /**
@@ -32,12 +32,34 @@ export const PLAID_STATEMENTS: StatementSource = {
       const list = await statementsList(u.token);
       const acct = list.accounts?.find((a) => a.account_id === q.providerAccountId);
       const st = acct?.statements?.find((s) => s.year === q.year && s.month === q.month);
-      if (!st) return { available: false, reason: "The bank hasn't provided this statement through Plaid." };
+      if (!st) {
+        // Not gathered yet: ask Plaid to fetch the account's statements from the bank (at most once a
+        // week per connection). They arrive in Plaid's list later; the next check downloads them.
+        // At most once a week per connection: gathering may be billed, and the bank's statements don't change.
+        const recent = await prisma.auditLog.count({ where: { action: "banking.statements_refresh_requested", entityId: q.connectionId, createdAt: { gt: new Date(Date.now() - 7 * 24 * 3600_000) } } });
+        if (!recent) {
+          const start = `${q.year - 1}-12-01`;
+          const end = new Date().toISOString().slice(0, 10);
+          await statementsRefresh(u.token, start, end);
+          await audit(prisma, { actorId: null, action: "banking.statements_refresh_requested", entityType: "BankConnection", entityId: q.connectionId, clientId: u.conn.clientId, details: { start, end, listed: acct?.statements?.length ?? 0 } });
+          return { available: false, reason: `Not in Plaid's statement list yet (${acct?.statements?.length ?? 0} listed for this account); Plaid was asked to gather the bank's statements from ${start}. Checked again on the next run.` };
+        }
+        return { available: false, reason: `The bank hasn't provided this statement through Plaid yet (${acct?.statements?.length ?? 0} statements listed for this account).` };
+      }
       const pdf = await statementsDownload(u.token, st.statement_id);
       // Plaid returns the PDF; the ending balance isn't in the list, so staff (or Liabilities) supply it.
       return { available: true, pdf, statementDate: st.date_posted ?? `${q.year}-${String(q.month).padStart(2, "0")}-28`, endingBalanceCents: null };
     } catch (err) {
-      return { available: false, reason: err instanceof PlaidError ? `Plaid: ${err.code}` : "Statement retrieval failed." };
+      if (!(err instanceof PlaidError)) return { available: false, reason: "Statement retrieval failed." };
+      const why: Record<string, string> = {
+        ADDITIONAL_CONSENT_REQUIRED: "the client hasn't consented to Statements on this connection: they sign in once through Reconnect to approve it",
+        PRODUCTS_NOT_SUPPORTED: "this bank doesn't offer statements through Plaid",
+        PRODUCT_NOT_ENABLED: "Statements isn't enabled for this connection in Plaid",
+        INVALID_PRODUCT: "Statements isn't available for this connection",
+        PRODUCT_NOT_READY: "Plaid is still gathering this connection's statements",
+        ITEM_LOGIN_REQUIRED: "the client needs to sign in to the bank again",
+      };
+      return { available: false, reason: `Plaid ${err.code}: ${why[err.code] ?? err.message}` };
     }
   },
 };
