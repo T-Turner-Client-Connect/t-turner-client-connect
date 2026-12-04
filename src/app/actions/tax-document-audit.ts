@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { requireUser } from "@/lib/auth/session";
 import { run, type ActionState } from "@/lib/action";
-import { continueTaxDocumentAudit, releaseNameOnlyVerified, restoreAuditHidden, startTaxDocumentAudit } from "@/lib/services/tax-document-audit";
+import { continueTaxDocumentAudit, releaseNameOnlyVerified, releaseSelfIdHolds, restoreAuditHidden, startTaxDocumentAudit } from "@/lib/services/tax-document-audit";
 
 export async function startTaxAuditAction(_prev: ActionState): Promise<ActionState> {
   const actor = await requireUser();
@@ -32,6 +32,15 @@ export async function restoreAuditHiddenAction(_prev: ActionState): Promise<Acti
   return run(async () => {
     const r = await restoreAuditHidden(actor);
     revalidatePath("/owner/tax-document-audit");
-    return `Restored ${r.restored} document${r.restored === 1 ? "" : "s"} to the portal. Still hidden: ${r.heldId} held for another client's SSN/EIN, ${r.heldName} held for another client's name only, ${r.heldOther} held for another reason, ${r.moved} moved to another client, ${r.notClean} not scanned clean, and ${r.staffOnlyBefore} that were already staff-only before the audit. See the breakdown below.`;
+    return `Restored ${r.restored} document${r.restored === 1 ? "" : "s"} to the portal. ${r.held} are held for your decision, ${r.moved} were moved to another client, ${r.notClean} haven't passed the virus scan, and ${r.staffOnlyBefore} were already staff-only before the audit. See the breakdown below.`;
+  });
+}
+
+export async function releaseSelfIdHoldsAction(_prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const r = await releaseSelfIdHolds(actor);
+    revalidatePath("/owner/tax-document-audit");
+    return `Released ${r.released} document${r.released === 1 ? "" : "s"} back to their client's portal. ${r.kept} stay held: checked again, they now show another client's details.`;
   });
 }

@@ -298,3 +298,28 @@ export async function matchGlAccountsAction(_prev: ActionState): Promise<ActionS
     return `Duplicate links corrected: ${d.fixed.length} · Linked to existing GL accounts: ${n("LINKED_EXISTING")} · New GL accounts created: ${n("CREATED")} · Left for you (in question, unclear, not verified, or duplicates holding activity): ${n("IN_QUESTION") + n("AMBIGUOUS") + n("NOT_VERIFIED") + d.proposals.length}.`;
   });
 }
+
+/** Tabitha: retrieve the prior year's December statement through Plaid now, for one business. */
+export async function retrieveYearEndAction(clientId: string, _prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { isReportApprover } = await import("@/lib/services/bookkeeping-clients");
+    if (!(await isReportApprover(actor))) throw new ForbiddenError("Only Tabitha runs this.");
+    const { runYearEndStatements } = await import("@/lib/services/coetha-year-end");
+    const r = await runYearEndStatements(new Date(), { budgetMs: 20_000, clientIds: [clientId], force: true });
+    revalidatePath("/owner/automation");
+    if (!r.results.length) return `Nothing to retrieve: the December ${r.year} statement is already on file and read, or no connected account is monitored.`;
+    return r.results.map((x) => `December ${r.year}: ${x.result}`).join(" · ");
+  });
+}
+
+/** Tabitha's confirmation: the books' opening cash on January 1 from the December statement's ending balance. */
+export async function postYearEndOpeningAction(clientId: string, registryId: string, year: number, _prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { postYearEndOpening } = await import("@/lib/services/coetha-year-end");
+    const r = await postYearEndOpening(actor, clientId, registryId, year);
+    revalidatePath("/owner/automation");
+    return `Opening cash ${(r.cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" })} posted on ${r.date}, from the bank's December ${year} statement.`;
+  });
+}

@@ -221,6 +221,9 @@ async function auditOne(actor: Actor, runId: string, documentId: string, cache: 
     return record(actor, runId, documentId, "MOVED", `Belongs to ${v.to.label}: ${v.proof.join(", ")}${how}.`, { ...base, action: `Moved to ${v.to.label} (staff-only until reviewed); removed from the wrong client`, movedToClientId: v.to.id, clientId: before.clientId });
   }
   if (v.verdict === "HOLD" || v.verdict === "MOVE") {
+    // Tabitha already decided this document stays with this client: never held or moved again by the audit.
+    const kept = await prisma.auditLog.findFirst({ where: { action: "document.ownership_kept", entityId: documentId }, orderBy: { createdAt: "desc" }, select: { createdAt: true } });
+    if (kept) return record(actor, runId, documentId, "VERIFIED_NAME", `Kept with this client by Tabitha's decision (${kept.createdAt.toISOString().slice(0, 10)}); the check found: ${v.verdict === "HOLD" ? v.reason : "another client's details"}`, { ...base, action: "None needed (your decision)" });
     const reason = v.verdict === "MOVE" ? `It looks like ${v.to.label}'s (${v.proof.join(", ")}), but it's tied to a firm record, so it isn't moved automatically.` : v.reason;
     const candidates = v.verdict === "MOVE" ? [{ id: v.to.id, label: v.to.label }] : v.candidates;
     if (!before.ownershipHold) await holdForOwnershipReview(actor, documentId, reason, candidates, by);
@@ -423,14 +426,25 @@ export async function kickTaxAuditWorker() {
 /** Why a hidden 2022–2025 tax document is hidden. */
 export const HIDDEN_REASON = {
   RESTORABLE: "Hidden by the audit; can be restored",
-  HELD_ID: "Held: another client's SSN or EIN (or conflicting identifiers) is printed on it",
-  HELD_NAME: "Held: another client's name is printed on it (no SSN/EIN proves whose it is)",
+  HELD_SELF_ID: "Held: this client's name is on it, but the SSN/EIN printed isn't the one on file for this client (often a spouse's or dependent's form, or an SSN missing from the client record); no other client's SSN/EIN is on it",
+  HELD_OTHER_ID: "Held: an SSN or EIN printed on it is on file for ANOTHER client",
+  HELD_MULTI: "Held: more than one client's name and SSN/EIN are on it, and nothing identifies the client it's filed under",
+  HELD_NAME: "Held: another client's name is printed on it, and the client it's filed under isn't (no SSN/EIN proves whose it is)",
   HELD_OTHER: "Held for ownership review (other reason)",
   MOVED: "Moved to another client by the audit (staff-only until reviewed)",
   NOT_CLEAN: "Hidden by the audit, but the file hasn't passed the virus scan",
   STAFF_ONLY_BEFORE: "Staff-only before the audit (the audit didn't change it)",
 } as const;
 export type HiddenReason = keyof typeof HIDDEN_REASON;
+
+/** The hold's rule, from the reason the ownership check wrote (document-ownership.ts assessOwnership). */
+export function holdRule(reason: string): HiddenReason {
+  if (/doesn't match the one on file for this client/.test(reason)) return "HELD_SELF_ID";
+  if (/is the one on file for /.test(reason)) return "HELD_OTHER_ID";
+  if (/More than one client's name and identifiers/.test(reason)) return "HELD_MULTI";
+  if (/(is|are) named on this tax document/.test(reason)) return "HELD_NAME";
+  return "HELD_OTHER";
+}
 
 /** Every 2022–2025 tax document not visible in the portal, and why. */
 async function hiddenTaxDocuments() {
@@ -445,23 +459,45 @@ async function hiddenTaxDocuments() {
     const hiddenBy = list.find((i) => i.action?.startsWith("Hidden") && i.visibilityBefore === "PUBLISHED");
     const hold = d.ownershipHold as { reason?: string; visibilityBefore?: string } | null;
     let reason: HiddenReason;
-    if (hold) {
-      const r = hold.reason ?? "";
-      reason = /is named on this tax document|are named on this tax document/.test(r) ? "HELD_NAME" : /identifier|SSN|EIN/i.test(r) ? "HELD_ID" : "HELD_OTHER";
-    } else if (latest?.outcome === "MOVED" && latest.movedToClientId === d.clientId) reason = "MOVED";
+    if (hold) reason = holdRule(hold.reason ?? "");
+    else if (latest?.outcome === "MOVED" && latest.movedToClientId === d.clientId) reason = "MOVED";
     else if (hiddenBy) reason = d.scanStatus === "CLEAN" ? "RESTORABLE" : "NOT_CLEAN";
     else reason = "STAFF_ONLY_BEFORE";
     return { id: d.id, clientId: d.clientId, title: d.title, year: d.year, client: d.client?.displayName ?? "(client)", reason, holdBefore: hold?.visibilityBefore ?? null, detail: hold?.reason ?? latest?.detail ?? null };
   });
 }
 
-/** Counts of hidden documents by reason (for the audit page). */
+/** Counts of hidden documents by reason, and up to 40 examples of each held group (for the audit page). */
 export async function hiddenBreakdown(actor: Actor) {
   await owner(actor);
   const all = await hiddenTaxDocuments();
   const counts = Object.fromEntries(Object.keys(HIDDEN_REASON).map((k) => [k, 0])) as Record<HiddenReason, number>;
   for (const d of all) counts[d.reason]++;
-  return { total: all.length, counts, held: all.filter((d) => d.reason.startsWith("HELD")).slice(0, 300) };
+  const examples = Object.fromEntries((Object.keys(HIDDEN_REASON) as HiddenReason[]).filter((k) => k.startsWith("HELD")).map((k) => [k, all.filter((d) => d.reason === k).slice(0, 40)])) as Partial<Record<HiddenReason, typeof all>>;
+  return { total: all.length, counts, examples };
+}
+
+/**
+ * Tabitha's release of one held group: "this client's name is on it, but the SSN/EIN printed isn't
+ * the one on file for this client, and no other client's SSN/EIN or name is on it". Each document
+ * is checked again at release: it is released only if the check still finds exactly that (nothing
+ * of another client's on it); anything else stays held. Released documents go back to what they
+ * were before the hold, are recorded as kept by Tabitha, and later audit runs don't hold them again.
+ */
+export async function releaseSelfIdHolds(actor: Actor) {
+  await owner(actor);
+  const all = (await hiddenTaxDocuments()).filter((d) => d.reason === "HELD_SELF_ID");
+  const cache = {};
+  let released = 0, kept = 0;
+  for (const d of all) {
+    const v = await assessOwnership(d.id, cache as never, { includeFirmRecords: true });
+    if (!(v.verdict === "HOLD" && holdRule(v.reason) === "HELD_SELF_ID")) { kept++; continue; }
+    await decideHeldDocument(actor, d.id, { moveTo: null });
+    await audit(prisma, { actorId: actor.id, action: "tax_document_audit.self_id_released", entityType: "Document", entityId: d.id, clientId: d.clientId, details: { reason: v.reason.slice(0, 300) } });
+    released++;
+  }
+  await audit(prisma, { actorId: actor.id, action: "tax_document_audit.self_id_release_ran", entityType: "TaxDocumentAuditRun", entityId: "all", details: { released, kept } });
+  return { released, kept };
 }
 
 /**
@@ -483,9 +519,7 @@ export async function restoreAuditHidden(actor: Actor) {
   const count = (r: HiddenReason) => all.filter((d) => d.reason === r).length;
   const result = {
     restored,
-    heldId: count("HELD_ID"),
-    heldName: count("HELD_NAME"),
-    heldOther: count("HELD_OTHER"),
+    held: all.filter((d) => d.reason.startsWith("HELD")).length,
     moved: count("MOVED"),
     notClean: count("NOT_CLEAN"),
     staffOnlyBefore: count("STAFF_ONLY_BEFORE"),
