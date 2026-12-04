@@ -4,7 +4,7 @@ import { Prisma } from "@prisma/client";
 import { PDFDocument } from "pdf-lib";
 import { createClient } from "@/lib/services/clients";
 import { staffUploadDocument } from "@/lib/services/documents";
-import { hiddenBreakdown, restoreAuditHidden } from "@/lib/services/tax-document-audit";
+import { hiddenBreakdown, holdRule, restoreAuditHidden } from "@/lib/services/tax-document-audit";
 
 // Fictional people and returns only.
 beforeEach(async () => { await resetDb(); });
@@ -55,7 +55,7 @@ describe("restoring what the audit hid", () => {
 
     await expect(restoreAuditHidden(w.staff as never)).rejects.toThrow();
     const r = await restoreAuditHidden(w.tabitha as never);
-    expect(r).toEqual({ restored: 3, heldId: 1, heldName: 1, heldOther: 0, moved: 1, notClean: 1, staffOnlyBefore: 2 });
+    expect(r).toEqual({ restored: 3, held: 2, moved: 1, notClean: 1, staffOnlyBefore: 2 });
 
     const vis = async (id: string) => (await prisma.document.findUniqueOrThrow({ where: { id } })).visibility;
     expect(await vis(unreadable.id)).toBe("PUBLISHED");
@@ -64,8 +64,19 @@ describe("restoring what the audit hid", () => {
     for (const d of [wasStaffOnly, held, heldName, moved, infected, deleted, staffChoice]) expect(await vis(d.id)).toBe("STAFF_ONLY");
     expect(await prisma.document.findUniqueOrThrow({ where: { id: unreadable.id } })).toMatchObject({ needsReview: false });
     expect(await prisma.auditLog.count({ where: { action: "tax_document_audit.restored" } })).toBe(3);
-    expect((await hiddenBreakdown(w.tabitha as never)).counts).toMatchObject({ RESTORABLE: 0, HELD_ID: 1, HELD_NAME: 1, MOVED: 1 });
+    expect((await hiddenBreakdown(w.tabitha as never)).counts).toMatchObject({ RESTORABLE: 0, HELD_OTHER: 1, HELD_NAME: 1, MOVED: 1 });
+    expect((await hiddenBreakdown(w.tabitha as never)).examples.HELD_NAME?.map((d) => d.id)).toEqual([heldName.id]);
     // Running it again changes nothing.
     expect(await restoreAuditHidden(w.tabitha as never)).toMatchObject({ restored: 0 });
+  });
+});
+
+describe("hold rules", () => {
+  it("groups each hold by the rule that raised it", () => {
+    expect(holdRule("The name matches, but the SSN printed on it doesn't match the one on file for this client.")).toBe("HELD_SELF_ID");
+    expect(holdRule("The name matches this client, but an SSN or EIN printed on it is the one on file for Fictional Person.")).toBe("HELD_OTHER_ID");
+    expect(holdRule("More than one client's name and identifiers are printed on it (A, B), and nothing on it identifies the client it is filed under.")).toBe("HELD_MULTI");
+    expect(holdRule("Fictional Person is named on this tax document and the client it is filed under isn't; no identifier on file proves whose it is.")).toBe("HELD_NAME");
+    expect(holdRule("Something else.")).toBe("HELD_OTHER");
   });
 });

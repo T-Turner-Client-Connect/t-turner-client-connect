@@ -817,7 +817,15 @@ export async function bankFeedSummary() {
         const net = after._sum.amountCents ?? 0;
         yearEnd = { date: `${y}-12-31`, cents: liability ? a.currentBalanceCents + net : a.currentBalanceCents - net };
       }
-      accounts.push({ id: a.id, name: a.name, mask: a.mask, gl: gl ? `${gl.code} ${gl.name}` : null, rows: agg._count, earliest: agg._min.date, latest: agg._max.date, duplicates: Number(dupes[0]?.n ?? 0), balanceCents: a.currentBalanceCents, balanceAsOf: a.balanceAsOf, yearEnd });
+      // The December 31 balance from the bank's own December statement (retrieved through Plaid), or why it isn't here.
+      const prior = Number(new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4)) - 1;
+      const reg = a.ledgerAccountId ? await prisma.bookkeepingAccount.findFirst({ where: { clientId: c.clientId, ledgerAccountId: a.ledgerAccountId }, select: { id: true, ownershipStatus: true, ownershipNote: true } }) : null;
+      const { yearEndBalance } = await import("./coetha-year-end");
+      const stmt = reg ? await yearEndBalance(reg.id, prior) : null;
+      const miss = reg && !stmt ? await prisma.auditLog.findFirst({ where: { entityId: reg.id, action: { in: ["coetha.statement_unavailable", "coetha.year_end_unreadable"] }, OR: [{ details: { path: ["month"], equals: `${prior}-12` } }, { details: { path: ["year"], equals: prior } }] }, orderBy: { createdAt: "desc" }, select: { createdAt: true, details: true } }) : null;
+      const book = await prisma.ledgerBook.findUnique({ where: { clientId: c.clientId }, select: { openingDate: true } });
+      const yearEndStatement = { year: prior, cents: stmt?.endingCents ?? null, reason: miss ? (miss.details as { reason?: string }).reason ?? null : null, reasonAt: miss?.createdAt ?? null, registryId: reg?.id ?? null, ownership: reg?.ownershipStatus ?? null, ownershipNote: reg?.ownershipNote ?? null, openingPosted: !!book?.openingDate };
+      accounts.push({ id: a.id, name: a.name, mask: a.mask, gl: gl ? `${gl.code} ${gl.name}` : null, rows: agg._count, earliest: agg._min.date, latest: agg._max.date, duplicates: Number(dupes[0]?.n ?? 0), balanceCents: a.currentBalanceCents, balanceAsOf: a.balanceAsOf, yearEnd, yearEndStatement });
     }
     // What this connection may use (Transactions, Statements...), straight from Plaid.
     let products: { consented: string[]; statements: "YES" | "NO" | "UNKNOWN"; error?: string } = { consented: [], statements: "UNKNOWN" };

@@ -9,7 +9,7 @@ import { ownerSwitches } from "@/lib/services/owner-switches";
 import { coethaKeyPresent, coethaModel } from "@/lib/coetha-model";
 import { COETHA_PRIVACY } from "@/lib/services/coetha";
 import { PLAID_MODE_TEXT, plaidMode } from "@/lib/plaid";
-import { matchGlAccountsAction, ownerSwitchAction } from "@/app/actions/coetha";
+import { matchGlAccountsAction, ownerSwitchAction, postYearEndOpeningAction, retrieveYearEndAction } from "@/app/actions/coetha";
 import { prisma } from "@/lib/prisma";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 
@@ -112,6 +112,34 @@ export default async function OwnerAutomationPage() {
                     {c.statements.refreshRequestedAt && <> · Plaid asked to gather the bank&apos;s statements {fmtDateTime(c.statements.refreshRequestedAt)}</>}
                     {c.statements.lastMiss && <> · Last time one wasn&apos;t available ({c.statements.lastMiss.month}, {fmtDateTime(c.statements.lastMiss.at)}): <span className="text-amber-800">{c.statements.lastMiss.reason}</span></>}
                   </p>
+                  <div className="mt-2 space-y-1 text-xs" data-testid="feed-year-end">
+                    {c.accounts.filter((a) => a.yearEndStatement.registryId).map((a) => {
+                      const y = a.yearEndStatement;
+                      const usdOf = (n: number) => (n / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+                      return (
+                        <div key={a.id}>
+                          <p>
+                            <strong>December {y.year} statement, {a.name}{a.mask ? ` ••${a.mask}` : ""}:</strong>{" "}
+                            {y.cents != null ? <span className="text-emerald-800">retrieved and read: December 31 balance {usdOf(y.cents)}</span> : y.reason ? <span className="text-amber-800">not available ({fmtDateTime(y.reasonAt!)}): {y.reason}</span> : <span className="text-slate-600">not retrieved yet</span>}
+                            {" · "}Ownership: {y.ownership === "VERIFIED" ? <span className="text-emerald-800">verified</span> : y.ownership === "IN_QUESTION" ? <span className="text-red-800">in question</span> : <span className="text-slate-600">not verified yet</span>}{y.ownershipNote ? ` (${y.ownershipNote})` : ""}
+                            {" · "}Opening balance in the books: {y.openingPosted ? "posted" : "not posted"}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            {y.cents == null && primary && (
+                              <ActionForm action={retrieveYearEndAction.bind(null, c.clientId)}>
+                                <button type="submit" className="rounded-lg border border-navy-300 px-2 py-1 text-xs font-semibold text-navy-900">Retrieve the December {y.year} statement now</button>
+                              </ActionForm>
+                            )}
+                            {y.cents != null && y.ownership === "VERIFIED" && !y.openingPosted && primary && (
+                              <ActionForm action={postYearEndOpeningAction.bind(null, c.clientId, y.registryId!, y.year)} confirm={`Post opening cash of ${usdOf(y.cents)} on January 1, ${y.year + 1}, from the bank's December ${y.year} statement?`}>
+                                <button type="submit" className="rounded-lg bg-navy-900 px-2 py-1 text-xs font-semibold text-white">Post opening balance {usdOf(y.cents)} (January 1, {y.year + 1})</button>
+                              </ActionForm>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                   <table className="mt-2 w-full text-xs">
                     <thead className="text-left uppercase text-slate-500"><tr><th className="py-1">Account</th><th>Feeds GL</th><th>Transactions</th><th>Earliest</th><th>Latest</th><th>Duplicates</th><th>Bank balance now</th><th>Dec 31 estimate</th></tr></thead>
                     <tbody className="divide-y divide-ivory-200">

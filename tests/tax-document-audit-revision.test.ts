@@ -4,7 +4,7 @@ import { PDFDocument, StandardFonts } from "pdf-lib";
 import { Prisma } from "@prisma/client";
 import { createClient } from "@/lib/services/clients";
 import { staffUploadDocument } from "@/lib/services/documents";
-import { continueTaxDocumentAudit, releaseNameOnlyVerified, startTaxDocumentAudit, taxDocumentAuditReport } from "@/lib/services/tax-document-audit";
+import { continueTaxDocumentAudit, hiddenBreakdown, releaseNameOnlyVerified, releaseSelfIdHolds, startTaxDocumentAudit, taxDocumentAuditReport } from "@/lib/services/tax-document-audit";
 import { assessOwnership } from "@/lib/services/document-ownership";
 
 // Fictional people, firms, returns and numbers only. Coetha's reading is simulated (no request leaves the test).
@@ -146,5 +146,30 @@ describe("tax document audit, second pass", () => {
     expect(r.counts.MOVED).toBe(1);
     expect(r.exposures).toHaveLength(1);
     expect(r.exposures[0]).toMatchObject({ documentId: d.id, filedUnder: w.ali.displayName, owner: w.ann.displayName, action: "VIEW", certain: true });
+  });
+
+  it("Tabitha's release of 'name matches, SSN isn't the one on file' holds: released only while nothing of another client's is on it, and never held again", async () => {
+    const w = await world();
+    // Alexa's name, but not the SSN on file for her (a spouse's or dependent's form): held at first.
+    const self = await legacy(w, w.ali.id, w.ali.id, 2023, ["Form 1040 2023", "ALEXA STONEBROOK", "SSN XXX-XX-9999"]);
+    // Annika's name, but Alexa's SSN on file: another client's identifier. Stays held.
+    const other = await legacy(w, w.ann.id, w.ann.id, 2024, ["Form 1040 2024", "ANNIKA GORVALE", "SSN XXX-XX-2468"]);
+    await runAll(w.tabitha);
+    const doc = (id: string) => prisma.document.findUniqueOrThrow({ where: { id } });
+    expect((await doc(self.id)).ownershipHold).not.toBeNull();
+    expect((await doc(other.id)).ownershipHold).not.toBeNull();
+    const before = await hiddenBreakdown(w.tabitha as never);
+    expect(before.counts).toMatchObject({ HELD_SELF_ID: 1, HELD_OTHER_ID: 1 });
+
+    await expect(releaseSelfIdHolds(w.preparer as never)).rejects.toThrow();
+    expect(await releaseSelfIdHolds(w.tabitha as never)).toEqual({ released: 1, kept: 0 });
+    expect(await doc(self.id)).toMatchObject({ visibility: "PUBLISHED", ownershipHold: null });
+    expect(await doc(other.id)).toMatchObject({ visibility: "STAFF_ONLY" });
+    expect(await prisma.auditLog.count({ where: { action: "tax_document_audit.self_id_released", entityId: self.id } })).toBe(1);
+
+    // A later audit run respects her decision: not held or hidden again.
+    await runAll(w.tabitha);
+    expect(await doc(self.id)).toMatchObject({ visibility: "PUBLISHED", ownershipHold: null });
+    expect((await hiddenBreakdown(w.tabitha as never)).counts).toMatchObject({ HELD_SELF_ID: 0, HELD_OTHER_ID: 1 });
   });
 });
