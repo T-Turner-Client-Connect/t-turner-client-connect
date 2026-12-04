@@ -69,9 +69,12 @@ export async function runYearEndStatements(now = new Date(), opts: { budgetMs?: 
       }
       continue;
     }
-    // At most once a day per account: each check may be billed by Plaid.
+    // At most once a day per account (each check may be billed by Plaid), except while Plaid is
+    // gathering the bank's statements (asked in the last 2 days): then checked on every run, so the
+    // statement is filed within the hour of arriving.
     const tried = await prisma.auditLog.count({ where: { entityId: a.id, action: { in: ["coetha.statement_unavailable", "coetha.statement_retrieved"] }, createdAt: { gt: new Date(now.getTime() - 20 * 3600_000) }, details: { path: ["month"], equals: ym } } });
-    if (tried && !opts.force) continue;
+    const gathering = await prisma.auditLog.count({ where: { action: "banking.statements_refresh_requested", entityId: feed.connectionId, createdAt: { gt: new Date(now.getTime() - 48 * 3600_000) } } });
+    if (tried && !gathering && !opts.force) continue;
     const { activeStatementSource } = await import("./plaid-products");
     const source = activeStatementSource();
     const got = await source.fetchMonthly({ connectionId: feed.connectionId, providerAccountId: feed.providerAccountId, year, month: 12 });

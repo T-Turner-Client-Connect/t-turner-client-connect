@@ -123,14 +123,20 @@ export function plaidWebhookUrl(appBase: string): string | null {
 }
 
 /**
- * A Link session for one client business. `accessToken` opens Link in update mode: the
- * client signs in to the bank again to repair an existing connection (no new item).
- * Statements are asked as an optional product (Plaid refuses them in `additional_consented_products`:
- * "additional_consented_products cannot contain: [statements]"). If Plaid refuses the request
- * because of the optional products, it is asked again without them, so connecting a bank or
- * reconnecting one always works; transactions never depend on Statements.
+ * A Link session for one client business.
+ *
+ * - New connection: `products: ["transactions"]`, with Statements asked as an optional product
+ *   (a bank without Statements still connects). If Plaid refuses the optional products, the
+ *   request is made again without them; transactions never depend on Statements.
+ * - `accessToken` opens Link in update mode on the EXISTING item (no new item, no new access token,
+ *   the Transactions feed is untouched):
+ *     - `addStatements`: Plaid's documented way to add Statements to an existing item: update mode
+ *       with the item's `access_token`, `products: ["statements"]` and the `statements` date range.
+ *       No `optional_products` or `additional_consented_products`, and no silent fallback: if Plaid
+ *       refuses, its own message is shown.
+ *     - otherwise: a plain repair (the client signs in to the bank again).
  */
-export async function createLinkToken(clientUserId: string, opts: { webhook?: string | null; accessToken?: string } = {}) {
+export async function createLinkToken(clientUserId: string, opts: { webhook?: string | null; accessToken?: string; addStatements?: boolean } = {}) {
   const redirect = process.env.PLAID_REDIRECT_URI?.trim();
   const body = (extra: Record<string, unknown>) => ({
     user: { client_user_id: clientUserId },
@@ -142,13 +148,22 @@ export async function createLinkToken(clientUserId: string, opts: { webhook?: st
     ...(opts.webhook ? { webhook: opts.webhook } : {}),
     ...(redirect ? { redirect_uri: redirect } : {}),
   });
+  type Token = { link_token: string; expiration: string };
+  if (opts.accessToken) {
+    return call<Token>("/link/token/create", body(opts.addStatements ? { products: ["statements"], statements: statementsRange() } : {}));
+  }
   const extra = optionalProducts();
   try {
-    return await call<{ link_token: string; expiration: string }>("/link/token/create", body(extra));
+    return await call<Token>("/link/token/create", body(extra));
   } catch (e) {
     if (!Object.keys(extra).length || !(e instanceof PlaidError) || !/INVALID_FIELD|INVALID_REQUEST|statements|optional_products|consented/i.test(`${e.code} ${e.message}`)) throw e;
-    return call<{ link_token: string; expiration: string }>("/link/token/create", body({}));
+    return call<Token>("/link/token/create", body({}));
   }
+}
+
+/** The statements Plaid is asked for: from January 1 of last year (the prior December holds the year's opening balance) to today. */
+export function statementsRange(today = new Date()) {
+  return { start_date: `${today.getUTCFullYear() - 1}-01-01`, end_date: today.toISOString().slice(0, 10) };
 }
 
 /**
@@ -159,11 +174,8 @@ export async function createLinkToken(clientUserId: string, opts: { webhook?: st
 export function optionalProducts(env: Record<string, string | undefined> = process.env, today = new Date()) {
   const out: Record<string, unknown> = {};
   if (statementsFlag(env)) {
-    const end = today.toISOString().slice(0, 10);
-    // From January 1 of last year: the prior December's statement holds the year's opening balance.
-    const start = `${today.getUTCFullYear() - 1}-01-01`;
     out.optional_products = ["statements"];
-    out.statements = { start_date: start, end_date: end };
+    out.statements = statementsRange(today);
   }
   if (liabilitiesFlag(env)) out.additional_consented_products = ["liabilities"];
   return out;

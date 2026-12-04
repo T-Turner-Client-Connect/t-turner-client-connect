@@ -85,7 +85,26 @@ export async function startBankReauth(actor: Actor, clientId: string, connection
   const c = await prisma.bankConnection.findFirst({ where: { id: connectionId, clientId, status: { in: ["NEEDS_REAUTH", "ERROR", "ACTIVE"] } } });
   if (!c) throw new ValidationError("Connection not found.");
   if ((await activeEnvironment()) !== c.environment) throw new ValidationError(`This connection was made in ${c.environment === "PRODUCTION" ? "live" : "sandbox"} mode, which isn't active right now.`);
-  return createLinkToken(`client:${clientId}`, { accessToken: decryptSecret(c.accessTokenEnc), webhook: plaidWebhookUrl(appUrl()) });
+  const accessToken = decryptSecret(c.accessTokenEnc);
+  const addStatements = await needsStatementsConsent(accessToken);
+  await audit(prisma, { actorId: actor.id, action: "banking.reauth_started", entityType: "BankConnection", entityId: c.id, clientId, details: { addStatements } });
+  return createLinkToken(`client:${clientId}`, { accessToken, webhook: plaidWebhookUrl(appUrl()), addStatements });
+}
+
+/**
+ * Whether Reconnect should add Statements: the Statements feature is on and Plaid says this item
+ * doesn't have Statements yet. If Plaid can't be asked, Statements are requested (adding consent
+ * the item already has is harmless; leaving it out would go in circles).
+ */
+async function needsStatementsConsent(accessToken: string) {
+  const { statementsFlag, itemGet } = await import("@/lib/plaid");
+  if (!statementsFlag()) return false;
+  try {
+    const { item } = await itemGet(accessToken);
+    return ![...(item.products ?? []), ...(item.consented_products ?? []), ...(item.billed_products ?? [])].includes("statements");
+  } catch {
+    return true;
+  }
 }
 
 export async function completeBankReauth(actor: Actor, clientId: string, connectionId: string) {
@@ -95,6 +114,10 @@ export async function completeBankReauth(actor: Actor, clientId: string, connect
   await prisma.bankConnection.update({ where: { id: c.id }, data: { status: "ACTIVE", errorCode: null, reauthRequiredAt: null, lastError: null } });
   await audit(prisma, { actorId: actor.id, action: "banking.reauthorized", entityType: "BankConnection", entityId: c.id, clientId, details: { previousStatus: c.status, previousError: c.errorCode } });
   await closeReauthTask(clientId);
+  // Right after the client authorizes, Coetha retrieves the prior year's December statement (the
+  // account's verification and its December 31 balance); the 2026 months follow in her monthly check.
+  const { runYearEndStatements } = await import("./coetha-year-end");
+  await runYearEndStatements(new Date(), { clientIds: [clientId], force: true, budgetMs: 8_000 }).catch(() => null);
 }
 
 /** Plaid's cached balances, in cents (credit: amount owed). */

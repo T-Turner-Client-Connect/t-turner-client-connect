@@ -3,7 +3,7 @@ import { makeUser, prisma, resetDb } from "./db";
 import { createClient } from "@/lib/services/clients";
 import { saveProfile } from "@/lib/services/bookkeeping-clients";
 import { setupLedger } from "@/lib/services/ledger";
-import { completeBankLink, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
+import { completeBankLink, completeBankReauth, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
 import { monitorConnectionAccount, prepareReconciliation, registerAccount } from "@/lib/services/bank-accounts";
 import { runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { optionalProducts } from "@/lib/plaid";
@@ -19,6 +19,7 @@ import { postYearEndOpening, runYearEndStatements } from "@/lib/services/coetha-
 const calls: { path: string; body: Record<string, unknown> }[] = [];
 let statementsError: string | null = null;
 let linkRefusesStatements = false;
+let itemProducts: string[] = ["transactions"];
 let listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
 const PDF = new TextEncoder().encode("%PDF-1.4\n% fictional statement from the bank\n");
 let downloadBytes: Uint8Array = PDF;
@@ -28,6 +29,7 @@ beforeEach(async () => {
   calls.length = 0;
   statementsError = null;
   linkRefusesStatements = false;
+  itemProducts = ["transactions"];
   downloadBytes = PDF;
   listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
   process.env.PLAID_CLIENT_ID = "fictional-client-id";
@@ -44,6 +46,7 @@ beforeEach(async () => {
       case "/link/token/create":
         if (linkRefusesStatements && JSON.stringify(body).includes("statements")) return new Response(JSON.stringify({ error_type: "INVALID_REQUEST", error_code: "INVALID_FIELD", error_message: "fictional: statements not accepted here" }), { status: 400 });
         return json({ link_token: "link-sandbox-fictional", expiration: "2026-11-05T00:00:00Z" });
+      case "/item/get": return json({ item: { products: itemProducts, consented_products: itemProducts, billed_products: itemProducts } });
       case "/item/public_token/exchange": return json({ access_token: "access-sandbox-fictional", item_id: "item-fictional" });
       case "/accounts/get": return json({ accounts: [{ account_id: "p-chk", name: "Operating", mask: "0042", type: "depository", subtype: "checking" }, { account_id: "p-card", name: "Pretend Card", mask: "7001", type: "credit", subtype: "credit card" }], item: {} });
       case "/transactions/sync": return json({ added: [], modified: [], removed: [], next_cursor: "c-1", has_more: false });
@@ -110,11 +113,12 @@ describe("when Tabitha enables them", () => {
     calls.length = 0;
     expect((await createLinkToken("client:fictional")).link_token).toBeTruthy();
     expect(calls.map((c) => JSON.stringify(c.body).includes("statements"))).toEqual([true, false]);
-    // Reconnecting an existing bank too.
+    // A plain repair of an existing bank never asks for Statements, so it isn't affected.
     calls.length = 0;
     expect((await createLinkToken("client:fictional", { accessToken: "access-sandbox-fictional" })).link_token).toBeTruthy();
-    expect(calls).toHaveLength(2);
-    expect(calls[1].body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(JSON.stringify(calls[0].body)).not.toContain("statements");
     delete process.env.PLAID_STATEMENTS_ENABLED;
   });
 
@@ -156,13 +160,50 @@ describe("when Tabitha enables them", () => {
 });
 
 describe("Statements on an existing connection (Cheryle's case)", () => {
-  it("Reconnect asks for Statements consent too, so a connection made before Statements was on can gain it", async () => {
+  it("Reconnect adds Statements the way Plaid documents it: update mode on the existing item, products [statements], the date range; no optional or additional-consent products", async () => {
     const w = await world();
     process.env.PLAID_STATEMENTS_ENABLED = "true";
     calls.length = 0;
     await startBankReauth(w.daria, w.biz.id, w.conn.id);
     const body = calls.find((c) => c.path === "/link/token/create")!.body;
-    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", optional_products: ["statements"] });
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", products: ["statements"], statements: { start_date: expect.stringMatching(/^\d{4}-01-01$/), end_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) } });
+    expect(body).not.toHaveProperty("optional_products");
+    expect(body).not.toHaveProperty("additional_consented_products");
+    expect(body).not.toHaveProperty("transactions");
+    // No new item: nothing is exchanged and the same connection stays (one connection, still active).
+    expect(calls.some((c) => c.path === "/item/public_token/exchange")).toBe(false);
+    expect(await prisma.bankConnection.count({ where: { clientId: w.biz.id } })).toBe(1);
+  });
+
+  it("Plaid refusing the Statements update shows Plaid's reason (no silent fallback that goes in circles)", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    linkRefusesStatements = true;
+    await expect(startBankReauth(w.daria, w.biz.id, w.conn.id)).rejects.toThrow(/statements not accepted here/);
+    linkRefusesStatements = false;
+  });
+
+  it("a plain repair when Statements is off, or the item already has it", async () => {
+    const w = await world();
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    const body = calls.find((c) => c.path === "/link/token/create")!.body;
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(body).not.toHaveProperty("products");
+    // Statements on, but Plaid says the item already has Statements: a plain repair too.
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    itemProducts = ["transactions", "statements"];
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    expect(calls.find((c) => c.path === "/link/token/create")!.body).not.toHaveProperty("products");
+  });
+
+  it("after the client authorizes, Coetha retrieves the December statement right away, on the same connection", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    await completeBankReauth(w.daria, w.biz.id, w.conn.id);
+    expect(await prisma.bankConnection.findUniqueOrThrow({ where: { id: w.conn.id } })).toMatchObject({ status: "ACTIVE" });
+    expect(await prisma.auditLog.count({ where: { entityId: w.chk.id, action: { in: ["coetha.statement_retrieved", "coetha.statement_unavailable"] } } })).toBeGreaterThan(0);
   });
 
   it("a month the bank hasn't provided yet: Plaid is asked to gather the statements, once a day; the reason is recorded", async () => {
