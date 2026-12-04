@@ -420,43 +420,76 @@ export async function kickTaxAuditWorker() {
   return true;
 }
 
+/** Why a hidden 2022–2025 tax document is hidden. */
+export const HIDDEN_REASON = {
+  RESTORABLE: "Hidden by the audit; can be restored",
+  HELD_ID: "Held: another client's SSN or EIN (or conflicting identifiers) is printed on it",
+  HELD_NAME: "Held: another client's name is printed on it (no SSN/EIN proves whose it is)",
+  HELD_OTHER: "Held for ownership review (other reason)",
+  MOVED: "Moved to another client by the audit (staff-only until reviewed)",
+  NOT_CLEAN: "Hidden by the audit, but the file hasn't passed the virus scan",
+  STAFF_ONLY_BEFORE: "Staff-only before the audit (the audit didn't change it)",
+} as const;
+export type HiddenReason = keyof typeof HIDDEN_REASON;
+
+/** Every 2022–2025 tax document not visible in the portal, and why. */
+async function hiddenTaxDocuments() {
+  const docs = await prisma.document.findMany({ where: { ...scope(AUDIT_YEARS.from, AUDIT_YEARS.to), visibility: "STAFF_ONLY" }, select: { id: true, title: true, year: true, clientId: true, scanStatus: true, ownershipHold: true, client: { select: { displayName: true } } } });
+  const items = await prisma.taxDocumentAuditItem.findMany({ where: { documentId: { in: docs.map((d) => d.id) } }, orderBy: { createdAt: "asc" } });
+  const byDoc = new Map<string, typeof items>();
+  for (const i of items) byDoc.set(i.documentId, [...(byDoc.get(i.documentId) ?? []), i]);
+  return docs.map((d) => {
+    const list = byDoc.get(d.id) ?? [];
+    const latest = list.at(-1);
+    // What the audit found it as before it changed anything (its first record).
+    const hiddenBy = list.find((i) => i.action?.startsWith("Hidden") && i.visibilityBefore === "PUBLISHED");
+    const hold = d.ownershipHold as { reason?: string; visibilityBefore?: string } | null;
+    let reason: HiddenReason;
+    if (hold) {
+      const r = hold.reason ?? "";
+      reason = /is named on this tax document|are named on this tax document/.test(r) ? "HELD_NAME" : /identifier|SSN|EIN/i.test(r) ? "HELD_ID" : "HELD_OTHER";
+    } else if (latest?.outcome === "MOVED" && latest.movedToClientId === d.clientId) reason = "MOVED";
+    else if (hiddenBy) reason = d.scanStatus === "CLEAN" ? "RESTORABLE" : "NOT_CLEAN";
+    else reason = "STAFF_ONLY_BEFORE";
+    return { id: d.id, clientId: d.clientId, title: d.title, year: d.year, client: d.client?.displayName ?? "(client)", reason, holdBefore: hold?.visibilityBefore ?? null, detail: hold?.reason ?? latest?.detail ?? null };
+  });
+}
+
+/** Counts of hidden documents by reason (for the audit page). */
+export async function hiddenBreakdown(actor: Actor) {
+  await owner(actor);
+  const all = await hiddenTaxDocuments();
+  const counts = Object.fromEntries(Object.keys(HIDDEN_REASON).map((k) => [k, 0])) as Record<HiddenReason, number>;
+  for (const d of all) counts[d.reason]++;
+  return { total: all.length, counts, held: all.filter((d) => d.reason.startsWith("HELD")).slice(0, 300) };
+}
+
 /**
  * Tabitha's restore: every document the audit HID because it couldn't verify it (unreadable, nothing
  * identifying, or a name-only match) goes back exactly as it was before the audit, using the
- * visibility the audit recorded. Never restored: documents the audit MOVED to another client, and
- * documents HELD because they show another client's SSN, EIN or name (releasing those could show
- * one client another's return); those stay for her decision. Nothing is deleted or moved here.
+ * visibility the audit recorded. Judged on each document's current state, not an older run's.
+ * Never restored: documents moved to another client, documents on hold (another client's SSN, EIN or
+ * name), and files not scanned clean. Nothing is deleted or moved here.
  */
 export async function restoreAuditHidden(actor: Actor) {
   await owner(actor);
-  const items = await prisma.taxDocumentAuditItem.findMany({ orderBy: { createdAt: "desc" } });
-  // Each document's latest finding, and whether any run found it belongs elsewhere.
-  const latest = new Map<string, (typeof items)[number]>();
-  const elsewhere = new Set<string>();
-  for (const i of items) {
-    if (!latest.has(i.documentId)) latest.set(i.documentId, i);
-    if (i.outcome === "MOVED" || i.outcome === "HELD") elsewhere.add(i.documentId);
-  }
-  // Whether the audit hid it, and what it was before (the earliest record).
-  const hiddenBy = new Map<string, string>();
-  for (const i of [...items].reverse()) {
-    if (i.action?.startsWith("Hidden") && i.visibilityBefore && !hiddenBy.has(i.documentId)) hiddenBy.set(i.documentId, i.visibilityBefore);
-  }
-  let restored = 0, alreadyVisible = 0, kept = 0;
-  for (const [documentId, before] of hiddenBy) {
-    if (elsewhere.has(documentId)) { kept++; continue; }
-    const d = await prisma.document.findUnique({ where: { id: documentId }, select: { visibility: true, deletedAt: true, scanStatus: true, clientId: true, ownershipHold: true } });
-    if (!d || d.deletedAt) continue;
-    if (d.ownershipHold) { kept++; continue; }
-    if (d.visibility === before) { alreadyVisible++; continue; }
-    if (before === "PUBLISHED" && d.scanStatus !== "CLEAN") { kept++; continue; }
-    await prisma.document.update({ where: { id: documentId }, data: { visibility: before as "PUBLISHED" | "STAFF_ONLY", needsReview: false, ownershipCheckedAt: new Date() } });
-    await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restored", entityType: "Document", entityId: documentId, clientId: d.clientId, details: { restoredVisibility: before, latestFinding: latest.get(documentId)?.outcome ?? null } });
+  const all = await hiddenTaxDocuments();
+  let restored = 0;
+  for (const d of all.filter((x) => x.reason === "RESTORABLE")) {
+    await prisma.document.update({ where: { id: d.id }, data: { visibility: "PUBLISHED", needsReview: false, ownershipCheckedAt: new Date() } });
+    await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restored", entityType: "Document", entityId: d.id, clientId: d.clientId, details: { restoredVisibility: "PUBLISHED" } });
     restored++;
   }
-  // Held or moved without being "hidden" first: also waiting for her decision.
-  const others = [...elsewhere].filter((id) => !hiddenBy.has(id));
-  if (others.length) kept += await prisma.document.count({ where: { id: { in: others }, deletedAt: null, visibility: "STAFF_ONLY" } });
-  await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restore_ran", entityType: "TaxDocumentAuditRun", entityId: "all", details: { restored, alreadyVisible, keptForDecision: kept } });
-  return { restored, alreadyVisible, keptForDecision: kept };
+  const count = (r: HiddenReason) => all.filter((d) => d.reason === r).length;
+  const result = {
+    restored,
+    heldId: count("HELD_ID"),
+    heldName: count("HELD_NAME"),
+    heldOther: count("HELD_OTHER"),
+    moved: count("MOVED"),
+    notClean: count("NOT_CLEAN"),
+    staffOnlyBefore: count("STAFF_ONLY_BEFORE"),
+  };
+  await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restore_ran", entityType: "TaxDocumentAuditRun", entityId: "all", details: result });
+  return result;
 }

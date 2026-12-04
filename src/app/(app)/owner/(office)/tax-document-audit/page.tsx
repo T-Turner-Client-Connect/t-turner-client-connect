@@ -5,7 +5,7 @@ import { ShieldCheck } from "lucide-react";
 import { ActionForm } from "@/components/action-form";
 import { Badge, Button, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
-import { AUDIT_YEARS, OUTCOME_LABEL, taxDocumentAuditReport, type AuditOutcome } from "@/lib/services/tax-document-audit";
+import { AUDIT_YEARS, HIDDEN_REASON, OUTCOME_LABEL, hiddenBreakdown, taxDocumentAuditReport, type AuditOutcome, type HiddenReason } from "@/lib/services/tax-document-audit";
 import { releaseNameOnlyAction, restoreAuditHiddenAction, startTaxAuditAction } from "@/app/actions/tax-document-audit";
 import { fmtDateTime } from "@/lib/format";
 
@@ -19,6 +19,7 @@ export default async function TaxDocumentAuditPage() {
   const { actor, access } = await requireOffice();
   if (!access.isOwner) notFound();
   const r = await taxDocumentAuditReport(actor);
+  const hidden = r.run ? await hiddenBreakdown(actor) : null;
   const reviewed = Object.values(r.counts).reduce((a, b) => a + b, 0);
   const running = r.run && !r.run.finishedAt;
 
@@ -47,10 +48,35 @@ export default async function TaxDocumentAuditPage() {
 
       {r.run && (
         <Card className="mb-5" title="Restore access to what the audit hid">
-          <p className="text-sm text-navy-800">Puts every document the audit hid because it couldn&apos;t verify it back exactly as it was before the audit (using the visibility the audit recorded). Documents the audit moved to another client, or held because they show another client&apos;s SSN, EIN or name, stay hidden for your decision. Nothing is deleted or moved.</p>
+          <p className="text-sm text-navy-800">Puts every document the audit hid because it couldn&apos;t verify it back in the client&apos;s portal. Documents moved to another client, or held because they show another client&apos;s SSN, EIN or name, stay hidden for your decision. Nothing is deleted or moved.</p>
           <ActionForm action={restoreAuditHiddenAction} className="mt-3" confirm="Restore every document the audit hid for lack of verification to how it was before the audit? Documents showing another client's details stay hidden.">
             <Button type="submit" data-testid="restore-audit-hidden">Restore access</Button>
           </ActionForm>
+          {hidden && (
+            <div className="mt-4" data-testid="hidden-breakdown">
+              <p className="text-sm font-semibold text-navy-900">{hidden.total} tax document{hidden.total === 1 ? " is" : "s are"} not visible in the portal right now, for these reasons:</p>
+              <table className="mt-2 w-full text-sm">
+                <tbody>
+                  {(Object.keys(HIDDEN_REASON) as HiddenReason[]).map((k) => (
+                    <tr key={k} className="border-t border-navy-100">
+                      <td className="py-1.5 pr-3 text-navy-800">{HIDDEN_REASON[k]}</td>
+                      <td className="py-1.5 text-right font-semibold tabular-nums" data-testid={`hidden-${k}`}>{hidden.counts[k]}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {hidden.held.length > 0 && (
+                <details className="mt-3">
+                  <summary className="cursor-pointer text-sm text-navy-800 underline">Show the held documents and why ({hidden.held.length}{hidden.held.length === 300 ? "+" : ""})</summary>
+                  <ul className="mt-2 space-y-1.5 text-xs text-navy-800">
+                    {hidden.held.map((d) => (
+                      <li key={d.id}><strong>{d.client}</strong> · {d.year ?? ""} {d.title}: {d.detail}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          )}
         </Card>
       )}
 

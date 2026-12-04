@@ -4,7 +4,7 @@ import { Prisma } from "@prisma/client";
 import { PDFDocument } from "pdf-lib";
 import { createClient } from "@/lib/services/clients";
 import { staffUploadDocument } from "@/lib/services/documents";
-import { restoreAuditHidden } from "@/lib/services/tax-document-audit";
+import { hiddenBreakdown, restoreAuditHidden } from "@/lib/services/tax-document-audit";
 
 // Fictional people and returns only.
 beforeEach(async () => { await resetDb(); });
@@ -36,10 +36,15 @@ describe("restoring what the audit hid", () => {
     await w.item(nameOnly.id, "VERIFIED_NAME", "Hidden from the client's portal");
     const wasStaffOnly = await w.doc("2023 workpapers");
     await w.item(wasStaffOnly.id, "HIDDEN_UNVERIFIED", "Hidden from the client's portal", "STAFF_ONLY");
-    const held = await w.doc("2023 return (another SSN)", { ownershipHold: { reason: "fictional" } });
+    const held = await w.doc("2023 return (another SSN)", { ownershipHold: { reason: "The SSN printed on it belongs to another client (fictional).", visibilityBefore: "PUBLISHED" } });
+    const heldName = await w.doc("2023 return (another name)", { ownershipHold: { reason: "Fictional Person is named on this tax document and the client it is filed under isn't; no identifier on file proves whose it is.", visibilityBefore: "PUBLISHED" } });
+    await w.item(heldName.id, "HELD", "Hidden; listed for your decision");
+    // Held in an earlier run, then cleared and found to be the client's in the latest run: restorable.
+    const cleared = await w.doc("2024 return (cleared)", { year: 2024 });
+    await w.item(cleared.id, "HELD", "Hidden; listed for your decision");
     await w.item(held.id, "HELD", "Held for ownership review");
     const moved = await w.doc("2023 return (moved)");
-    await w.item(moved.id, "MOVED", "Hidden from the client's portal");
+    await prisma.taxDocumentAuditItem.create({ data: { runId: w.run.id, documentId: moved.id, clientId: "elsewhere", outcome: "MOVED", action: "Moved to Annika (staff-only until reviewed)", movedToClientId: w.ann.id, visibilityBefore: "PUBLISHED", year: 2023 } });
     const infected = await w.doc("2023 1099", { scanStatus: "INFECTED" });
     await w.item(infected.id, "HIDDEN_UNVERIFIED", "Hidden from the client's portal");
     const deleted = await w.doc("2023 duplicate", { deletedAt: new Date() });
@@ -50,14 +55,16 @@ describe("restoring what the audit hid", () => {
 
     await expect(restoreAuditHidden(w.staff as never)).rejects.toThrow();
     const r = await restoreAuditHidden(w.tabitha as never);
-    expect(r).toEqual({ restored: 2, alreadyVisible: 1, keptForDecision: 3 });
+    expect(r).toEqual({ restored: 3, heldId: 1, heldName: 1, heldOther: 0, moved: 1, notClean: 1, staffOnlyBefore: 2 });
 
     const vis = async (id: string) => (await prisma.document.findUniqueOrThrow({ where: { id } })).visibility;
     expect(await vis(unreadable.id)).toBe("PUBLISHED");
     expect(await vis(nameOnly.id)).toBe("PUBLISHED");
-    for (const d of [wasStaffOnly, held, moved, infected, deleted, staffChoice]) expect(await vis(d.id)).toBe("STAFF_ONLY");
+    expect(await vis(cleared.id)).toBe("PUBLISHED"); // an older run's hold no longer applies
+    for (const d of [wasStaffOnly, held, heldName, moved, infected, deleted, staffChoice]) expect(await vis(d.id)).toBe("STAFF_ONLY");
     expect(await prisma.document.findUniqueOrThrow({ where: { id: unreadable.id } })).toMatchObject({ needsReview: false });
-    expect(await prisma.auditLog.count({ where: { action: "tax_document_audit.restored" } })).toBe(2);
+    expect(await prisma.auditLog.count({ where: { action: "tax_document_audit.restored" } })).toBe(3);
+    expect((await hiddenBreakdown(w.tabitha as never)).counts).toMatchObject({ RESTORABLE: 0, HELD_ID: 1, HELD_NAME: 1, MOVED: 1 });
     // Running it again changes nothing.
     expect(await restoreAuditHidden(w.tabitha as never)).toMatchObject({ restored: 0 });
   });
