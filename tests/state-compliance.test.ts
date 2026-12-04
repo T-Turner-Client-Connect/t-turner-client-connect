@@ -76,7 +76,7 @@ describe("state compliance (internal to the office)", () => {
     expect(await prisma.task.count({ where: { reminderKey: `compliance:${f2027.id}` } })).toBe(1);
     expect(await prisma.notification.count()).toBe(0); // no client notices
     // Completing it closes the task and adds 2028.
-    await completeFiling(w.staff, w.biz.id, f2027.id, { filedOn: new Date().toISOString().slice(0, 10), confirmationNumber: "X1" });
+    await completeFiling(w.staff, w.biz.id, f2027.id, { filedOn: new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" }), confirmationNumber: "X1" });
     expect((await prisma.task.findUniqueOrThrow({ where: { reminderKey: `compliance:${f2027.id}` } })).status).toBe("DONE");
     expect(await prisma.complianceFiling.findFirst({ where: { requirementId: req.id, period: 2028 } })).not.toBeNull();
   });
