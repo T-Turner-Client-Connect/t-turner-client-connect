@@ -3,10 +3,13 @@ import { makeUser, prisma, resetDb } from "./db";
 import { createClient } from "@/lib/services/clients";
 import { saveProfile } from "@/lib/services/bookkeeping-clients";
 import { setupLedger } from "@/lib/services/ledger";
-import { completeBankLink, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
+import { completeBankLink, completeBankReauth, mapBankAccount, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
 import { monitorConnectionAccount, prepareReconciliation, registerAccount } from "@/lib/services/bank-accounts";
 import { runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { optionalProducts } from "@/lib/plaid";
+import { bankDiagnostics } from "@/lib/services/bank-diagnostics";
+import { addAccount } from "@/lib/services/ledger";
+import { runYearEndStatements as yearEnd } from "@/lib/services/coetha-year-end";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { postYearEndOpening, runYearEndStatements } from "@/lib/services/coetha-year-end";
 
@@ -19,6 +22,8 @@ import { postYearEndOpening, runYearEndStatements } from "@/lib/services/coetha-
 const calls: { path: string; body: Record<string, unknown> }[] = [];
 let statementsError: string | null = null;
 let linkRefusesStatements = false;
+let itemProducts: string[] = ["transactions"];
+let syncAdded: unknown[] = [];
 let listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
 const PDF = new TextEncoder().encode("%PDF-1.4\n% fictional statement from the bank\n");
 let downloadBytes: Uint8Array = PDF;
@@ -28,6 +33,8 @@ beforeEach(async () => {
   calls.length = 0;
   statementsError = null;
   linkRefusesStatements = false;
+  itemProducts = ["transactions"];
+  syncAdded = [];
   downloadBytes = PDF;
   listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
   process.env.PLAID_CLIENT_ID = "fictional-client-id";
@@ -44,9 +51,10 @@ beforeEach(async () => {
       case "/link/token/create":
         if (linkRefusesStatements && JSON.stringify(body).includes("statements")) return new Response(JSON.stringify({ error_type: "INVALID_REQUEST", error_code: "INVALID_FIELD", error_message: "fictional: statements not accepted here" }), { status: 400 });
         return json({ link_token: "link-sandbox-fictional", expiration: "2026-11-05T00:00:00Z" });
+      case "/item/get": return json({ item: { products: itemProducts, consented_products: itemProducts, billed_products: itemProducts } });
       case "/item/public_token/exchange": return json({ access_token: "access-sandbox-fictional", item_id: "item-fictional" });
       case "/accounts/get": return json({ accounts: [{ account_id: "p-chk", name: "Operating", mask: "0042", type: "depository", subtype: "checking" }, { account_id: "p-card", name: "Pretend Card", mask: "7001", type: "credit", subtype: "credit card" }], item: {} });
-      case "/transactions/sync": return json({ added: [], modified: [], removed: [], next_cursor: "c-1", has_more: false });
+      case "/transactions/sync": return json({ added: syncAdded, modified: [], removed: [], next_cursor: "c-1", has_more: false });
       case "/statements/list":
         if (statementsError) return new Response(JSON.stringify({ error_code: statementsError, error_message: "fictional" }), { status: 400 });
         return json({ accounts: [{ account_id: "p-chk", account_mask: "0042", statements: listed }] });
@@ -110,11 +118,12 @@ describe("when Tabitha enables them", () => {
     calls.length = 0;
     expect((await createLinkToken("client:fictional")).link_token).toBeTruthy();
     expect(calls.map((c) => JSON.stringify(c.body).includes("statements"))).toEqual([true, false]);
-    // Reconnecting an existing bank too.
+    // A plain repair of an existing bank never asks for Statements, so it isn't affected.
     calls.length = 0;
     expect((await createLinkToken("client:fictional", { accessToken: "access-sandbox-fictional" })).link_token).toBeTruthy();
-    expect(calls).toHaveLength(2);
-    expect(calls[1].body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(JSON.stringify(calls[0].body)).not.toContain("statements");
     delete process.env.PLAID_STATEMENTS_ENABLED;
   });
 
@@ -156,13 +165,50 @@ describe("when Tabitha enables them", () => {
 });
 
 describe("Statements on an existing connection (Cheryle's case)", () => {
-  it("Reconnect asks for Statements consent too, so a connection made before Statements was on can gain it", async () => {
+  it("Reconnect adds Statements the way Plaid documents it: update mode on the existing item, products [statements], the date range; no optional or additional-consent products", async () => {
     const w = await world();
     process.env.PLAID_STATEMENTS_ENABLED = "true";
     calls.length = 0;
     await startBankReauth(w.daria, w.biz.id, w.conn.id);
     const body = calls.find((c) => c.path === "/link/token/create")!.body;
-    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", optional_products: ["statements"] });
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", products: ["statements"], statements: { start_date: expect.stringMatching(/^\d{4}-01-01$/), end_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) } });
+    expect(body).not.toHaveProperty("optional_products");
+    expect(body).not.toHaveProperty("additional_consented_products");
+    expect(body).not.toHaveProperty("transactions");
+    // No new item: nothing is exchanged and the same connection stays (one connection, still active).
+    expect(calls.some((c) => c.path === "/item/public_token/exchange")).toBe(false);
+    expect(await prisma.bankConnection.count({ where: { clientId: w.biz.id } })).toBe(1);
+  });
+
+  it("Plaid refusing the Statements update shows Plaid's reason (no silent fallback that goes in circles)", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    linkRefusesStatements = true;
+    await expect(startBankReauth(w.daria, w.biz.id, w.conn.id)).rejects.toThrow(/statements not accepted here/);
+    linkRefusesStatements = false;
+  });
+
+  it("a plain repair when Statements is off, or the item already has it", async () => {
+    const w = await world();
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    const body = calls.find((c) => c.path === "/link/token/create")!.body;
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(body).not.toHaveProperty("products");
+    // Statements on, but Plaid says the item already has Statements: a plain repair too.
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    itemProducts = ["transactions", "statements"];
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    expect(calls.find((c) => c.path === "/link/token/create")!.body).not.toHaveProperty("products");
+  });
+
+  it("after the client authorizes, Coetha retrieves the December statement right away, on the same connection", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    await completeBankReauth(w.daria, w.biz.id, w.conn.id);
+    expect(await prisma.bankConnection.findUniqueOrThrow({ where: { id: w.conn.id } })).toMatchObject({ status: "ACTIVE" });
+    expect(await prisma.auditLog.count({ where: { entityId: w.chk.id, action: { in: ["coetha.statement_retrieved", "coetha.statement_unavailable"] } } })).toBeGreaterThan(0);
   });
 
   it("a month the bank hasn't provided yet: Plaid is asked to gather the statements, once a day; the reason is recorded", async () => {
@@ -266,5 +312,56 @@ describe("the prior year's December statement, through Plaid", () => {
     await runYearEndStatements(new Date("2026-12-04T18:00:00Z"), { clientIds: [w.biz.id] });
     expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ownershipStatus).not.toBe("VERIFIED");
     await expect(postYearEndOpening(w.tabitha, w.biz.id, w.chk.id, 2025)).rejects.toThrow(/isn't verified/);
+  });
+});
+
+describe("Cheryle's case: a bank account re-mapped to another GL account", () => {
+  const txn = (id: string, amount: number, date: string, name: string) => ({ transaction_id: id, account_id: "p-chk", amount, date, name, pending: false });
+
+  it("re-mapping never stores the same bank transactions again; diagnostics show where rows are, the consent and the balance arithmetic; references are found", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    syncAdded = [txn("t1", -1000, "2025-12-15", "DEPOSIT"), txn("t2", 200, "2026-01-05", "ONLINE TRANSFER W849 TO CHASE"), txn("t3", 50, "2026-02-03", "UTILITY")];
+    await syncConnection(w.conn.id, "MANUAL", w.daria);
+    const feed = w.conn.accounts.find((a) => a.mask === "0042")!;
+    const firstGl = (await prisma.bankConnectionAccount.findUniqueOrThrow({ where: { id: feed.id } })).ledgerAccountId!;
+    expect(await prisma.bankTransaction.count({ where: { accountId: firstGl } })).toBe(3);
+    // Re-mapped to another GL account: the history is retrieved again, but nothing is stored twice.
+    const other = await addAccount(w.tabitha, w.biz.id, { code: "1090", name: "Checking (second)", type: "ASSET", subtype: "BANK" });
+    await mapBankAccount(w.tabitha, w.biz.id, feed.id, other.id);
+    await syncConnection(w.conn.id, "MANUAL", w.daria);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id, providerAccountId: "p-chk" } })).toBe(3);
+
+    // Rows a previous release stored twice (simulated): reported as a duplicate feed, nothing deleted.
+    const old = await prisma.bankTransaction.findMany({ where: { accountId: firstGl } });
+    for (const r of old) await prisma.bankTransaction.create({ data: { clientId: r.clientId, accountId: other.id, date: r.date, amountCents: r.amountCents, description: r.description, fingerprint: r.fingerprint, source: "PLAID", providerId: r.providerId, providerAccountId: r.providerAccountId } });
+    await prisma.bankConnectionAccount.update({ where: { id: feed.id }, data: { currentBalanceCents: 75_000, balanceAsOf: new Date("2026-02-10T12:00:00Z") } });
+    itemProducts = ["transactions"];
+    await expect(bankDiagnostics(w.daria as never, w.biz.id)).rejects.toThrow();
+    const d = await bankDiagnostics(w.tabitha as never, w.biz.id, ["W849", "W893"]);
+    const c = d.connections[0];
+    expect(c.hasStatements).toBe(false);
+    const a = c.accounts.find((x) => x.mask === "0042")!;
+    expect(a.perGl.map((g) => [g.rows, g.mapped]).sort()).toEqual([[3, false], [3, true]]);
+    expect(a.duplicateAcrossGl).toBe(3);
+    // Rows: +$1,000 on Dec 15, 2025; −$200 and −$50 in 2026. The bank reports $750 now, equal to all rows from
+    // zero (the history reaches back to the opening), and December 31 = $750 + $250 of 2026 outflows = $1,000.
+    expect(a.balance).toMatchObject({ allRowsCents: 75_000, allRowsEqualBank: true, derivedYearEndCents: 100_000 });
+    await prisma.bankConnectionAccount.update({ where: { id: feed.id }, data: { currentBalanceCents: 80_000 } });
+    expect((await bankDiagnostics(w.tabitha as never, w.biz.id)).connections[0].accounts.find((x) => x.mask === "0042")!.balance).toMatchObject({ allRowsEqualBank: false, bankMinusRowsCents: 5_000, derivedYearEndCents: 105_000 });
+    expect(d.matches.map((m) => [m.description, m.amountCents])).toEqual([["ONLINE TRANSFER W849 TO CHASE", -20_000], ["ONLINE TRANSFER W849 TO CHASE", -20_000]]);
+    itemProducts = ["transactions", "statements"];
+    expect((await bankDiagnostics(w.tabitha as never, w.biz.id)).connections[0].hasStatements).toBe(true);
+  });
+
+  it("the December statement isn't silently skipped when the account's GL has no feed: the reason names the GL accounts", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const feed = w.conn.accounts.find((a) => a.mask === "0042")!;
+    const other = await addAccount(w.tabitha, w.biz.id, { code: "1090", name: "Checking (second)", type: "ASSET", subtype: "BANK" });
+    await mapBankAccount(w.tabitha, w.biz.id, feed.id, other.id);
+    const r = await yearEnd(new Date("2026-12-04T18:00:00Z"), { clientIds: [w.biz.id], force: true });
+    expect(r.results.find((x) => x.registryId === w.chk.id)!.result).toMatch(/mapped to GL 1090/);
+    expect(await prisma.auditLog.count({ where: { entityId: w.chk.id, action: "coetha.statement_unavailable" } })).toBe(1);
   });
 });

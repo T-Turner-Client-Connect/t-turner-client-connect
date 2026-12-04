@@ -11,13 +11,45 @@ import { officeBookClientIds } from "./ledger";
  *   1. posts her own high-confidence category proposals (the same Approve & Post path, so closed and
  *      finalized months, accounts in question and every other check still apply), only for rows of
  *      accounts whose ownership is VERIFIED (a statement shows the bank, the ending and the business);
- *      possible duplicates and flagged rows are never posted;
+ *      possible duplicates and flagged rows are never posted. There is no dollar limit: Tabitha's
+ *      operating policy is exceptions-based. A row is held for her only when it is an exception
+ *      (see postingException): a duplicate, or payroll while the business's tax classification
+ *      isn't set. Rows Coetha can't classify with confidence stay proposals for Tabitha. No dollar
+ *      thresholds or other approval steps may be added without Tabitha's authorization;
  *   2. reconciles each ended month of the year that isn't reconciled yet: a month is completed only
  *      when the bank's statement on file, read to the cent, agrees with the books (the existing rule).
  * Questions and exceptions stay as drafts for Tabitha. Everything is audited.
  */
 
 export const DAILY_CONFIDENCE = 0.9;
+
+const PAYROLL_DESC = /\b(ADP|PAYCHEX|GUSTO|PAYROLL|WAGE|WAGES|SALARY|EFTPS|USATAXPYMT|IRS\s*TAX|941|940|FUTA|SUTA|DEPT\s*OF\s*LABOR|UNEMPLOYMENT\s*COMP)\b/i;
+const PAYROLL_GL = /payroll|wage|salar|officer\s*comp|employer\s*tax|unemployment/i;
+
+type Row = { id: string; date: Date; amountCents: number; description: string; providerId: string | null; accountId: string };
+type Target = { id: string; code: string; name: string; type: string; subtype: string | null } | null;
+
+export type PostingException = { reason: string; checked: string[] };
+
+/**
+ * Why a high-confidence, verified-account row is an exception for Tabitha rather than routine
+ * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
+ * checked in the client's records before deciding it is one.
+ */
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean }): Promise<PostingException | null> {
+  const checked = ["The bank account is verified from its statement.", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
+  const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
+  checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
+  if (copies > 1) return { reason: "Duplicate: the same bank transaction is stored under more than one GL account.", checked };
+  if (!target) return { reason: "Uncertain classification: no GL account proposed.", checked };
+  // Payroll: the owner's compensation is recorded by the business's tax classification (wages for an
+  // S corporation, a draw otherwise), so payroll waits only while that classification isn't set.
+  if (PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) {
+    checked.push(ctx.classified ? "The business's tax classification is set." : "The business's tax classification (entity type) isn't set.");
+    if (!ctx.classified) return { reason: "Payroll: the business's tax classification isn't set, so the owner's pay can't be recorded as wages or a draw yet.", checked };
+  }
+  return null;
+}
 
 export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number } = {}) {
   const started = Date.now();
@@ -40,15 +72,36 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     const verified = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "VERIFIED", ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!);
     // 1. Her own high-confidence categories, verified accounts only.
     let posted = 0;
+    const held: Record<string, number> = {};
     if (verified.length) {
       const props = await prisma.coethaProposal.findMany({
         where: { clientId, status: "PROPOSED", kind: "CATEGORY", confidence: { gte: DAILY_CONFIDENCE }, bankTransactionId: { not: null } },
         select: { id: true, bankTransactionId: true },
         orderBy: { createdAt: "asc" },
-        take: 400,
+        take: 2000,
       });
-      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified } }, select: { id: true } });
-      const ok = new Set(rows.map((r) => r.id));
+      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified } }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, accountId: true } });
+      const ids = rows.map((r) => r.providerId).filter((x): x is string => !!x);
+      const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids } }, select: { providerId: true, accountId: true } }) : [];
+      const twins = new Map<string, Set<string>>();
+      for (const t of copies) twins.set(t.providerId!, (twins.get(t.providerId!) ?? new Set()).add(t.accountId));
+      const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });
+      const classified = !!profile?.taxClassification && profile.taxClassification !== "OTHER_REVIEW";
+      const full = await prisma.coethaProposal.findMany({ where: { id: { in: props.map((p) => p.id) } }, select: { id: true, payload: true } });
+      const targetId = new Map(full.map((p) => [p.id, (p.payload as { accountId?: string }).accountId ?? null]));
+      const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
+      const byRow = new Map(rows.map((r) => [r.id, r]));
+      const ok = new Set<string>();
+      for (const p of props) {
+        const r = byRow.get(p.bankTransactionId!);
+        if (!r) continue;
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified });
+        if (!ex) { ok.add(r.id); continue; }
+        const kind = ex.reason.split(":")[0];
+        held[kind] = (held[kind] ?? 0) + 1;
+        const payload = full.find((f) => f.id === p.id)!.payload as Record<string, unknown>;
+        if ((payload.exception as { reason?: string } | undefined)?.reason !== ex.reason) await prisma.coethaProposal.update({ where: { id: p.id }, data: { payload: { ...payload, exception: { ...ex, at: new Date().toISOString() } } } });
+      }
       const items = props.filter((p) => ok.has(p.bankTransactionId!)).map((p) => ({ id: p.id }));
       if (items.length) {
         const { decideCoethaProposals } = await import("./coetha");
@@ -73,7 +126,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
         if (r?.accounts.some((a) => a.completed?.startsWith("Reconciled"))) reconciled.push(ym);
       }
     }
-    await audit(prisma, { actorId: owner.id, action: "coetha.daily_bookkeeping", entityType: "LedgerBook", entityId: clientId, clientId, details: { posted, reconciled, verifiedAccounts: verified.length } });
+    await audit(prisma, { actorId: owner.id, action: "coetha.daily_bookkeeping", entityType: "LedgerBook", entityId: clientId, clientId, details: { posted, held, reconciled, verifiedAccounts: verified.length } });
     out.push({ clientId, posted, reconciled });
   }
   return { ran: out.length, posted: out.reduce((n, o) => n + o.posted, 0), reconciled: out.flatMap((o) => o.reconciled.map((m) => `${o.clientId}:${m}`)) };

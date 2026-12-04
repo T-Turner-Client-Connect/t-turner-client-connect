@@ -68,9 +68,7 @@ describe("financial statements reach clients only through Tabitha's approval", (
     await expect(approveReport(otherAdmin, r.id)).rejects.toBeInstanceOf(ForbiddenError);
     expect(await canOpen(r.id)).toBe(false);
     await approveReport(tabitha, r.id);
-    expect(await canOpen(r.id)).toBe(false); // approved but not delivered
-    await deliverReport(daria, r.id);
-    expect(await canOpen(r.id)).toBe(true);
+    expect(await canOpen(r.id)).toBe(true); // Tabitha's approval publishes it; no separate release step
 
     // A report whose scan hasn't passed can't be submitted or delivered.
     scanner = "down";

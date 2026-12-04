@@ -55,7 +55,7 @@ describe("malware scan status (local scanner stub — not a live check)", () => 
     expect(scanState(d1, health).label).toBe("Passed");
     await submitReportForReview(tabitha, d1.id);
     await approveReport(tabitha, d1.id);
-    expect((await prisma.document.findUniqueOrThrow({ where: { id: d1.id } })).visibility).toBe("STAFF_ONLY");
+    expect((await prisma.document.findUniqueOrThrow({ where: { id: d1.id } })).visibility).toBe("PUBLISHED"); // approval is the release
 
     // 4) The standard antivirus test file is refused at upload.
     vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {

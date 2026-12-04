@@ -184,7 +184,8 @@ async function walk(p: Awaited<ReturnType<typeof people>>, b: Biz, via: "CSV" | 
   await look("awaiting-owner");
   // Staff below the owner can't approve; nothing moves.
   await expect(approveReport(p.daria, up.document.id)).rejects.toThrow(/Only Tabitha/);
-  await approveReport(p.tabitha, up.document.id);
+  // An approval recorded before the release (reports approved before approval published on its own).
+  await approveReport(p.tabitha, up.document.id, { deliver: false });
   await look("approved");
   await deliverReport(p.tabitha, up.document.id);
   await look("released");

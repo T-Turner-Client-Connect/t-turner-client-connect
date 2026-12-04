@@ -7,7 +7,7 @@ import { categorizeBankTransaction, postJournalEntry, postOpeningBalances, profi
 import { suggestCategories } from "@/lib/services/ledger-review";
 import { completeBankLink, syncConnection } from "@/lib/services/banking";
 import { approveReconciliation, detectSharedCards, enterStatementBalances, monitorConnectionAccount, monthlyAccountProgress, reconMath, registerAccount, decideSharedCard } from "@/lib/services/bank-accounts";
-import { classifyRequest, createClientRequest, DEPOSIT_REVIEW_THRESHOLD_CENTS, requestHistoricalRecords, requestYearEndDocuments, sendClientRequest, staffUploadForRequest, staffUploadStatement, yearEndWindow } from "@/lib/services/client-requests";
+import { classifyRequest, createClientRequest, requestHistoricalRecords, requestYearEndDocuments, sendClientRequest, staffUploadForRequest, staffUploadStatement, yearEndWindow } from "@/lib/services/client-requests";
 import { monthlyChecklist, runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { setOwnerSwitch } from "@/lib/services/owner-switches";
 import { acceptPortalInvite, invitePortalUser } from "@/lib/services/portal-accounts";
@@ -181,8 +181,8 @@ describe("request routing: routine requests go out on their own, the rest wait f
       [{ kind: "SUPPORTING", docType: "LOAN_AGREEMENT", bookkeepingAccountId: "l1", accountType: "LOAN" }, "ROUTINE"],
       [{ kind: "SUPPORTING", docType: "LOAN_AGREEMENT", bookkeepingAccountId: "c1", accountType: "CREDIT_CARD" }, "REVIEW"], // not a known loan account
       [{ kind: "SUPPORTING", docType: "LOAN_AGREEMENT" }, "REVIEW"],
-      [{ kind: "SUPPORTING", docType: "BK_OTHER", topic: "DEPOSITS", amountCents: DEPOSIT_REVIEW_THRESHOLD_CENTS }, "ROUTINE"],
-      [{ kind: "SUPPORTING", docType: "BK_OTHER", topic: "DEPOSITS", amountCents: DEPOSIT_REVIEW_THRESHOLD_CENTS + 1 }, "REVIEW"], // above the threshold
+      [{ kind: "SUPPORTING", docType: "BK_OTHER", topic: "DEPOSITS", amountCents: 250_000 }, "ROUTINE"],
+      [{ kind: "SUPPORTING", docType: "BK_OTHER", topic: "DEPOSITS", amountCents: 5_000_000 }, "ROUTINE"], // no dollar threshold
       [{ kind: "SUPPORTING", docType: "BK_OTHER", topic: "TRANSFERS" }, "REVIEW"], // owner / related party possible
       [{ kind: "SUPPORTING", docType: "RECEIPTS", evidence: "TRANSFER TO OWNER PERSONAL" }, "REVIEW"], // sensitive wording
       [{ kind: "SUPPORTING", docType: "RECEIPTS", evidence: "IRS PAYMENT 1040" }, "REVIEW"], // tax-sensitive
@@ -221,14 +221,14 @@ describe("request routing: routine requests go out on their own, the rest wait f
     const conn = await connect(w, w.biz.id);
     await monitorConnectionAccount(w.daria, w.biz.id, conn.accounts[0].id, chk.id);
     pages = [{ added: [
-      t("d1", "p-chk", -4800, "2026-10-06", "MOBILE DEPOSIT"), // $4,800 unexplained deposit: above the threshold
+      t("d1", "p-chk", -4800, "2026-10-06", "MOBILE DEPOSIT"), // $4,800 unexplained deposit: routine at any amount
       t("d2", "p-chk", 900, "2026-10-09", "ZELLE TO J PRETEND"), // transfer to an unknown account
     ] }];
     await syncConnection(conn.id, "MANUAL", w.daria);
     await runWorkflowMonitor(null, w.biz.id, 2026, 10, { today: TODAY });
     const held = await prisma.documentRequest.findMany({ where: { clientId: w.biz.id, routing: "REVIEW" }, orderBy: { draftKey: "asc" } });
-    expect(held.map((r) => [r.draftKey?.split(":")[0], r.status])).toEqual([["deposits", "DRAFT"], ["transfers", "DRAFT"]]);
-    expect(held[0].routingReason).toMatch(/above the review threshold/);
+    expect(held.map((r) => [r.draftKey?.split(":")[0], r.status])).toEqual([["transfers", "DRAFT"]]);
+    expect((await prisma.documentRequest.findFirstOrThrow({ where: { clientId: w.biz.id, draftKey: { startsWith: "deposits" } } })).routing).toBe("ROUTINE");
     await expect(sendClientRequest(w.daria, w.biz.id, held[0].id)).rejects.toThrow(/Tabitha reviews this request/);
     await expect(sendClientRequest(null, w.biz.id, held[0].id)).rejects.toBeInstanceOf(ForbiddenError);
     await sendClientRequest(w.tabitha, w.biz.id, held[0].id);

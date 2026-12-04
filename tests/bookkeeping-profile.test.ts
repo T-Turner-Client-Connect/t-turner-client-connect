@@ -166,7 +166,7 @@ describe("reporting periods and financial packets", () => {
 
     for (const r of [pl, gr, bs, rec]) await submitReportForReview(daria, r.document.id);
     await expect(approveReport(daria, pl.document.id)).rejects.toBeInstanceOf(ForbiddenError);
-    for (const r of [pl, gr, bs]) await approveReport(tabitha, r.document.id);
+    for (const r of [pl, gr, bs]) await approveReport(tabitha, r.document.id, { deliver: false }); // approvals recorded before release
     const before = await prisma.notification.count();
     expect(await deliverApprovedReports(daria, pl.period.id, "YEAR_TO_DATE")).toBe(3); // reconciliation not approved yet
     expect(await prisma.notification.count()).toBeGreaterThan(before);
