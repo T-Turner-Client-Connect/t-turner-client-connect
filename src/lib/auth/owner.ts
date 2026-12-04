@@ -85,8 +85,11 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     { href: "/owner/business-access", label: "Business access", show: c("business_access", "view") },
     // Coetha & bank feeds: Tabitha's own on/off switches (owner only, not grantable).
     // Coetha Accounting Review: internal findings, requests and approvals across bookkeeping clients.
+    // Exceptions: only what Coetha couldn't resolve, why, and what she checked (owner only).
+    { href: "/owner/exceptions", label: "Exceptions", show: access.isOwner },
     { href: "/owner/coetha-review", label: "Coetha Accounting Review", show: access.isOwner || c("coetha", "view") },
     { href: "/owner/automation", label: "Coetha & bank feeds", show: access.isOwner },
+    { href: "/owner/bank-diagnostics", label: "Bank diagnostics", show: access.isOwner },
     // Office Files: Tabitha's private records across clients (Bookkeeping Clients Status). Owner only, not grantable.
     { href: "/owner/office-files", label: "Office Files", show: access.isOwner },
     // Account verification: every client's actual bank and card accounts, proved from their statements. Owner only.

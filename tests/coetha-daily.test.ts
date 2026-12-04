@@ -6,6 +6,8 @@ import { setupLedger } from "@/lib/services/ledger";
 import { registerAccount } from "@/lib/services/bank-accounts";
 import { setOwnerSwitch } from "@/lib/services/owner-switches";
 import { runDailyCoethaBookkeeping } from "@/lib/services/coetha-daily";
+import { staffUploadDocument } from "@/lib/services/documents";
+import { PDFDocument } from "pdf-lib";
 import { runDailyWorkflowMonitor } from "@/lib/services/monthly-workflow";
 
 // Fictional business, bank rows and proposals only.
@@ -63,20 +65,53 @@ describe("Coetha's daily bookkeeping (standing authorization)", () => {
     expect(await runDailyCoethaBookkeeping()).toMatchObject({ ran: 0 });
   });
 
-  it("never on her own: a row above $2,500 (an owner payroll debit waits for its classification), or a bank transaction also stored under another GL account", async () => {
+  it("no dollar limit: routine rows post whatever the amount; only exceptions are held for Tabitha, with the reason", async () => {
     const w = await world();
     await setOwnerSwitch(w.tabitha, "coetha", true);
     await setOwnerSwitch(w.tabitha, "coethaAutoPost", true);
     await prisma.bookkeepingAccount.update({ where: { id: w.acct.id }, data: { ownershipStatus: "VERIFIED" } });
+    // A large routine expense to an account already in use posts (no cap).
+    const small = await w.row("Fictional Office Supply small", -1_200, 0.97, { date: new Date("2026-02-10") });
+    await runDailyCoethaBookkeeping();
+    expect((await prisma.bankTransaction.findUniqueOrThrow({ where: { id: small.t.id } })).status).toBe("POSTED");
+    await prisma.auditLog.deleteMany({ where: { action: "coetha.daily_bookkeeping" } });
+    const big = await w.row("Fictional Insurance Premium", -1_850_000, 0.99);
+    // Payroll: held until the tax classification is set and a payroll report covers the month.
     const payroll = await w.row("ADP WAGE PAY (fictional)", -1_000_000, 0.99);
-    const limit = await w.row("Fictional Equipment", -250_000, 0.99);
+    // The same bank transaction under two GL accounts: a duplicate.
     const twin = await w.row("Fictional Utility", -4_000, 0.99, { providerId: "plaid-t1", source: "PLAID" });
     const second = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "1090", name: "Checking (duplicate feed)", type: "ASSET", subtype: "BANK" } });
     await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: second.id, date: new Date("2026-03-10"), amountCents: -4_000, description: "Fictional Utility", fingerprint: "fp-twin", providerId: "plaid-t1", source: "PLAID" } });
-    expect(await runDailyCoethaBookkeeping()).toMatchObject({ posted: 1 });
+    // A transfer to an account that isn't one of the business's connected accounts: unidentified.
+    const transfer = await w.row("ONLINE TRANSFER W849 (fictional)", -208_401, 0.99);
+    await prisma.coethaProposal.update({ where: { id: transfer.p.id }, data: { payload: { ...(transfer.p.payload as object), accountId: second.id } } });
+
+    // A large first posting to an account never used before posts too (no dollar thresholds).
+    const fresh = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "6990", name: "Fictional New Expense", type: "EXPENSE" } });
+    const novel = await w.row("Fictional First Big Purchase", -1_500_000, 0.99);
+    await prisma.coethaProposal.update({ where: { id: novel.p.id }, data: { payload: { ...(novel.p.payload as object), accountId: fresh.id } } });
+
+    await runDailyCoethaBookkeeping();
     const status = async (id: string) => (await prisma.bankTransaction.findUniqueOrThrow({ where: { id } })).status;
-    expect(await status(limit.t.id)).toBe("POSTED"); // exactly $2,500 is within the limit
+    const why = async (id: string) => (await prisma.coethaProposal.findUniqueOrThrow({ where: { id } })).payload as { exception?: { reason: string; checked: string[] } };
+    expect(await status(big.t.id)).toBe("POSTED");
     expect(await status(payroll.t.id)).toBe("UNREVIEWED");
+    expect((await why(payroll.p.id)).exception?.reason).toMatch(/tax classification/);
+    expect(await status(twin.t.id)).toBe("UNREVIEWED");
+    expect((await why(twin.p.id)).exception?.reason).toMatch(/^Duplicate/);
+    expect(await status(transfer.t.id)).toBe("UNREVIEWED");
+    expect((await why(transfer.p.id)).exception?.reason).toMatch(/^Unidentified transfer/);
+    expect((await why(transfer.p.id)).exception?.checked.join(" ")).toMatch(/isn't one of the business's connected/);
+    expect(await status(novel.t.id)).toBe("POSTED");
+
+    // Classified, and a payroll report for March on file: routine payroll posts the next day.
+    await prisma.bookkeepingProfile.update({ where: { clientId: w.biz.id }, data: { taxClassification: "FORM_1120S" } });
+    const pdf = await PDFDocument.create(); pdf.addPage();
+    const doc = await staffUploadDocument(w.tabitha as never, { clientId: w.biz.id, category: "PAYROLL", title: "March 2026 payroll register (fictional)", year: 2026, visibility: "STAFF_ONLY", bytes: await pdf.save(), originalName: "payroll.pdf", notify: false });
+    await prisma.document.update({ where: { id: doc.id }, data: { month: 3, docType: "PAYROLL_REPORT", scanStatus: "CLEAN" } });
+    await prisma.auditLog.deleteMany({ where: { action: "coetha.daily_bookkeeping" } });
+    await runDailyCoethaBookkeeping();
+    expect(await status(payroll.t.id)).toBe("POSTED");
     expect(await status(twin.t.id)).toBe("UNREVIEWED");
   });
 });
