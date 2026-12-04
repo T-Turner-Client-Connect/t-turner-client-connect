@@ -9,9 +9,9 @@ import { ownerSwitches } from "@/lib/services/owner-switches";
 import { coethaKeyPresent, coethaModel } from "@/lib/coetha-model";
 import { COETHA_PRIVACY } from "@/lib/services/coetha";
 import { PLAID_MODE_TEXT, plaidMode } from "@/lib/plaid";
-import { ownerSwitchAction } from "@/app/actions/coetha";
+import { matchGlAccountsAction, ownerSwitchAction } from "@/app/actions/coetha";
 import { prisma } from "@/lib/prisma";
-import { fmtDateTime } from "@/lib/format";
+import { fmtDate, fmtDateTime } from "@/lib/format";
 
 export const metadata = { title: "Coetha & bank feeds" };
 
@@ -54,6 +54,18 @@ export default async function OwnerAutomationPage() {
   const live = connCounts.filter((c) => c.environment === "PRODUCTION").reduce((n, c) => n + c._count, 0);
   const needs = connCounts.filter((c) => c.status === "NEEDS_REAUTH").reduce((n, c) => n + c._count, 0);
   const keyOk = coethaKeyPresent();
+  const { bankFeedSummary, glDuplicateFindings } = await import("@/lib/services/bank-accounts");
+  const feeds = await bankFeedSummary();
+  const statementsOn = (process.env.PLAID_STATEMENTS_ENABLED ?? "").trim().toLowerCase() === "true";
+  const dupes = await glDuplicateFindings();
+  const corrected = await prisma.auditLog.findMany({ where: { action: "banking.gl_duplicate_corrected" }, orderBy: { createdAt: "desc" }, take: 50, select: { id: true, createdAt: true, details: true, client: { select: { displayName: true, businessName: true } } } });
+  // Registered bank/card accounts of active bookkeeping clients with no GL account yet (Plaid can't feed them).
+  const unlinked = await prisma.bookkeepingAccount.findMany({
+    where: { ledgerAccountId: null, parentAccountId: null, active: true, accountType: { in: ["CHECKING", "SAVINGS", "CREDIT_CARD", "LINE_OF_CREDIT", "LOAN"] }, client: { archivedAt: null, bookkeepingProfile: { is: { active: true } } } },
+    select: { id: true, clientId: true, institution: true, nickname: true, last4: true, accountType: true, ownershipStatus: true, ownershipNote: true, client: { select: { displayName: true, businessName: true } } },
+    orderBy: { createdAt: "asc" },
+    take: 200,
+  });
   const changed = (s: { changedAt: Date | null; changedById: string | null }) => (s.changedAt ? `Last changed ${fmtDateTime(s.changedAt)} by ${names.get(s.changedById ?? "") ?? "the owner"}.` : "Never changed (off by default).");
 
   return (
@@ -79,6 +91,80 @@ export default async function OwnerAutomationPage() {
               </ActionForm>
             )}
           </div>
+        </section>
+
+        <section className={clsx(card, "lg:col-span-2")} data-testid="bank-feeds">
+          <h2 className="flex items-center gap-3 font-serif text-xl font-bold text-navy-900"><Building2 className="size-7 text-gold-600" aria-hidden /> Bank connections: what has arrived</h2>
+          <p className="mt-1 text-sm text-navy-800">Each connected bank, each of its accounts, the GL account it feeds, and the transactions retrieved (count, earliest and latest date). &quot;Duplicates&quot; counts any bank transaction stored twice; it should always be 0.</p>
+          {feeds.length === 0 ? <p className="mt-3 text-sm text-slate-600">No bank connections.</p> : (
+            <div className="mt-3 space-y-4">
+              {feeds.map((c) => (
+                <div key={c.id} className="rounded-xl border border-ivory-200 p-3 text-sm">
+                  <p className="font-semibold text-navy-900"><a className="underline" href={`/bookkeeping/${c.clientId}/banking`}>{c.client}</a> · {c.institution ?? "Bank"} · {c.environment === "PRODUCTION" ? "live" : "sandbox"} · {c.status === "ACTIVE" ? "connected" : c.status === "NEEDS_REAUTH" ? "client must sign in again" : c.status.toLowerCase()}</p>
+                  <p className="text-xs text-slate-600">Last successful retrieval: {c.lastSuccessAt ? fmtDateTime(c.lastSuccessAt) : "never"}{c.lastRun ? ` · last run ${fmtDateTime(c.lastRun.startedAt)}: ${c.lastRun.status.toLowerCase()}, ${c.lastRun.added} added, ${c.lastRun.matched} matched to statement rows, ${c.lastRun.skipped} skipped` : ""}{c.lastError ? ` · ${c.lastError}` : ""}</p>
+                  <p className="mt-1 text-xs" data-testid="feed-products">
+                    Plaid products on this connection: {c.products.consented.length ? c.products.consented.join(", ") : "—"}
+                    {" · "}Statements: {c.products.statements === "YES" ? <span className="font-semibold text-emerald-800">consented</span> : c.products.statements === "NO" ? <span className="font-semibold text-amber-800">not consented: the client signs in once through Reconnect to approve it</span> : <span className="text-slate-600">couldn&apos;t check{c.products.error ? ` (${c.products.error})` : ""}</span>}
+                    {" · "}Client Connect statement retrieval: {statementsOn ? <span className="font-semibold text-emerald-800">on</span> : <span className="font-semibold text-amber-800">off (Netlify PLAID_STATEMENTS_ENABLED)</span>}
+                  </p>
+                  <table className="mt-2 w-full text-xs">
+                    <thead className="text-left uppercase text-slate-500"><tr><th className="py-1">Account</th><th>Feeds GL</th><th>Transactions</th><th>Earliest</th><th>Latest</th><th>Duplicates</th></tr></thead>
+                    <tbody className="divide-y divide-ivory-200">
+                      {c.accounts.map((a) => (
+                        <tr key={a.id}>
+                          <td className="py-1">{a.name}{a.mask ? ` ••${a.mask}` : ""}</td>
+                          <td>{a.gl ?? <span className="text-red-800">not linked (its rows are skipped)</span>}</td>
+                          <td>{a.rows}</td>
+                          <td>{a.earliest ? fmtDate(a.earliest) : "—"}</td>
+                          <td>{a.latest ? fmtDate(a.latest) : "—"}</td>
+                          <td className={a.duplicates ? "font-bold text-red-800" : "text-emerald-800"}>{a.duplicates}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className={card} data-testid="gl-matching">
+          <h2 className="flex items-center gap-3 font-serif text-xl font-bold text-navy-900"><Building2 className="size-7 text-gold-600" aria-hidden /> Bank accounts and their GL accounts</h2>
+          <p className="mt-1 text-sm text-navy-800">Plaid feeds each bank or card account into its own GL account. Coetha links them every hour for all bookkeeping clients: the GL account that already carries the account&apos;s ending (its history stays with it), or a new one when none exists, only for accounts verified by their statement or by the client&apos;s own bank through Plaid. Accounts in question, or that could be either of two GL accounts, are left for you. Transactions and reconciliations aren&apos;t changed.</p>
+          <p className="mt-3 text-sm" data-testid="unlinked-count"><strong>{unlinked.length}</strong> account{unlinked.length === 1 ? "" : "s"} without a GL account.</p>
+          {unlinked.length > 0 && (
+            <ul className="mt-2 max-h-64 space-y-1 overflow-y-auto text-sm">
+              {unlinked.map((a) => (
+                <li key={a.id}><a className="underline" href={`/bookkeeping/${a.clientId}/banking`}>{a.client.businessName || a.client.displayName}</a> · {a.nickname || a.institution}{a.last4 ? ` ••${a.last4}` : ""} · <span className={a.ownershipStatus === "IN_QUESTION" ? "text-red-800" : "text-slate-600"}>{a.ownershipStatus === "VERIFIED" ? "verified" : a.ownershipStatus === "IN_QUESTION" ? "in question" : "not verified yet (connect it through Plaid, or a statement verifies it)"}</span></li>
+              ))}
+            </ul>
+          )}
+          <div className="mt-4 border-t border-ivory-200 pt-3 text-sm" data-testid="gl-duplicates">
+            <p className="font-semibold text-navy-900">Duplicate GL accounts from earlier links · {dupes.length} for your decision · {corrected.length} corrected</p>
+            {dupes.length > 0 && (
+              <ul className="mt-1 space-y-2">
+                {dupes.map((d) => (
+                  <li key={d.registryId} className="rounded-lg bg-amber-50 p-2">
+                    <a className="underline" href={`/bookkeeping/${d.clientId}/banking`}>{d.client}</a> · {d.account}: linked to <strong>{d.linkedTo.code} {d.linkedTo.name}</strong>{d.linkedTo.activity.length ? ` (${d.linkedTo.activity.join(", ")})` : " (no activity)"}, while <strong>{d.history.code} {d.history.name}</strong>{d.history.activity.length ? ` (${d.history.activity.join(", ")})` : ""} carries the same ending.
+                    <span className="block text-xs text-slate-700">{d.why}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {corrected.length > 0 && (
+              <ul className="mt-1 space-y-1 text-xs text-slate-700">
+                {corrected.map((c) => {
+                  const x = c.details as { account?: string; from?: string; to?: string };
+                  return <li key={c.id}>{fmtDateTime(c.createdAt)} · {c.client?.businessName || c.client?.displayName} · {x.account}: {x.from} → {x.to} (the empty duplicate was left in place)</li>;
+                })}
+              </ul>
+            )}
+          </div>
+          {primary && (
+            <ActionForm action={matchGlAccountsAction} className="mt-4 border-t border-ivory-200 pt-4">
+              <button type="submit" className="inline-flex min-h-10 items-center rounded-lg bg-navy-900 px-4 py-2 text-sm font-semibold text-white shadow hover:bg-navy-800" data-testid="match-gl">Link GL accounts now (all bookkeeping clients)</button>
+            </ActionForm>
+          )}
         </section>
 
         <section className={card} data-testid="switch-coetha">
