@@ -6,7 +6,7 @@ import { ActionForm } from "@/components/action-form";
 import { Badge, Button, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
 import { AUDIT_YEARS, OUTCOME_LABEL, taxDocumentAuditReport, type AuditOutcome } from "@/lib/services/tax-document-audit";
-import { releaseNameOnlyAction, startTaxAuditAction } from "@/app/actions/tax-document-audit";
+import { releaseNameOnlyAction, restoreAuditHiddenAction, startTaxAuditAction } from "@/app/actions/tax-document-audit";
 import { fmtDateTime } from "@/lib/format";
 
 export const metadata = { title: "Tax document audit" };
@@ -44,6 +44,15 @@ export default async function TaxDocumentAuditPage() {
           </ActionForm>
         )}
       </Card>
+
+      {r.run && (
+        <Card className="mb-5" title="Restore access to what the audit hid">
+          <p className="text-sm text-navy-800">Puts every document the audit hid because it couldn&apos;t verify it back exactly as it was before the audit (using the visibility the audit recorded). Documents the audit moved to another client, or held because they show another client&apos;s SSN, EIN or name, stay hidden for your decision. Nothing is deleted or moved.</p>
+          <ActionForm action={restoreAuditHiddenAction} className="mt-3" confirm="Restore every document the audit hid for lack of verification to how it was before the audit? Documents showing another client's details stay hidden.">
+            <Button type="submit" data-testid="restore-audit-hidden">Restore access</Button>
+          </ActionForm>
+        </Card>
+      )}
 
       {r.run && (
         <>

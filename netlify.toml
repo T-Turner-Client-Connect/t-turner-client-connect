@@ -21,6 +21,8 @@
 
 [build.environment]
   NODE_VERSION = "22"
+  # Room for the type check (Node's default heap ran out: "Failed to type check").
+  NODE_OPTIONS = "--max-old-space-size=4096"
 
 [[plugins]]
   package = "@netlify/plugin-nextjs"
