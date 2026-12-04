@@ -6,7 +6,7 @@ import { ActionForm } from "@/components/action-form";
 import { Badge, Button, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
 import { AUDIT_YEARS, HIDDEN_REASON, OUTCOME_LABEL, hiddenBreakdown, taxDocumentAuditReport, type AuditOutcome, type HiddenReason } from "@/lib/services/tax-document-audit";
-import { releaseNameOnlyAction, restoreAuditHiddenAction, startTaxAuditAction } from "@/app/actions/tax-document-audit";
+import { releaseNameOnlyAction, releaseSelfIdHoldsAction, restoreAuditHiddenAction, startTaxAuditAction } from "@/app/actions/tax-document-audit";
 import { fmtDateTime } from "@/lib/format";
 
 export const metadata = { title: "Tax document audit" };
@@ -65,16 +65,24 @@ export default async function TaxDocumentAuditPage() {
                   ))}
                 </tbody>
               </table>
-              {hidden.held.length > 0 && (
-                <details className="mt-3">
-                  <summary className="cursor-pointer text-sm text-navy-800 underline">Show the held documents and why ({hidden.held.length}{hidden.held.length === 300 ? "+" : ""})</summary>
+              {hidden.counts.HELD_SELF_ID > 0 && (
+                <div className="mt-3 rounded-xl border border-ivory-200 p-3">
+                  <p className="text-sm text-navy-800"><strong>{hidden.counts.HELD_SELF_ID}</strong> held only because the SSN/EIN printed on them isn&apos;t the one on file for the client they&apos;re filed under. The client&apos;s own name is on each, and no other client&apos;s SSN, EIN or name is. This is usually a spouse&apos;s or dependent&apos;s form, or an SSN missing from the client record.</p>
+                  <ActionForm action={releaseSelfIdHoldsAction} className="mt-2" confirm={`Release these ${hidden.counts.HELD_SELF_ID} documents to their clients' portals? Each one is checked again first; any that shows another client's details stays held.`}>
+                    <Button type="submit" data-testid="release-self-id">Release these {hidden.counts.HELD_SELF_ID}</Button>
+                  </ActionForm>
+                </div>
+              )}
+              {(Object.entries(hidden.examples) as [HiddenReason, NonNullable<(typeof hidden.examples)[HiddenReason]>][]).filter(([, list]) => list.length).map(([k, list]) => (
+                <details key={k} className="mt-3">
+                  <summary className="cursor-pointer text-sm text-navy-800 underline">{HIDDEN_REASON[k]}: examples ({list.length}{hidden.counts[k] > list.length ? ` of ${hidden.counts[k]}` : ""})</summary>
                   <ul className="mt-2 space-y-1.5 text-xs text-navy-800">
-                    {hidden.held.map((d) => (
+                    {list.map((d) => (
                       <li key={d.id}><strong>{d.client}</strong> · {d.year ?? ""} {d.title}: {d.detail}</li>
                     ))}
                   </ul>
                 </details>
-              )}
+              ))}
             </div>
           )}
         </Card>
