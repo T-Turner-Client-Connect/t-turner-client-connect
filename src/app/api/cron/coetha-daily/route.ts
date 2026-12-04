@@ -6,7 +6,9 @@ import { runDailyCoethaBookkeeping } from "@/lib/services/coetha-daily";
 
 // Hourly (netlify/functions/coetha-daily-cron.mts): Coetha's monthly monitor (statements, drafted
 // questions, recommendations) for every month of the year not reconciled yet, then her daily
-// bookkeeping under Tabitha's standing authorization. Each part works within its own time budget.
+// bookkeeping under Tabitha's standing authorization. Each part works within its own time budget;
+// together they stay well inside the 30-second limit on a scheduled request (whatever is left over
+// continues on the next hourly run).
 export const maxDuration = 60;
 
 export async function POST(req: Request) {
@@ -25,8 +27,8 @@ export async function POST(req: Request) {
     try { await prisma.jobLock.create({ data: { name: "coetha-daily", lockedUntil: until, runId } }); } catch { return Response.json({ skipped: "another run is in progress" }); }
   }
   try {
-    const monitor = await runDailyWorkflowMonitor(new Date(), { budgetMs: 20_000 }).catch((e) => ({ error: e instanceof Error ? e.message : "failed" }));
-    const bookkeeping = await runDailyCoethaBookkeeping(new Date(), { budgetMs: 22_000 }).catch((e) => ({ error: e instanceof Error ? e.message : "failed" }));
+    const monitor = await runDailyWorkflowMonitor(new Date(), { budgetMs: 11_000 }).catch((e) => ({ error: e instanceof Error ? e.message : "failed" }));
+    const bookkeeping = await runDailyCoethaBookkeeping(new Date(), { budgetMs: 11_000 }).catch((e) => ({ error: e instanceof Error ? e.message : "failed" }));
     await heartbeat("coetha:daily", { monitor, bookkeeping } as Record<string, unknown>).catch(() => {});
     return Response.json({ monitor, bookkeeping });
   } finally {

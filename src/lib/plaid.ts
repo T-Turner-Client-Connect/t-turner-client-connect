@@ -125,34 +125,48 @@ export function plaidWebhookUrl(appBase: string): string | null {
 /**
  * A Link session for one client business. `accessToken` opens Link in update mode: the
  * client signs in to the bank again to repair an existing connection (no new item).
+ * Statements are asked as an optional product (Plaid refuses them in `additional_consented_products`:
+ * "additional_consented_products cannot contain: [statements]"). If Plaid refuses the request
+ * because of the optional products, it is asked again without them, so connecting a bank or
+ * reconnecting one always works; transactions never depend on Statements.
  */
-export function createLinkToken(clientUserId: string, opts: { webhook?: string | null; accessToken?: string } = {}) {
+export async function createLinkToken(clientUserId: string, opts: { webhook?: string | null; accessToken?: string } = {}) {
   const redirect = process.env.PLAID_REDIRECT_URI?.trim();
-  return call<{ link_token: string; expiration: string }>("/link/token/create", {
+  const body = (extra: Record<string, unknown>) => ({
     user: { client_user_id: clientUserId },
     client_name: "T. Turner & Associates",
     country_codes: ["US"],
     language: "en",
-    // Update mode (Reconnect) asks for the optional products too, so an existing connection made
-    // before Statements was on gains the client's consent to it when they sign in again.
-    ...(opts.accessToken ? { access_token: opts.accessToken, ...optionalProducts() } : { products: ["transactions"], transactions: { days_requested: 730 }, ...optionalProducts() }),
+    ...(opts.accessToken ? { access_token: opts.accessToken } : { products: ["transactions"], transactions: { days_requested: 730 } }),
+    ...extra,
     ...(opts.webhook ? { webhook: opts.webhook } : {}),
     ...(redirect ? { redirect_uri: redirect } : {}),
   });
+  const extra = optionalProducts();
+  try {
+    return await call<{ link_token: string; expiration: string }>("/link/token/create", body(extra));
+  } catch (e) {
+    if (!Object.keys(extra).length || !(e instanceof PlaidError) || !/INVALID_FIELD|INVALID_REQUEST|statements|optional_products|consented/i.test(`${e.code} ${e.message}`)) throw e;
+    return call<{ link_token: string; expiration: string }>("/link/token/create", body({}));
+  }
 }
 
 /**
- * Consent for the optional products, only when their flags are on. Asked as additional consented
- * products so a bank that doesn't support them can still connect for transactions.
- * UNVERIFIED: the `additional_consented_products` field and the `statements` date options.
+ * Consent for the optional products, only when their flags are on. Statements go in
+ * `optional_products` (a bank without them still connects); Liabilities is asked as an additional
+ * consented product. UNVERIFIED: the `statements` date options.
  */
 export function optionalProducts(env: Record<string, string | undefined> = process.env, today = new Date()) {
-  const extra = [...(statementsFlag(env) ? ["statements"] : []), ...(liabilitiesFlag(env) ? ["liabilities"] : [])];
-  if (!extra.length) return {};
-  const end = today.toISOString().slice(0, 10);
-  // From January 1 of last year: the prior December's statement holds the year's opening balance.
-  const start = `${today.getUTCFullYear() - 1}-01-01`;
-  return { additional_consented_products: extra, ...(statementsFlag(env) ? { statements: { start_date: start, end_date: end } } : {}) };
+  const out: Record<string, unknown> = {};
+  if (statementsFlag(env)) {
+    const end = today.toISOString().slice(0, 10);
+    // From January 1 of last year: the prior December's statement holds the year's opening balance.
+    const start = `${today.getUTCFullYear() - 1}-01-01`;
+    out.optional_products = ["statements"];
+    out.statements = { start_date: start, end_date: end };
+  }
+  if (liabilitiesFlag(env)) out.additional_consented_products = ["liabilities"];
+  return out;
 }
 
 /** UNVERIFIED shape. One item's statements, per account (month/year of each statement). */

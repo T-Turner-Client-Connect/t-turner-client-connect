@@ -16,6 +16,7 @@ import { optionalProducts } from "@/lib/plaid";
 
 const calls: { path: string; body: Record<string, unknown> }[] = [];
 let statementsError: string | null = null;
+let linkRefusesStatements = false;
 let listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
 const PDF = new TextEncoder().encode("%PDF-1.4\n% fictional statement from the bank\n");
 
@@ -23,6 +24,7 @@ beforeEach(async () => {
   await resetDb();
   calls.length = 0;
   statementsError = null;
+  linkRefusesStatements = false;
   listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
   process.env.PLAID_CLIENT_ID = "fictional-client-id";
   process.env.PLAID_SECRET = "fictional-sandbox-secret";
@@ -35,7 +37,9 @@ beforeEach(async () => {
     calls.push({ path: u.pathname, body });
     const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
     switch (u.pathname) {
-      case "/link/token/create": return json({ link_token: "link-sandbox-fictional", expiration: "2026-11-05T00:00:00Z" });
+      case "/link/token/create":
+        if (linkRefusesStatements && JSON.stringify(body).includes("statements")) return new Response(JSON.stringify({ error_type: "INVALID_REQUEST", error_code: "INVALID_FIELD", error_message: "fictional: statements not accepted here" }), { status: 400 });
+        return json({ link_token: "link-sandbox-fictional", expiration: "2026-11-05T00:00:00Z" });
       case "/item/public_token/exchange": return json({ access_token: "access-sandbox-fictional", item_id: "item-fictional" });
       case "/accounts/get": return json({ accounts: [{ account_id: "p-chk", name: "Operating", mask: "0042", type: "depository", subtype: "checking" }, { account_id: "p-card", name: "Pretend Card", mask: "7001", type: "credit", subtype: "credit card" }], item: {} });
       case "/transactions/sync": return json({ added: [], modified: [], removed: [], next_cursor: "c-1", has_more: false });
@@ -86,9 +90,28 @@ describe("off by default", () => {
 
 describe("when Tabitha enables them", () => {
   it("Link adds consent for the enabled products only", () => {
-    expect(optionalProducts({ PLAID_STATEMENTS_ENABLED: "true" }, new Date("2026-11-04T12:00:00Z"))).toEqual({ additional_consented_products: ["statements"], statements: { start_date: "2025-01-01", end_date: "2026-11-04" } });
+    expect(optionalProducts({ PLAID_STATEMENTS_ENABLED: "true" }, new Date("2026-11-04T12:00:00Z"))).toEqual({ optional_products: ["statements"], statements: { start_date: "2025-01-01", end_date: "2026-11-04" } });
     expect(optionalProducts({ PLAID_LIABILITIES_ENABLED: "true" })).toEqual({ additional_consented_products: ["liabilities"] });
     expect(optionalProducts({})).toEqual({});
+  });
+
+  it("connecting a bank never fails because of Statements: Plaid refusing them, Link opens for transactions", async () => {
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const { createLinkToken } = await import("@/lib/plaid");
+    const ok = await createLinkToken("client:fictional");
+    expect(ok.link_token).toBeTruthy();
+    expect(calls.at(-1)!.body).toMatchObject({ products: ["transactions"], optional_products: ["statements"] });
+    expect(calls.at(-1)!.body).not.toHaveProperty("additional_consented_products");
+    linkRefusesStatements = true;
+    calls.length = 0;
+    expect((await createLinkToken("client:fictional")).link_token).toBeTruthy();
+    expect(calls.map((c) => JSON.stringify(c.body).includes("statements"))).toEqual([true, false]);
+    // Reconnecting an existing bank too.
+    calls.length = 0;
+    expect((await createLinkToken("client:fictional", { accessToken: "access-sandbox-fictional" })).link_token).toBeTruthy();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    delete process.env.PLAID_STATEMENTS_ENABLED;
   });
 
   it("Statements: the bank's statement is filed for the account and month, so it isn't requested", async () => {
@@ -135,7 +158,7 @@ describe("Statements on an existing connection (Cheryle's case)", () => {
     calls.length = 0;
     await startBankReauth(w.daria, w.biz.id, w.conn.id);
     const body = calls.find((c) => c.path === "/link/token/create")!.body;
-    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", additional_consented_products: ["statements"] });
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional", optional_products: ["statements"] });
   });
 
   it("a month the bank hasn't provided yet: Plaid is asked to gather the statements, once a day; the reason is recorded", async () => {

@@ -32,6 +32,6 @@ export async function restoreAuditHiddenAction(_prev: ActionState): Promise<Acti
   return run(async () => {
     const r = await restoreAuditHidden(actor);
     revalidatePath("/owner/tax-document-audit");
-    return `Restored ${r.restored} document${r.restored === 1 ? "" : "s"} to how they were before the audit. ${r.keptForDecision} stay hidden for your decision (moved to another client, or showing another client's SSN, EIN or name).`;
+    return `Restored ${r.restored} document${r.restored === 1 ? "" : "s"} to the portal. Still hidden: ${r.heldId} held for another client's SSN/EIN, ${r.heldName} held for another client's name only, ${r.heldOther} held for another reason, ${r.moved} moved to another client, ${r.notClean} not scanned clean, and ${r.staffOnlyBefore} that were already staff-only before the audit. See the breakdown below.`;
   });
 }
