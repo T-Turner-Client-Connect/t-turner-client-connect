@@ -62,6 +62,23 @@ describe("Coetha's daily bookkeeping (standing authorization)", () => {
     // Once a day per business.
     expect(await runDailyCoethaBookkeeping()).toMatchObject({ ran: 0 });
   });
+
+  it("never on her own: a row above $2,500 (an owner payroll debit waits for its classification), or a bank transaction also stored under another GL account", async () => {
+    const w = await world();
+    await setOwnerSwitch(w.tabitha, "coetha", true);
+    await setOwnerSwitch(w.tabitha, "coethaAutoPost", true);
+    await prisma.bookkeepingAccount.update({ where: { id: w.acct.id }, data: { ownershipStatus: "VERIFIED" } });
+    const payroll = await w.row("ADP WAGE PAY (fictional)", -1_000_000, 0.99);
+    const limit = await w.row("Fictional Equipment", -250_000, 0.99);
+    const twin = await w.row("Fictional Utility", -4_000, 0.99, { providerId: "plaid-t1", source: "PLAID" });
+    const second = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "1090", name: "Checking (duplicate feed)", type: "ASSET", subtype: "BANK" } });
+    await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: second.id, date: new Date("2026-03-10"), amountCents: -4_000, description: "Fictional Utility", fingerprint: "fp-twin", providerId: "plaid-t1", source: "PLAID" } });
+    expect(await runDailyCoethaBookkeeping()).toMatchObject({ posted: 1 });
+    const status = async (id: string) => (await prisma.bankTransaction.findUniqueOrThrow({ where: { id } })).status;
+    expect(await status(limit.t.id)).toBe("POSTED"); // exactly $2,500 is within the limit
+    expect(await status(payroll.t.id)).toBe("UNREVIEWED");
+    expect(await status(twin.t.id)).toBe("UNREVIEWED");
+  });
 });
 
 describe("Coetha's monthly monitor covers the whole year", () => {

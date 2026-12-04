@@ -95,7 +95,7 @@ export default async function OwnerAutomationPage() {
 
         <section className={clsx(card, "lg:col-span-2")} data-testid="bank-feeds">
           <h2 className="flex items-center gap-3 font-serif text-xl font-bold text-navy-900"><Building2 className="size-7 text-gold-600" aria-hidden /> Bank connections: what has arrived</h2>
-          <p className="mt-1 text-sm text-navy-800">Each connected bank, each of its accounts, the GL account it feeds, and the transactions retrieved (count, earliest and latest date). &quot;Duplicates&quot; counts any bank transaction stored twice; it should always be 0.</p>
+          <p className="mt-1 text-sm text-navy-800">Each connected bank, each of its accounts, the GL account it feeds, and the transactions retrieved (count, earliest and latest date). &quot;Duplicates&quot; counts any bank transaction stored twice; it should always be 0. <a className="underline" href="/owner/bank-diagnostics" data-testid="diagnostics-link">Bank diagnostics</a> shows Plaid&apos;s consent, the GL mapping, where rows are stored and the balance arithmetic.</p>
           {feeds.length === 0 ? <p className="mt-3 text-sm text-slate-600">No bank connections.</p> : (
             <div className="mt-3 space-y-4">
               {feeds.map((c) => (

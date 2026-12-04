@@ -222,8 +222,10 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
         const accountId = ledgerFor.get(t.account_id);
         // Pending transactions are skipped: the bank sends the final version when it posts.
         if (!accountId || t.pending) { r.skipped++; continue; }
-        // Plaid's transaction_id is unique per account: the same transaction is never added twice.
-        if (await tx.bankTransaction.count({ where: { accountId, providerId: t.transaction_id } })) { r.skipped++; continue; }
+        // Plaid's transaction_id identifies one bank transaction: never added twice for this client,
+        // even when the bank account was re-mapped to another GL account (the history is retrieved
+        // again from the start then; the rows already stored stay where they are).
+        if (await tx.bankTransaction.count({ where: { clientId: conn.clientId, providerId: t.transaction_id } })) { r.skipped++; continue; }
         const row = { date: t.date, amountCents: toCents(t), description: descOf(t) };
         // Shared credit account: the same charge reported under two cards is one charge.
         if (sharedLedgers.has(accountId)) {

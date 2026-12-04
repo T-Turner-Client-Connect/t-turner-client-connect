@@ -18,6 +18,8 @@ import { officeBookClientIds } from "./ledger";
  */
 
 export const DAILY_CONFIDENCE = 0.9;
+/** Tabitha's auto-post limit: larger rows always wait for her. */
+export const AUTO_POST_LIMIT_CENTS = 250_000;
 
 export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number } = {}) {
   const started = Date.now();
@@ -47,8 +49,14 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
         orderBy: { createdAt: "asc" },
         take: 400,
       });
-      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified } }, select: { id: true } });
-      const ok = new Set(rows.map((r) => r.id));
+      // Never on her own: a row above the auto-post limit (Tabitha's decision: $2,500), or a bank
+      // transaction also stored under another GL account (a duplicate feed, for Tabitha to resolve).
+      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified }, amountCents: { gte: -AUTO_POST_LIMIT_CENTS, lte: AUTO_POST_LIMIT_CENTS } }, select: { id: true, providerId: true, accountId: true } });
+      const ids = rows.map((r) => r.providerId).filter((x): x is string => !!x);
+      const twins = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids } }, select: { providerId: true, accountId: true } }) : [];
+      const homes = new Map<string, Set<string>>();
+      for (const t of twins) homes.set(t.providerId!, (homes.get(t.providerId!) ?? new Set()).add(t.accountId));
+      const ok = new Set(rows.filter((r) => !r.providerId || (homes.get(r.providerId)?.size ?? 1) === 1).map((r) => r.id));
       const items = props.filter((p) => ok.has(p.bankTransactionId!)).map((p) => ({ id: p.id }));
       if (items.length) {
         const { decideCoethaProposals } = await import("./coetha");

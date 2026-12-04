@@ -60,7 +60,21 @@ export async function runYearEndStatements(now = new Date(), opts: { budgetMs?: 
   for (const a of accounts) {
     if (Date.now() - started > budget) break;
     const feed = await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId: a.ledgerAccountId, connection: { clientId: a.clientId, status: "ACTIVE" } }, select: { connectionId: true, providerAccountId: true } });
-    if (!feed) continue;
+    if (!feed) {
+      // Say why, once a day: the account's GL account receives no bank feed (often a feed mapped to a different GL account).
+      const said = await prisma.auditLog.count({ where: { entityId: a.id, action: "coetha.statement_unavailable", createdAt: { gt: new Date(now.getTime() - 20 * 3600_000) }, details: { path: ["month"], equals: ym } } });
+      if (!said || opts.force) {
+        const gl = await prisma.ledgerAccount.findUnique({ where: { id: a.ledgerAccountId! }, select: { code: true } });
+        const feeds = await prisma.bankConnectionAccount.findMany({ where: { connection: { clientId: a.clientId, status: { not: "DISCONNECTED" } }, ...(a.last4 ? { mask: a.last4 } : {}) }, select: { ledgerAccountId: true, connection: { select: { status: true } } } });
+        const mapped = await prisma.ledgerAccount.findMany({ where: { id: { in: feeds.map((f) => f.ledgerAccountId).filter((x): x is string => !!x) } }, select: { code: true } });
+        const reason = feeds.length
+          ? `No active Plaid feed is mapped to this account's GL ${gl?.code ?? ""}: the bank feed${a.last4 ? ` for ••${a.last4}` : ""} is mapped to ${mapped.length ? mapped.map((m) => `GL ${m.code}`).join(", ") : "no GL account"}${feeds.some((f) => f.connection.status !== "ACTIVE") ? " (connection not active)" : ""}.`
+          : `No Plaid connection includes this account${a.last4 ? ` (••${a.last4})` : ""}.`;
+        await audit(prisma, { actorId: null, action: "coetha.statement_unavailable", entityType: "BookkeepingAccount", entityId: a.id, clientId: a.clientId, details: { month: ym, reason, source: "plaid" } });
+        out.push({ registryId: a.id, month: ym, result: reason });
+      }
+      continue;
+    }
     const onFile = await prisma.document.findFirst({ where: { clientId: a.clientId, deletedAt: null, bookkeepingAccountId: a.id, docType: { in: ["BANK_STATEMENT", "CARD_STATEMENT"] }, year, month: 12 }, orderBy: { createdAt: "desc" }, select: { id: true } });
     if (onFile) {
       if (!(await yearEndBalance(a.id, year)) && !(await prisma.auditLog.count({ where: { action: "coetha.year_end_unreadable", entityId: a.id, details: { path: ["documentId"], equals: onFile.id } } }))) {
