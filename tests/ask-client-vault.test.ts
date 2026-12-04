@@ -6,7 +6,7 @@ import { setupLedger } from "@/lib/services/ledger";
 import { registerAccount } from "@/lib/services/bank-accounts";
 import { acceptPortalInvite, invitePortalUser } from "@/lib/services/portal-accounts";
 import { authorizeDownload, downloadToken, portalUploadDocument, staffUploadDocument } from "@/lib/services/documents";
-import { setOwnerSwitch } from "@/lib/services/owner-switches";
+import { setAskClientOpen, setOwnerSwitch } from "@/lib/services/owner-switches";
 import { requireClientAccess } from "@/lib/portal/access";
 import { loadPortalDocuments } from "@/lib/portal/views";
 import { addAskItem, askClientView, runAskClientTool, sendAskItems } from "@/lib/services/ask-client";
@@ -47,6 +47,7 @@ async function setup() {
   await prisma.portalAccess.updateMany({ where: { clientId: biz.id, portalUserId: helper.id }, data: { canViewDocuments: false } });
   await setOwnerSwitch(tabitha, "coetha", true);
   await setOwnerSwitch(tabitha, "clientRollout", true);
+  await setAskClientOpen(tabitha, biz.id, true); // Tabitha opens this business for questions
   return { tabitha, biz, chk, owner, helper };
 }
 

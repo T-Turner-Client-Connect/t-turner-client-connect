@@ -8,6 +8,7 @@ import { Badge, Button, Card, EmptyState, Field, PageHeader } from "@/components
 import { requireOffice } from "@/lib/auth/owner";
 import { clientLettersView, FLAG_LABEL, LETTER_STATUS, letterFacts, NOT_VIEWED_DAYS, ROLLOUT_ON_HOLD, SEND_CONFIRM_WORD, type LetterStatus } from "@/lib/services/client-letters";
 import { ownerSwitchAction } from "@/app/actions/coetha";
+import { askClientOpenClients, ownerSwitches } from "@/lib/services/owner-switches";
 import { letterDateText, officeDay } from "@/lib/client-letters/templates";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 import { discardBatchAction, excludeLetterAction, markMailedAction, prepareLettersAction, resendLetterAction, sendBatchAction } from "@/app/actions/client-letters";
@@ -72,6 +73,7 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
   if (!access.isOwner) notFound();
   const sp = await searchParams;
   const v = await clientLettersView(actor, { clientId: sp.client || null });
+  const [sw, openClients] = await Promise.all([ownerSwitches(), askClientOpenClients()]);
   const draft = v.draft;
   const included = draft ? draft.letters.filter((l) => !l.excluded) : [];
   const noEmail = included.filter((l) => !l.email).length;
@@ -84,12 +86,38 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
         subtitle={<>Prepare the approved letter for every client on the Bookkeeping list, review it, and send it. Every letter is filed in the client&apos;s Documents for your records.</>}
       />
 
+      <Card className="mb-5" title="Client communications: four separate permissions">
+        <ul className="divide-y divide-ivory-200 text-sm" data-testid="comms-permissions">
+          <li className="py-3" data-testid="perm-questions">
+            <p className="font-semibold text-navy-900">1. Bookkeeping questions (Ask Client): open for {openClients.length} client{openClients.length === 1 ? "" : "s"}</p>
+            <p className="text-slate-700">Opened one client at a time on that client&apos;s Ask Client page. Only you send, item by item; never automatic.{openClients.length ? " Open: " : ""}{openClients.map((c, i) => <span key={c.id}>{i ? ", " : ""}<Link className="underline" href={`/bookkeeping/${c.id}/ask-client`}>{c.displayName}</Link></span>)}</p>
+          </li>
+          <li className="py-3" data-testid="perm-auto-send">
+            <p className="font-semibold text-navy-900">2. Coetha&apos;s routine requests sent automatically: {sw.coethaAutoSend.on ? "On" : "Off"}</p>
+            <p className="text-slate-700">{sw.coethaAutoSend.on ? "On, and only for clients open for bookkeeping questions." : "Off. Coetha's routine requests wait as drafts."} Changed on <Link className="underline" href="/owner/automation">Coetha &amp; bank feeds</Link>. Bookkeeping questions are never sent automatically.</p>
+          </li>
+          <li className="py-3" data-testid="perm-letters">
+            <p className="font-semibold text-navy-900">3. Client letters and announcements: {v.rolloutAuthorized ? "Authorized" : "On hold"}</p>
+            <p className="text-slate-700">The switch below. Even when authorized, a batch goes only when you send it.</p>
+          </li>
+          <li className="flex flex-wrap items-center justify-between gap-3 py-3" data-testid="perm-identity" data-on={sw.identityNotices.on ? "true" : "false"}>
+            <div className="min-w-[16rem] flex-1">
+              <p className="font-semibold text-navy-900">4. Missing identity document notices: {sw.identityNotices.on ? "On" : "Off"}</p>
+              <p className="text-slate-700">{sw.identityNotices.on ? "Clients with a portal login are told when identity documents are missing." : "Off. Missing identity documents create an office task only; clients aren't notified."}</p>
+            </div>
+            <ActionForm action={ownerSwitchAction.bind(null, "identityNotices", !sw.identityNotices.on)} confirm={sw.identityNotices.on ? "Stop telling clients about missing identity documents?" : "Start telling clients (with a portal login) when their identity documents are missing?"}>
+              <Button type="submit" variant={sw.identityNotices.on ? "secondary" : "primary"} data-testid="toggle-identity-notices">{sw.identityNotices.on ? "Turn off" : "Turn on"}</Button>
+            </ActionForm>
+          </li>
+        </ul>
+      </Card>
+
       <section className={`mb-5 rounded-2xl border p-4 sm:p-5 ${v.rolloutAuthorized ? "border-emerald-200 bg-emerald-50" : "border-gold-300 bg-gold-50"}`} data-testid="rollout-lock" data-on={v.rolloutAuthorized ? "true" : "false"}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-[16rem] flex-1">
             <p className="flex items-center gap-2 font-semibold text-navy-900">
               {v.rolloutAuthorized ? <Unlock className="size-5 text-emerald-700" aria-hidden /> : <Lock className="size-5 text-gold-700" aria-hidden />}
-              Client rollout authorized: {v.rolloutAuthorized ? "On" : "Off"}
+              Client letters and announcements authorized: {v.rolloutAuthorized ? "On" : "Off"}
             </p>
             <p className="mt-1 text-sm text-navy-800">
               {v.rolloutAuthorized
@@ -97,8 +125,8 @@ export default async function ClientLettersPage({ searchParams }: { searchParams
                 : `${ROLLOUT_ON_HOLD} You can still prepare batches, review them and preview each letter. Nothing is ever sent automatically.`}
             </p>
           </div>
-          <ActionForm action={ownerSwitchAction.bind(null, "clientRollout", !v.rolloutAuthorized)} confirm={v.rolloutAuthorized ? "Put client letters on hold? Send and Send again will be refused until you authorize the rollout again." : "Authorize the client rollout? Send and Send again will be allowed. Nothing is sent until you send a batch yourself."}>
-            <Button type="submit" variant={v.rolloutAuthorized ? "secondary" : "primary"} data-testid="toggle-rollout">{v.rolloutAuthorized ? "Put on hold" : "Authorize client rollout"}</Button>
+          <ActionForm action={ownerSwitchAction.bind(null, "clientRollout", !v.rolloutAuthorized)} confirm={v.rolloutAuthorized ? "Put client letters and announcements on hold? Send and Send again will be refused until you authorize them again." : "Authorize client letters and announcements? Send and Send again will be allowed. Nothing is sent until you send a batch yourself. Bookkeeping questions and identity notices are separate."}>
+            <Button type="submit" variant={v.rolloutAuthorized ? "secondary" : "primary"} data-testid="toggle-rollout">{v.rolloutAuthorized ? "Put on hold" : "Authorize letters and announcements"}</Button>
           </ActionForm>
         </div>
       </section>

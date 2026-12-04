@@ -780,7 +780,8 @@ export function identityCompletion(overview: Awaited<ReturnType<typeof identityO
 
 /**
  * After a client's questionnaire comes in: if anything is still missing from Identity, a staff task
- * lists it, and (only once client communications are authorized) the client gets the usual
+ * lists it, and (only when Tabitha turned on identity notices, a switch separate from bookkeeping
+ * communication) the client gets the usual
  * generic portal notice. The portal itself always shows what's needed.
  */
 export async function requestMissingIdentity(clientId: string) {
@@ -794,8 +795,9 @@ export async function requestMissingIdentity(clientId: string) {
   if (creator && !(await prisma.task.count({ where: { clientId, title, status: "OPEN" } }))) {
     await prisma.task.create({ data: { title, details: `Still needed in Identity Documents: ${c.missing.join("; ")}. The client sees these as needed in their portal.`, clientId, assigneeId: client.assignedToId, createdById: creator, priority: "NORMAL" } });
   }
-  const { clientRolloutAuthorized } = await import("./owner-switches");
-  if (await clientRolloutAuthorized()) {
+  // Clients are told only when Tabitha turned on identity notices (separate from bookkeeping communication).
+  const { identityNoticesOn } = await import("./owner-switches");
+  if (await identityNoticesOn()) {
     const grants = await prisma.portalAccess.findMany({ where: { clientId, revokedAt: null, canViewIdentity: true } });
     for (const g of grants) await queuePortalNotification(g.portalUserId, "ID_NEEDS_ATTENTION", `id-missing:${clientId}:${ipPinYear()}:${c.missing.length}`);
   }

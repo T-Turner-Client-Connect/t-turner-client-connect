@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { requireUser } from "@/lib/auth/session";
 import { requirePortalUser } from "@/lib/portal/session";
 import { run, str, type ActionState } from "@/lib/action";
+import { setAskClientOpen } from "@/lib/services/owner-switches";
 import { addAskItem, editAskItem, portalExplainRequest, removeAskItem, sendAskItems } from "@/lib/services/ask-client";
 
 const refresh = (clientId: string) => revalidatePath(`/bookkeeping/${clientId}/ask-client`);
@@ -55,5 +56,16 @@ export async function portalExplainAction(clientId: string, requestId: string, _
     await portalExplainRequest(user, clientId, requestId, str(fd, "explanation"));
     revalidatePath("/client", "layout");
     return "Thank you. Your answer was sent securely to our office.";
+  });
+}
+
+/** Tabitha opens (or closes) this client for bookkeeping questions. */
+export async function setAskClientOpenAction(clientId: string, open: boolean, _prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    await setAskClientOpen(actor, clientId, open);
+    refresh(clientId);
+    revalidatePath("/owner/client-letters");
+    return open ? "Open for bookkeeping questions. Nothing has been sent; you send each item yourself." : "Closed for bookkeeping questions. Nothing more can be sent to this client.";
   });
 }

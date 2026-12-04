@@ -285,6 +285,9 @@ model Client {
   source                  String?
   assignedToId            String?
   assignedTo              User?                   @relation("AssignedStaff", fields: [assignedToId], references: [id], onDelete: SetNull)
+  // Tabitha opened this client for bookkeeping questions (Ask Client); null = not open.
+  askClientOpenAt         DateTime?
+  askClientOpenById       String?
   archivedAt              DateTime?
   // Set when staff merged this duplicate into another record (it is archived,
   // never deleted, so its own history stays readable).
@@ -4743,6 +4746,10 @@ model IntegrationSettings {
   clientRolloutAuthorized   Boolean?
   clientRolloutChangedById  String?
   clientRolloutChangedAt    DateTime?
+  // Missing identity document notices to clients (separate from bookkeeping communication). Off by default.
+  identityNoticesOn         Boolean?
+  identityNoticesChangedById String?
+  identityNoticesChangedAt  DateTime?
   // Owner-only: show balances entered by our office on clients' business dashboards. Off unless
   // true (null = never set = off). Separate from the client rollout lock on purpose.
   clientBankBalancesVisible     Boolean?

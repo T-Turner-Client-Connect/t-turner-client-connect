@@ -6,7 +6,7 @@ import { requireUser } from "@/lib/auth/session";
 import { prisma } from "@/lib/prisma";
 import { ActionForm } from "@/components/action-form";
 import { Badge, Button, Card, EmptyState, Field, Notice, PageHeader } from "@/components/ui";
-import { addAskItemAction, editAskItemAction, removeAskItemAction, sendAskItemsAction } from "@/app/actions/ask-client";
+import { addAskItemAction, editAskItemAction, removeAskItemAction, sendAskItemsAction, setAskClientOpenAction } from "@/app/actions/ask-client";
 import { ASK_CLIENT_ON_HOLD, askClientView } from "@/lib/services/ask-client";
 import { BK_PORTAL_COETHA_V1 } from "@/lib/client-letters/templates";
 import { downloadToken } from "@/lib/services/documents";
@@ -64,7 +64,19 @@ export default async function AskClientPage({ params }: { params: Promise<{ clie
         subtitle={<>Supporting documents and explanations only <strong>{business}</strong> can give. Coetha prepares the list; you review it before anything is sent.</>}
         actions={<Link href={`${base}/audit-file`} className="rounded-full border border-navy-900 px-4 py-2 text-sm font-semibold text-navy-900" data-testid="audit-file-link">Audit File</Link>}
       />
-      {!v.rolloutAuthorized && <div className="mb-4"><Notice tone="warn" title="Client communications are on hold">{ASK_CLIENT_ON_HOLD} You can still prepare, edit and print the request letter.</Notice></div>}
+      <section className={`mb-4 rounded-2xl border p-4 ${v.open ? "border-emerald-200 bg-emerald-50" : "border-gold-300 bg-gold-50"}`} data-testid="ask-open" data-on={v.open ? "true" : "false"}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="font-semibold text-navy-900">Open for bookkeeping questions: {v.open ? "Yes" : "No"}</p>
+            <p className="text-sm text-slate-700">{v.open ? "Tabitha can send these questions to this client. Nothing is sent automatically; each item goes only when Tabitha presses Send." : `${ASK_CLIENT_ON_HOLD} You can still prepare, edit and print the request letter.`}</p>
+          </div>
+          {v.canSend && (
+            <ActionForm action={setAskClientOpenAction.bind(null, clientId, !v.open)} confirm={v.open ? `Close ${business} for bookkeeping questions? Items already sent stay in the client's portal.` : `Open ${business} for bookkeeping questions? Nothing is sent until you press Send.`}>
+              <Button type="submit" variant={v.open ? "secondary" : "primary"} data-testid="toggle-ask-open">{v.open ? "Close for questions" : "Open for questions"}</Button>
+            </ActionForm>
+          )}
+        </div>
+      </section>
 
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
@@ -84,8 +96,8 @@ export default async function AskClientPage({ params }: { params: Promise<{ clie
                 </ul>
                 <ActionForm action={sendAskItemsAction.bind(null, clientId)} className="mt-4 border-t border-ivory-200 pt-4">
                   {v.drafts.map((r) => <input key={r.id} type="hidden" name="ids" value={r.id} />)}
-                  <Button type="submit" disabled={!v.rolloutAuthorized} data-testid="ask-send">Send all drafts to the client</Button>
-                  <p className="mt-2 text-xs text-slate-600">{v.rolloutAuthorized ? "Each item appears in the client's portal under Bookkeeping & requests, with the client's usual notice." : "Sending unlocks only after Tabitha authorizes client communications and rollout."}</p>
+                  <Button type="submit" disabled={!v.open || !v.canSend} data-testid="ask-send">Send all drafts to the client</Button>
+                  <p className="mt-2 text-xs text-slate-600">{!v.canSend ? "Only Tabitha sends bookkeeping questions to clients." : v.open ? "Each item appears in the client's portal under Bookkeeping & requests, with the client's usual notice." : "Open this client for questions first."}</p>
                 </ActionForm>
               </>
             ) : (
