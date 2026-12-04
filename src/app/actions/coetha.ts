@@ -101,7 +101,7 @@ export async function ownerSwitchAction(which: OwnerSwitch, on: boolean, _prev: 
   return run(async () => {
     await setOwnerSwitch(actor, which, on);
     revalidatePath("/owner/automation");
-    if (which === "clientRollout") revalidatePath("/owner/client-letters");
+    if (which === "clientRollout" || which === "identityNotices") revalidatePath("/owner/client-letters");
     if (which === "clientBankBalances") {
       revalidatePath("/client", "layout");
       revalidatePath("/bookkeeping", "layout");

@@ -139,7 +139,7 @@ describe("Client rollout authorized: the owner's safety lock on Client Letters",
     expect(letters).toHaveLength(3);
     expect((await L.letterPdf(s.tabitha, letters[0].id))?.bytes.byteLength).toBeGreaterThan(500);
     await expect(L.sendLetterBatch(s.tabitha, batch.id, "SEND")).rejects.toThrow(L.ROLLOUT_ON_HOLD);
-    expect(L.ROLLOUT_ON_HOLD).toBe("Client letters are on hold until you authorize the client rollout.");
+    expect(L.ROLLOUT_ON_HOLD).toBe("Client letters and announcements are on hold until you authorize them.");
     // Nothing was claimed, filed, posted or emailed.
     expect((await prisma.clientLetterBatch.findUniqueOrThrow({ where: { id: batch.id } })).status).toBe("DRAFT");
     expect(await prisma.clientLetter.count({ where: { status: { not: "DRAFT" } } })).toBe(0);

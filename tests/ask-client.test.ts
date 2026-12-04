@@ -6,7 +6,7 @@ import { createClient } from "@/lib/services/clients";
 import { setupLedger } from "@/lib/services/ledger";
 import { acceptPortalInvite, invitePortalUser } from "@/lib/services/portal-accounts";
 import { portalUploadDocument } from "@/lib/services/documents";
-import { setOwnerSwitch } from "@/lib/services/owner-switches";
+import { askClientOpenClients, coethaAutoSendOn, setAskClientOpen, setOwnerSwitch } from "@/lib/services/owner-switches";
 import { createClientRequest, sendClientRequest } from "@/lib/services/client-requests";
 import { addAskItem, askClientView, askLetterPdf, ASK_CLIENT_ON_HOLD, editAskItem, portalAskLetterPdf, portalExplainRequest, removeAskItem, runAskClientTool, sendAskItems } from "@/lib/services/ask-client";
 import { auditFileView, buildAuditFilePdf } from "@/lib/services/audit-file";
@@ -59,7 +59,7 @@ describe("Ask Client: prepare, review and hold until Tabitha authorizes client c
 
     let v = await askClientView(s.tabitha, s.biz.id);
     expect(v.drafts.map((d) => [d.source, d.status, d.kind])).toEqual([["COETHA", "DRAFT", "SUPPORTING"], ["COETHA", "DRAFT", "SUPPORTING"]]);
-    expect(v.rolloutAuthorized).toBe(false);
+    expect(v).toMatchObject({ open: false, canSend: true });
 
     // Edit one, add one by hand, remove one.
     await editAskItem(s.tabitha, s.biz.id, v.drafts[0].id, { title: "Receipt for check #1043 ($412.00, March 4, 2026)", reason: "To record it correctly.", dueAt: "2026-12-01" });
@@ -71,7 +71,10 @@ describe("Ask Client: prepare, review and hold until Tabitha authorizes client c
 
     // Sending is refused until client communications are authorized: no portal notice, no email, nothing visible.
     await expect(sendAskItems(s.tabitha, s.biz.id, v.drafts.map((d) => d.id))).rejects.toThrow(ASK_CLIENT_ON_HOLD);
-    await expect(sendClientRequest(s.tabitha, s.biz.id, added.request!.id)).rejects.toThrow("Client communications are on hold");
+    await expect(sendClientRequest(s.tabitha, s.biz.id, added.request!.id)).rejects.toThrow("isn't open for bookkeeping questions");
+    // Authorizing client letters and announcements does not open bookkeeping questions.
+    await setOwnerSwitch(s.tabitha, "clientRollout", true);
+    await expect(sendAskItems(s.tabitha, s.biz.id, v.drafts.map((d) => d.id))).rejects.toThrow(ASK_CLIENT_ON_HOLD);
     // Any other path that would send an Ask Client item keeps it as a draft.
     const direct = await createClientRequest(s.tabitha, s.biz.id, { kind: "SUPPORTING", title: "Explain the transfer on May 5, 2026", askClient: true }, { send: true });
     expect(direct.request!.status).toBe("DRAFT");
@@ -102,7 +105,17 @@ describe("Ask Client: prepare, review and hold until Tabitha authorizes client c
     await setOwnerSwitch(s.tabitha, "coetha", true);
     const a = await addAskItem(s.tabitha, s.biz.id, { title: "Receipt for check #2201 ($88.10)", reason: "To categorize it." });
     const b = await addAskItem(s.tabitha, s.biz.id, { title: "What the $900.00 deposit on June 9, 2026 was", reason: "Deposits are recorded by what they are." });
-    await setOwnerSwitch(s.tabitha, "clientRollout", true);
+    // Only Tabitha opens a client, one at a time; opening one business doesn't open another.
+    const admin = await makeUser("ADMIN", "Avery");
+    await expect(setAskClientOpen(admin, s.biz.id, true)).rejects.toBeInstanceOf(ForbiddenError);
+    await setAskClientOpen(s.tabitha, s.biz.id, true);
+    expect((await askClientOpenClients()).map((c) => c.id)).toEqual([s.biz.id]);
+    expect(await prisma.auditLog.count({ where: { clientId: s.biz.id, action: "ask_client.opened", actorId: s.tabitha.id } })).toBe(1);
+    // Never sent automatically (Coetha, no person) and never by anyone but Tabitha, even when open.
+    await expect(sendClientRequest(null, s.biz.id, a.request!.id)).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(sendAskItems(admin, s.biz.id, [a.request!.id])).rejects.toBeInstanceOf(ForbiddenError);
+    const otherItem = await addAskItem(s.tabitha, s.other.id, { title: "Receipt for the July invoice", reason: "x" });
+    await expect(sendAskItems(s.tabitha, s.other.id, [otherItem.request!.id])).rejects.toThrow(ASK_CLIENT_ON_HOLD);
     expect(await sendAskItems(s.tabitha, s.biz.id, [a.request!.id, b.request!.id])).toBe(2);
     expect(await notices(s.portal.id)).toBeGreaterThan(0);
     expect(await notices(s.otherPortal.id)).toBe(0);
@@ -127,11 +140,20 @@ describe("Ask Client: prepare, review and hold until Tabitha authorizes client c
     const v = await askClientView(s.tabitha, s.biz.id);
     expect(v.answered.map((x) => x.id).sort()).toEqual([a.request!.id, b.request!.id].sort());
     expect(v.reading[doc.id]).toBe("QUEUED");
+    // The answers are on this business's records only.
+    expect(await prisma.documentRequest.count({ where: { clientId: s.other.id, status: "SUBMITTED" } })).toBe(0);
+    expect(await prisma.document.findUniqueOrThrow({ where: { id: doc.id } })).toMatchObject({ clientId: s.biz.id, requestId: a.request!.id });
+
+    // Closing stops further sending; what was sent stays.
+    const c = await addAskItem(s.tabitha, s.biz.id, { title: "Bill for the August utilities", reason: "x" });
+    await setAskClientOpen(s.tabitha, s.biz.id, false);
+    await expect(sendAskItems(s.tabitha, s.biz.id, [c.request!.id])).rejects.toThrow(ASK_CLIENT_ON_HOLD);
+    expect((await askClientView(s.tabitha, s.biz.id)).answered).toHaveLength(2);
   });
 
   it("the Audit File organizes by year, month, category and account, exports one PDF on letterhead, and logs every export", async () => {
     const s = await setup();
-    await setOwnerSwitch(s.tabitha, "clientRollout", true);
+    await setAskClientOpen(s.tabitha, s.biz.id, true);
     const a = await addAskItem(s.tabitha, s.biz.id, { title: "Invoice for the March equipment repair", reason: "To support the repair expense." });
     const b = await addAskItem(s.tabitha, s.biz.id, { title: "What the April 2 transfer was", reason: "To record it correctly." });
     await sendAskItems(s.tabitha, s.biz.id, [a.request!.id, b.request!.id]);
@@ -154,5 +176,22 @@ describe("Ask Client: prepare, review and hold until Tabitha authorizes client c
     expect(merged.getPageCount()).toBeGreaterThanOrEqual(2); // letterhead cover + index, then the invoice
     expect(await prisma.auditLog.findFirstOrThrow({ where: { clientId: s.biz.id, action: "audit_file.exported" } })).toMatchObject({ actorId: s.tabitha.id });
     expect(await prisma.documentAccessLog.count({ where: { documentId: doc.id, action: "DOWNLOAD", staffUserId: s.tabitha.id } })).toBe(1);
+  });
+
+  it("Coetha's routine requests: automatic sending is off unless Tabitha turns it on, and then only for clients she opened", async () => {
+    const s = await setup();
+    // The setting row as older releases left it (on by default, never changed by Tabitha) counts as off.
+    await prisma.integrationSettings.upsert({ where: { id: "default" }, create: { id: "default", coethaAutoSendRequests: true }, update: { coethaAutoSendRequests: true, coethaAutoSendChangedAt: null } });
+    expect(await coethaAutoSendOn()).toBe(false);
+    const r = await createClientRequest(null, s.biz.id, { kind: "SUPPORTING", title: "Receipts for September supplies" }, { send: false, source: "COETHA" });
+    await prisma.documentRequest.update({ where: { id: r.request!.id }, data: { routing: "ROUTINE" } });
+    await setOwnerSwitch(s.tabitha, "coethaAutoSend", true);
+    expect(await coethaAutoSendOn()).toBe(true);
+    // Not opened for questions: Coetha can't send it on her own; staff still can.
+    await expect(sendClientRequest(null, s.biz.id, r.request!.id)).rejects.toThrow("isn't open for bookkeeping questions");
+    await setAskClientOpen(s.tabitha, s.biz.id, true);
+    await sendClientRequest(null, s.biz.id, r.request!.id);
+    expect((await prisma.documentRequest.findUniqueOrThrow({ where: { id: r.request!.id } })).status).toBe("OPEN");
+    expect(await notices(s.otherPortal.id)).toBe(0);
   });
 });

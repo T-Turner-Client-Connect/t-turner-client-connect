@@ -61,7 +61,7 @@ export type LetterStatus = keyof typeof LETTER_STATUS;
 /** Statuses that mean this version already went out to the client (so a new batch leaves them out). */
 const ALREADY_SENT: LetterStatus[] = ["SENT", "EMAIL_FAILED", "NO_EMAIL", "MAILED_MANUALLY"];
 
-export const ROLLOUT_ON_HOLD = "Client letters are on hold until you authorize the client rollout.";
+export const ROLLOUT_ON_HOLD = "Client letters and announcements are on hold until you authorize them.";
 /** Days after which an unopened letter is flagged. */
 export const NOT_VIEWED_DAYS = 14;
 

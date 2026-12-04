@@ -10,7 +10,9 @@ import { BK_PORTAL_COETHA_V1, type LetterBlock, type LetterTemplate } from "@/li
 import { ValidationError } from "./clients";
 import { assertCanSendClientRequests } from "./bk-permissions";
 import { createClientRequest, discardDraftRequest, rangeText, sendClientRequest } from "./client-requests";
-import { clientRolloutAuthorized } from "./owner-switches";
+import { askClientOpen } from "./owner-switches";
+import { canApproveCoethaWork } from "@/lib/auth/permissions";
+import { ForbiddenError } from "@/lib/auth/actor";
 import { isYmd, toDate } from "./ledger";
 import { registryLabel } from "./bank-accounts";
 import { appUrl } from "@/lib/integrations";
@@ -23,15 +25,16 @@ import { appUrl } from "@/lib/integrations";
  * - The request letter is printed on the firm's letterhead (the same letterhead as the approved
  *   client letters).
  * - Nothing reaches the client (no email, no reminder, no portal notice, and the request isn't
- *   shown in the portal) until Tabitha has authorized client communications and rollout
- *   (the owner's "Client rollout authorized" switch). Until then items stay drafts.
+ *   shown in the portal) until Tabitha opens that client for bookkeeping questions and sends the
+ *   items herself. One client at a time; never sent automatically. (Client letters, announcements
+ *   and identity notices have their own, separate switches.)
  * - The client answers each item in the portal by uploading the document or writing an
  *   explanation. Uploads are filed against the request (no re-uploading by staff) and queued for
  *   Coetha to read. An explanation is evidence for the office, never authorization to post.
  */
 
 export const ASK_CLIENT_ON_HOLD =
-  "Client communications are on hold. Nothing goes to the client until Tabitha authorizes client communications and rollout in the Owner's Office.";
+  "This client isn't open for bookkeeping questions yet. Nothing goes to the client until Tabitha opens it for questions and sends the items herself.";
 const MAX_EXPLANATION = 4000;
 
 export type AskItemInput = {
@@ -99,12 +102,13 @@ export async function removeAskItem(actor: Actor, clientId: string, requestId: s
 }
 
 /**
- * Sends the chosen drafts to the client (portal request + the client's usual notice). Refused
- * until Tabitha authorized client communications and rollout.
+ * Tabitha sends the chosen drafts to the client (portal request + the client's usual notice).
+ * Refused for anyone else, and until she has opened this client for bookkeeping questions.
  */
 export async function sendAskItems(actor: Actor, clientId: string, requestIds: string[]) {
   await assertCanSendClientRequests(actor, clientId);
-  if (!(await clientRolloutAuthorized())) throw new ValidationError(ASK_CLIENT_ON_HOLD);
+  if (!(await canApproveCoethaWork(actor))) throw new ForbiddenError("Only Tabitha sends bookkeeping questions to clients.");
+  if (!(await askClientOpen(clientId))) throw new ValidationError(ASK_CLIENT_ON_HOLD);
   const drafts = await prisma.documentRequest.findMany({ where: { id: { in: requestIds }, clientId, kind: "SUPPORTING", askClient: true, status: "DRAFT" }, select: { id: true } });
   if (!drafts.length) throw new ValidationError("Choose at least one draft to send.");
   for (const d of drafts) await sendClientRequest(actor, clientId, d.id);
@@ -128,7 +132,8 @@ export async function askClientView(actor: Actor, clientId: string) {
   const reading = Object.fromEntries(jobs.map((j) => [j.documentId, j.status])) as Record<string, string>;
   return {
     reading,
-    rolloutAuthorized: await clientRolloutAuthorized(),
+    open: await askClientOpen(clientId),
+    canSend: await canApproveCoethaWork(actor),
     drafts: items.filter((i) => i.status === "DRAFT"),
     waiting: items.filter((i) => i.status === "OPEN"),
     answered: items.filter((i) => i.status === "SUBMITTED" || i.status === "ACCEPTED"),
