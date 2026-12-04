@@ -107,8 +107,13 @@ export default async function OwnerAutomationPage() {
                     {" · "}Statements: {c.products.statements === "YES" ? <span className="font-semibold text-emerald-800">consented</span> : c.products.statements === "NO" ? <span className="font-semibold text-amber-800">not consented: the client signs in once through Reconnect to approve it</span> : <span className="text-slate-600">couldn&apos;t check{c.products.error ? ` (${c.products.error})` : ""}</span>}
                     {" · "}Client Connect statement retrieval: {statementsOn ? <span className="font-semibold text-emerald-800">on</span> : <span className="font-semibold text-amber-800">off (Netlify PLAID_STATEMENTS_ENABLED)</span>}
                   </p>
+                  <p className="mt-1 text-xs" data-testid="feed-statements">
+                    Statements retrieved through Plaid: <strong>{c.statements.retrieved}</strong>
+                    {c.statements.refreshRequestedAt && <> · Plaid asked to gather the bank&apos;s statements {fmtDateTime(c.statements.refreshRequestedAt)}</>}
+                    {c.statements.lastMiss && <> · Last time one wasn&apos;t available ({c.statements.lastMiss.month}, {fmtDateTime(c.statements.lastMiss.at)}): <span className="text-amber-800">{c.statements.lastMiss.reason}</span></>}
+                  </p>
                   <table className="mt-2 w-full text-xs">
-                    <thead className="text-left uppercase text-slate-500"><tr><th className="py-1">Account</th><th>Feeds GL</th><th>Transactions</th><th>Earliest</th><th>Latest</th><th>Duplicates</th></tr></thead>
+                    <thead className="text-left uppercase text-slate-500"><tr><th className="py-1">Account</th><th>Feeds GL</th><th>Transactions</th><th>Earliest</th><th>Latest</th><th>Duplicates</th><th>Bank balance now</th><th>Dec 31 estimate</th></tr></thead>
                     <tbody className="divide-y divide-ivory-200">
                       {c.accounts.map((a) => (
                         <tr key={a.id}>
@@ -118,6 +123,8 @@ export default async function OwnerAutomationPage() {
                           <td>{a.earliest ? fmtDate(a.earliest) : "—"}</td>
                           <td>{a.latest ? fmtDate(a.latest) : "—"}</td>
                           <td className={a.duplicates ? "font-bold text-red-800" : "text-emerald-800"}>{a.duplicates}</td>
+                          <td>{a.balanceCents != null ? `${(a.balanceCents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" })}${a.balanceAsOf ? ` (${fmtDate(a.balanceAsOf)})` : ""}` : "—"}</td>
+                          <td title="The bank's balance now, less the activity after December 31. An estimate until the bank's December statement confirms it; never posted.">{a.yearEnd ? `${(a.yearEnd.cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" })} (${a.yearEnd.date}, estimate)` : "—"}</td>
                         </tr>
                       ))}
                     </tbody>

@@ -307,6 +307,11 @@ export async function runWorkflowMonitor(actor: Actor | null, clientId: string, 
         continue;
       }
     }
+    // Why the bank's statement couldn't be retrieved, for the owner's report (once a day per account and month).
+    if (feed && !got.available) {
+      const seen = await prisma.auditLog.count({ where: { action: "coetha.statement_unavailable", entityId: a.id, createdAt: { gt: new Date(Date.now() - 20 * 3600_000) }, details: { path: ["month"], equals: ym } } });
+      if (!seen) await audit(prisma, { actorId: null, action: "coetha.statement_unavailable", entityType: "BookkeepingAccount", entityId: a.id, clientId, details: { month: ym, reason: got.reason.slice(0, 300), source: activeStatementSource().name } });
+    }
     // Our office retrieves statements itself (authorized access): never a client request, an internal task.
     const isCard = a.accountType !== "CHECKING" && a.accountType !== "SAVINGS";
     if (await officeStatementTask(clientId, `Retrieve ${isCard ? "credit card" : "bank"} statement — ${registryLabel(a)} — ${ml}`, `Needed to reconcile ${registryLabel(a)} for ${ml}: ${feed ? "the bank feed has the transactions, but not the statement's ending balance" : "this account isn't connected, so the statement is the only record"}. File it for the account and month (Banking & Reconciliation → upload statement).`)) officeTasks++;
@@ -418,18 +423,42 @@ async function recordRecommendations(clientId: string, y: number, m: number) {
   return fresh.length;
 }
 
-/** Hourly cron: every business the office keeps books for, its current work month, once a day. */
-export async function runDailyWorkflowMonitor(now = new Date()) {
+/**
+ * Hourly cron: every business the office keeps books for, its current work month once a day, AND
+ * the earlier months of that year that aren't reconciled yet (oldest first), so statements are
+ * retrieved and questions drafted for the whole year, not only the latest month. Each business and
+ * month is checked at most once a day; everything the monitor does is keyed, so nothing repeats.
+ */
+export async function runDailyWorkflowMonitor(now = new Date(), opts: { budgetMs?: number; perClient?: number } = {}) {
+  const started = Date.now();
+  const budget = opts.budgetMs ?? 20_000;
   const optedOut = await optedOutClientIds();
   const ids = (await officeBookClientIds()).filter((id) => !optedOut.has(id));
   let ran = 0, failed = 0;
+  const dayAgo = new Date(now.getTime() - 20 * 3600_000);
   for (const clientId of ids) {
-    const last = await prisma.auditLog.findFirst({ where: { clientId, action: "coetha.workflow_checked" }, orderBy: { createdAt: "desc" }, select: { createdAt: true } });
-    if (last && now.getTime() - last.createdAt.getTime() < 20 * 3600_000) continue;
+    if (Date.now() - started > budget || ran + failed >= 25) break;
     const p = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { frequency: true } });
-    const { year, month } = workMonth(p?.frequency ?? "MONTHLY", now);
-    try { await runWorkflowMonitor(null, clientId, year, month); ran++; } catch { failed++; }
-    if (ran + failed >= 25) break;
+    const work = workMonth(p?.frequency ?? "MONTHLY", now);
+    const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+    const firstMonth = book?.openingDate && ymdOf(book.openingDate).slice(0, 4) === String(work.year) ? Number(ymdOf(book.openingDate).slice(5, 7)) : 1;
+    const months: { year: number; month: number }[] = [work];
+    for (let m = firstMonth; m < work.month; m++) months.push({ year: work.year, month: m });
+    const accounts = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, monitored: true }, select: { id: true } });
+    let done = 0;
+    for (const mo of months) {
+      if (done >= (opts.perClient ?? 4) || Date.now() - started > budget) break;
+      const ym = `${mo.year}-${pad(mo.month)}`;
+      // Earlier months: only while some account isn't reconciled for it.
+      if (mo !== work) {
+        const approved = await prisma.accountReconciliation.count({ where: { clientId, year: mo.year, month: mo.month, status: "APPROVED", bookkeepingAccountId: { in: accounts.map((a) => a.id) } } });
+        if (accounts.length && approved >= accounts.length) continue;
+      }
+      const recent = await prisma.auditLog.count({ where: { clientId, action: "coetha.workflow_checked", createdAt: { gt: dayAgo }, details: { path: ["month"], equals: ym } } });
+      if (recent) continue;
+      try { await runWorkflowMonitor(null, clientId, mo.year, mo.month); ran++; } catch { failed++; }
+      done++;
+    }
   }
   return { ran, failed };
 }

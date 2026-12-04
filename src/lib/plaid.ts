@@ -133,7 +133,9 @@ export function createLinkToken(clientUserId: string, opts: { webhook?: string |
     client_name: "T. Turner & Associates",
     country_codes: ["US"],
     language: "en",
-    ...(opts.accessToken ? { access_token: opts.accessToken } : { products: ["transactions"], transactions: { days_requested: 730 }, ...optionalProducts() }),
+    // Update mode (Reconnect) asks for the optional products too, so an existing connection made
+    // before Statements was on gains the client's consent to it when they sign in again.
+    ...(opts.accessToken ? { access_token: opts.accessToken, ...optionalProducts() } : { products: ["transactions"], transactions: { days_requested: 730 }, ...optionalProducts() }),
     ...(opts.webhook ? { webhook: opts.webhook } : {}),
     ...(redirect ? { redirect_uri: redirect } : {}),
   });
@@ -148,7 +150,8 @@ export function optionalProducts(env: Record<string, string | undefined> = proce
   const extra = [...(statementsFlag(env) ? ["statements"] : []), ...(liabilitiesFlag(env) ? ["liabilities"] : [])];
   if (!extra.length) return {};
   const end = today.toISOString().slice(0, 10);
-  const start = new Date(today.getTime() - 365 * 86_400_000).toISOString().slice(0, 10);
+  // From January 1 of last year: the prior December's statement holds the year's opening balance.
+  const start = `${today.getUTCFullYear() - 1}-01-01`;
   return { additional_consented_products: extra, ...(statementsFlag(env) ? { statements: { start_date: start, end_date: end } } : {}) };
 }
 

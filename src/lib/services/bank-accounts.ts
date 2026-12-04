@@ -806,7 +806,18 @@ export async function bankFeedSummary() {
       const gl = a.ledgerAccountId ? await prisma.ledgerAccount.findUnique({ where: { id: a.ledgerAccountId }, select: { code: true, name: true } }) : null;
       const agg = await prisma.bankTransaction.aggregate({ where: { providerAccountId: a.providerAccountId, clientId: c.clientId, source: "PLAID" }, _count: true, _min: { date: true }, _max: { date: true } });
       const dupes = await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*)::bigint AS n FROM (SELECT "providerId" FROM "BankTransaction" WHERE "clientId" = ${c.clientId} AND "providerAccountId" = ${a.providerAccountId} AND "providerId" IS NOT NULL GROUP BY "accountId", "providerId" HAVING count(*) > 1) d`;
-      accounts.push({ id: a.id, name: a.name, mask: a.mask, gl: gl ? `${gl.code} ${gl.name}` : null, rows: agg._count, earliest: agg._min.date, latest: agg._max.date, duplicates: Number(dupes[0]?.n ?? 0) });
+      // The prior year-end balance, derived: the bank's reported balance now, less the activity after
+      // December 31 (an estimate until the bank's December statement confirms it; never posted).
+      let yearEnd: { date: string; cents: number } | null = null;
+      if (a.currentBalanceCents != null && a.balanceAsOf) {
+        const y = a.balanceAsOf.getUTCFullYear() - 1;
+        const after = await prisma.bankTransaction.aggregate({ where: { clientId: c.clientId, providerAccountId: a.providerAccountId, source: "PLAID", date: { gt: new Date(`${y}-12-31T00:00:00Z`), lte: a.balanceAsOf } }, _sum: { amountCents: true } });
+        const liability = a.type === "credit" || a.type === "loan";
+        // Bank rows: inflow positive. A card's reported balance is what's owed (charges raise it).
+        const net = after._sum.amountCents ?? 0;
+        yearEnd = { date: `${y}-12-31`, cents: liability ? a.currentBalanceCents + net : a.currentBalanceCents - net };
+      }
+      accounts.push({ id: a.id, name: a.name, mask: a.mask, gl: gl ? `${gl.code} ${gl.name}` : null, rows: agg._count, earliest: agg._min.date, latest: agg._max.date, duplicates: Number(dupes[0]?.n ?? 0), balanceCents: a.currentBalanceCents, balanceAsOf: a.balanceAsOf, yearEnd });
     }
     // What this connection may use (Transactions, Statements...), straight from Plaid.
     let products: { consented: string[]; statements: "YES" | "NO" | "UNKNOWN"; error?: string } = { consented: [], statements: "UNKNOWN" };
@@ -823,7 +834,15 @@ export async function bankFeedSummary() {
         products = { consented: [], statements: "UNKNOWN", error: err instanceof Error ? err.message.slice(0, 160) : "Plaid didn't answer" };
       }
     }
-    out.push({ id: c.id, clientId: c.clientId, client: names.get(c.clientId) ?? "(client)", products, institution: c.institutionName, environment: c.environment, status: c.status, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, lastRun: c.runs[0] ?? null, accounts });
+    // Statements: how many were retrieved, and the latest reason one couldn't be.
+    const regIds = (await prisma.bookkeepingAccount.findMany({ where: { clientId: c.clientId }, select: { id: true } })).map((r) => r.id);
+    const [retrieved, lastMiss, lastRefresh] = await Promise.all([
+      prisma.auditLog.count({ where: { clientId: c.clientId, action: "coetha.statement_retrieved" } }),
+      prisma.auditLog.findFirst({ where: { action: "coetha.statement_unavailable", entityId: { in: regIds } }, orderBy: { createdAt: "desc" }, select: { createdAt: true, details: true } }),
+      prisma.auditLog.findFirst({ where: { action: "banking.statements_refresh_requested", entityId: c.id }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }),
+    ]);
+    const statements = { retrieved, lastMiss: lastMiss ? { at: lastMiss.createdAt, ...(lastMiss.details as { month?: string; reason?: string }) } : null, refreshRequestedAt: lastRefresh?.createdAt ?? null };
+    out.push({ id: c.id, clientId: c.clientId, client: names.get(c.clientId) ?? "(client)", products, statements, institution: c.institutionName, environment: c.environment, status: c.status, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, lastRun: c.runs[0] ?? null, accounts });
   }
   return out;
 }
