@@ -623,6 +623,7 @@ export async function categorizeBankTransactionTx(tx: Tx, actor: Actor, clientId
     const t = await tx.bankTransaction.findFirst({ where: { id: txnId, clientId }, include: { account: true } });
     if (!t) throw new ValidationError("Bank transaction not found.");
     if (t.status !== "UNREVIEWED") throw new ValidationError(t.status === "POSTED" ? "That transaction is already posted." : "That transaction was excluded. Include it again first.");
+    if (t.flag === "HELD") throw new ValidationError(`Tabitha is holding this transaction as an exception${t.flagNote ? `: ${t.flagNote}` : ""}. Release the hold first.`);
     await (await import("./account-ownership")).assertOwnershipResolved(t.accountId);
     const cat = await tx.ledgerAccount.findFirst({ where: { id: input.accountId, clientId, active: true } });
     if (!cat) throw new ValidationError("Choose one of this client's active accounts.");

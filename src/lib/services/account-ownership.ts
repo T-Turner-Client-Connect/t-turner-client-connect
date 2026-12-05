@@ -25,7 +25,7 @@ const STATEMENT_TYPES = ["BANK_STATEMENT", "CARD_STATEMENT", "BANK_ACTIVITY_EXPO
 const DECIDED = "Decided by Tabitha";
 export const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\b(llc|inc|co|corp|corporation|company|the|pllc|ltd|bank|na|n a|of|and)\b/g, " ").replace(/\s+/g, " ").trim();
 
-export const OWNERSHIP_LABEL: Record<string, string> = { VERIFIED: "Verified from its statement", IN_QUESTION: "Ownership in question", NOT_CHECKED: "Not verified yet" };
+export const OWNERSHIP_LABEL: Record<string, string> = { VERIFIED: "Verified (statement or bank records)", IN_QUESTION: "Ownership in question", NOT_CHECKED: "Not verified yet" };
 
 const labelOf = (a: { institution: string; nickname: string | null; last4: string | null }) => `${a.nickname || a.institution}${a.last4 ? ` ••${a.last4}` : ""}`;
 
@@ -209,7 +209,7 @@ export async function accountVerificationReport() {
 
 export const VERIFY_ACCOUNTS_TOOL = {
   name: "verify_accounts",
-  description: "Check whose each of this client's bank and card accounts is, from the statements on file: VERIFIED when a statement prints the bank, the last 4 and the business's own name; IN_QUESTION when statements show another bank or account number, or are in a person's name rather than the business's (posting, importing and reconciling that account's activity are then refused). Use it before posting or reconciling a month, and after correct_accounts. To put an account in question yourself (for example statements attributed to this business that may be the owner's personal card), pass hold with the account id and the reason. Never decide ownership from a chart-of-accounts number or from a person's name alone.",
+  description: "Check whose each of this client's bank and card accounts is: VERIFIED when a statement prints the bank, the last 4 and the business's own name, OR (no statement needed) when its bank records prove it — the client-authorized Plaid connection returns that last 4 into the account's GL and a document on file or Tabitha's banking list ties it to the business; each bank-records check is returned met or missing; IN_QUESTION when statements show another bank or account number, or are in a person's name rather than the business's (posting, importing and reconciling that account's activity are then refused). Use it before posting or reconciling a month, and after correct_accounts. To put an account in question yourself (for example statements attributed to this business that may be the owner's personal card), pass hold with the account id and the reason. Never decide ownership from a chart-of-accounts number or from a person's name alone.",
   input_schema: { type: "object" as const, properties: { hold: { type: "array", items: { type: "object", properties: { accountId: { type: "string" }, reason: { type: "string" } }, required: ["accountId", "reason"] } } } },
 };
 
@@ -225,7 +225,7 @@ export async function runVerifyAccountsTool(actor: Actor, clientId: string, inpu
   const out = [];
   for (const a of accts) {
     const r = held.includes(a.id) ? { status: "IN_QUESTION", note: "Held by Coetha with the reason given." } : await verifyAccount(actor, a.id);
-    out.push({ accountId: a.id, account: labelOf(a), type: a.accountType, glCode: a.ledgerAccount?.code ?? null, status: r.status, why: r.note });
+    out.push({ accountId: a.id, account: labelOf(a), type: a.accountType, glCode: a.ledgerAccount?.code ?? null, status: r.status, why: r.note, ...("bankChecks" in r && r.bankChecks ? { bankRecordsChecks: r.bankChecks } : {}) });
   }
   return { correctedFromBankingList: applied.corrected, accounts: out, note: "IN_QUESTION accounts: their activity isn't posted or reconciled until resolved. Fix a wrong bank or number with correct_accounts, then run this again; Tabitha decides an account whose statements are in a person's name." };
 }

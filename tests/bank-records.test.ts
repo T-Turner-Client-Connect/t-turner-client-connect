@@ -247,3 +247,58 @@ describe("a bank that supplies no statement (bank records)", () => {
     expect((await prisma.accountReconciliation.findUniqueOrThrow({ where: { bookkeepingAccountId_year_month: { bookkeepingAccountId: w.chk.id, year: 2026, month: 11 } } })).status).toBe("IN_PROGRESS");
   });
 });
+
+describe("what Coetha sees and does for an account without statements", () => {
+  it("bank_records_status separates ownership, the opening balance and month-end evidence, quotes the dated bank balance, and tells duplicate registrations from duplicate records", async () => {
+    const { runBankRecordsTool } = await import("@/lib/services/bank-records");
+    const w = await world();
+    // A second registration for ••0042 on another GL (inactive), with no rows of its own: a duplicate REGISTRATION.
+    const { addAccount } = await import("@/lib/services/ledger");
+    const other = await addAccount(w.daria, w.biz.id, { code: "1019", name: "Checking (old)", type: "ASSET", subtype: "BANK" });
+    await prisma.bookkeepingAccount.create({ data: { clientId: w.biz.id, institution: "Pretend National Bank", accountType: "CHECKING", last4: "0042", ledgerAccountId: other.id, active: false } });
+    let r = await runBankRecordsTool(w.biz.id);
+    const a = r.accounts[0];
+    expect(a.ownership.status).toBe("NOT_CHECKED");
+    expect(a.ownership.missing).toEqual([expect.stringMatching(/^Nothing on file ties ••0042 to the business's name/)]);
+    expect(a.latestBankBalance).toEqual({ amount: "$2,947.29", asOf: "2026-12-04", source: "Plaid (bank-reported)" });
+    expect(a.openingBalance).toMatchObject({ december31: "$2,512.29", basis: "DERIVED", independentlyConfirmed: false, openingEntryInJournal: null });
+    expect(a.months.find((m) => m.month === "2026-11")).toMatchObject({ reconciliationEvidence: "available" });
+    expect(a.months.find((m) => m.month === "2026-10")?.reconciliationEvidence).toBe("missing (doesn't block posting)");
+    expect(a.glDuplicates?.verdict).toMatch(/^Duplicate REGISTRATION only/);
+    expect(r.rule).toMatch(/Three separate problems/);
+    // The same Plaid transaction also stored under 1010: duplicate RECORDS.
+    const t = await prisma.bankTransaction.findFirstOrThrow({ where: { clientId: w.biz.id, providerId: "fx-4" } });
+    await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: other.id, date: t.date, amountCents: t.amountCents, description: t.description, fingerprint: "fictional-copy", source: "PLAID", providerId: "fx-4", providerAccountId: "p-chk" } });
+    r = await runBankRecordsTool(w.biz.id);
+    expect(r.accounts[0].glDuplicates).toMatchObject({ sameTransactionUnderTwoGls: 1, verdict: expect.stringMatching(/^Duplicate transaction RECORDS/) });
+    // Nothing was deactivated or deleted.
+    expect(await prisma.ledgerAccount.count({ where: { clientId: w.biz.id, code: { in: ["1019"] }, active: true } })).toBe(1);
+  });
+
+  it("Tabitha's hold is on the row itself: held rows survive renumbering, can't be posted, and are released only by her", async () => {
+    const { runHoldRowsTool } = await import("@/lib/services/coetha-decisions");
+    const w = await world();
+    const r = await runHoldRowsTool(w.tabitha, w.biz.id, { refs: ["W2", "W5"], reason: "Keep as exceptions until identified." });
+    expect(r).toMatchObject({ held: true, rows: [{ ref: "W2", done: true, date: "2025-12-05", amount: "$500.00" }, { ref: "W5", done: true, date: "2026-11-10" }] });
+    expect(await runHoldRowsTool(w.daria, w.biz.id, { refs: ["W1"] })).toEqual({ error: "Only Tabitha holds or releases rows." });
+    const held = await prisma.bankTransaction.findFirstOrThrow({ where: { clientId: w.biz.id, providerId: "fx-4" } });
+    expect(held.flag).toBe("HELD");
+    // Earlier rows post: the numbers shift, the hold stays on the same transaction.
+    const income = await prisma.ledgerAccount.findFirstOrThrow({ where: { clientId: w.biz.id, type: "INCOME" } });
+    const first = await prisma.bankTransaction.findFirstOrThrow({ where: { clientId: w.biz.id, providerId: "fx-0" } });
+    await categorizeBankTransaction(w.tabitha, w.biz.id, first.id, { accountId: income.id });
+    expect((await prisma.bankTransaction.findUniqueOrThrow({ where: { id: held.id } })).flag).toBe("HELD");
+    await expect(categorizeBankTransaction(w.tabitha, w.biz.id, held.id, { accountId: income.id })).rejects.toThrow(/holding this transaction/);
+  });
+
+  it("payroll posts automatically only with the month's payroll report on file and the tax classification set", async () => {
+    const { postingException } = await import("@/lib/services/coetha-daily");
+    const w = await world();
+    const row = { id: "r", date: new Date("2026-11-14T00:00:00Z"), amountCents: -250000, description: "ADP WAGE PAY", providerId: null, accountId: w.gl };
+    const target = { id: "t", code: "6600", name: "Payroll Wages", type: "EXPENSE", subtype: null };
+    const ctx = { twins: new Map(), classified: true };
+    expect((await postingException(w.biz.id, row, target, { ...ctx, payrollReport: async () => false }))?.reason).toMatch(/no payroll report \(ADP register or journal\) for 2026-11 is on file/);
+    expect(await postingException(w.biz.id, row, target, { ...ctx, payrollReport: async () => true })).toBeNull();
+    expect((await postingException(w.biz.id, row, target, { ...ctx, classified: false, payrollReport: async () => true }))?.reason).toMatch(/tax classification isn't set/);
+  });
+});
