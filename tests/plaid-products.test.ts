@@ -13,7 +13,11 @@ import { bankDiagnostics } from "@/lib/services/bank-diagnostics";
 import { addAccount } from "@/lib/services/ledger";
 import { runYearEndStatements as yearEnd } from "@/lib/services/coetha-year-end";
 import { PDFDocument, StandardFonts } from "pdf-lib";
-import { postYearEndOpening, runYearEndStatements } from "@/lib/services/coetha-year-end";
+import { postYearEndOpening, runYearEndStatements, yearEndBalance } from "@/lib/services/coetha-year-end";
+import { processNewStatements } from "@/lib/services/statement-intake";
+import { staffUploadDocument } from "@/lib/services/documents";
+import { ownerExceptions } from "@/lib/services/owner-exceptions";
+import { setOwnerSwitch } from "@/lib/services/owner-switches";
 
 /**
  * Plaid Statements and Liabilities (simulated Plaid; fictional data). Both stay off unless their
@@ -476,5 +480,64 @@ describe("Cheryle's blockers: Reconnect readiness, Plaid's reasons, and the GL m
     // The posted copy under the registry's GL means the registry isn't reassigned on its own: the reason is recorded.
     expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ledgerAccountId).toBe(firstGl);
     expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.gl_mismatch_unresolved", entityId: w.chk.id } })).details).toMatchObject({ reason: expect.stringMatching(/already reviewed or posted/) });
+  });
+});
+
+async function monthPdf(rows: string[]) {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage([612, 700]);
+  let y = 680;
+  for (const l of rows) {
+    const m = /^(.*?)\s(\$?[\d,]+\.\d{2}.*)$/.exec(l);
+    if (m) { page.drawText(m[1], { x: 40, y, size: 9, font }); page.drawText(m[2], { x: 380, y, size: 9, font }); } else page.drawText(l, { x: 40, y, size: 9, font });
+    y -= 14;
+  }
+  return pdf.save();
+}
+const upload = (w: Awaited<ReturnType<typeof world>>, bytes: Uint8Array, name: string, category: "BOOKKEEPING" | "OTHER" = "BOOKKEEPING") =>
+  staffUploadDocument(w.tabitha, { clientId: w.biz.id, category, visibility: "STAFF_ONLY", bytes, originalName: name });
+
+describe("uploaded statements count exactly like Plaid-retrieved ones", () => {
+  it("an uploaded December statement is recognized by its account number, filed under the account and period, verifies the account and records December 31 (no feed needed; nothing posted)", async () => {
+    const w = await world();
+    const doc = await upload(w, await decemberPdf("LAKESIDE PRETEND BAKERY LLC"), "download-from-bank.pdf");
+    const r = await processNewStatements({ clientIds: [w.biz.id] });
+    expect(r.results.map((x) => [x.outcome, x.month])).toEqual([["RECOGNIZED", "2025-12"]]);
+    const filed = await prisma.document.findUniqueOrThrow({ where: { id: doc.id } });
+    expect([filed.docType, filed.bookkeepingAccountId, filed.year, filed.month, filed.visibility]).toEqual(["BANK_STATEMENT", w.chk.id, 2025, 12, "STAFF_ONLY"]);
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ownershipStatus).toBe("VERIFIED");
+    expect(await yearEndBalance(w.chk.id, 2025)).toMatchObject({ endingCents: 150000, documentId: doc.id });
+    expect(await prisma.journalEntry.count({ where: { clientId: w.biz.id } })).toBe(0);
+    // Each upload is looked at once.
+    expect((await processNewStatements({ clientIds: [w.biz.id] })).results).toEqual([]);
+  });
+
+  it("a monthly statement uploaded under no account or month is filed by what it prints, and Coetha reconciles the month from it under the standing authorization", async () => {
+    const w = await world();
+    await setOwnerSwitch(w.tabitha, "coetha", true);
+    await setOwnerSwitch(w.tabitha, "coethaAutoPost", true);
+    await upload(w, await decemberPdf("LAKESIDE PRETEND BAKERY LLC"), "dec.pdf");
+    const gl = (await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ledgerAccountId!;
+    await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: gl, date: new Date("2026-01-15T00:00:00Z"), amountCents: 50000, description: "Mobile Deposit", fingerprint: "fictional-jan-1", source: "PLAID", providerId: "jan-1", providerAccountId: "p-chk", status: "EXCLUDED" } });
+    const jan = await upload(w, await monthPdf(["Pretend National Bank", "LAKESIDE PRETEND BAKERY LLC", "BUSINESS CHECKING", "Account ending 0042", "January 1, 2026 through January 31, 2026", "SUMMARY", "Beginning Balance $1,500.00", "Deposits & Credits $500.00 +", "Withdrawals $0.00 -", "Ending Balance $2,000.00", "DEPOSITS & CREDITS", "01/15 Mobile Deposit 500.00", "Total Deposits & Credits $500.00"]), "jan-statement.pdf");
+    const r = await processNewStatements({ clientIds: [w.biz.id] });
+    expect(r.results.map((x) => [x.outcome, x.month]).sort()).toEqual([["RECOGNIZED", "2025-12"], ["RECOGNIZED", "2026-01"]]);
+    expect(await prisma.document.findUniqueOrThrow({ where: { id: jan.id } })).toMatchObject({ docType: "BANK_STATEMENT", bookkeepingAccountId: w.chk.id, year: 2026, month: 1 });
+    // Coetha's bookkeeping run continued on its own: the statement's balances are on the reconciliation.
+    const rec = await prisma.accountReconciliation.findUniqueOrThrow({ where: { bookkeepingAccountId_year_month: { bookkeepingAccountId: w.chk.id, year: 2026, month: 1 } } });
+    expect([rec.statementDocumentId, rec.beginningBalanceCents, rec.endingBalanceCents, rec.statementStatus]).toEqual([jan.id, 150000, 200000, "RECEIVED"]);
+    expect(await prisma.auditLog.count({ where: { action: "coetha.daily_bookkeeping", clientId: w.biz.id } })).toBe(1);
+  });
+
+  it("a statement for an account the client doesn't have is shown on Exceptions with the reason; other uploads are left alone", async () => {
+    const w = await world();
+    const other = await upload(w, await monthPdf(["Pretend National Bank", "LAKESIDE PRETEND BAKERY LLC", "Account ending 9911", "January 1, 2026 through January 31, 2026", "Beginning Balance $10.00", "Ending Balance $10.00"]), "mystery.pdf");
+    await upload(w, await monthPdf(["Fictional invoice", "Thank you for your business"]), "invoice.pdf", "OTHER");
+    const r = await processNewStatements({ clientIds: [w.biz.id] });
+    expect(r.results.map((x) => x.outcome).sort()).toEqual(["SKIPPED", "UNRECOGNIZED"]);
+    const x = await ownerExceptions(w.tabitha);
+    expect(x.statements.map((s) => [s.documentId, s.reason])).toEqual([[other.id, expect.stringMatching(/shows account ••9911, which doesn't match any bank or card account registered for this client \(••0042, ••7001\)/)]]);
+    expect(await prisma.document.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ bookkeepingAccountId: null, docType: null });
   });
 });

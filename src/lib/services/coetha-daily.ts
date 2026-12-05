@@ -51,7 +51,7 @@ export async function postingException(clientId: string, row: Row, target: Targe
   return null;
 }
 
-export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number } = {}) {
+export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number; clientIds?: string[]; force?: boolean } = {}) {
   const started = Date.now();
   const budget = opts.budgetMs ?? 20_000;
   const { coethaAutoPostOn } = await import("./owner-switches");
@@ -62,12 +62,12 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
   const owner = await ownerActor();
   if (!owner) return { skipped: "no owner" };
   const optedOut = await optedOutClientIds();
-  const ids = (await officeBookClientIds()).filter((id) => !optedOut.has(id));
+  const ids = (opts.clientIds ?? (await officeBookClientIds())).filter((id) => !optedOut.has(id));
   const dayAgo = new Date(now.getTime() - 20 * 3600_000);
   const out: { clientId: string; posted: number; reconciled: string[] }[] = [];
   for (const clientId of ids) {
     if (Date.now() - started > budget) break;
-    if (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } })) continue;
+    if (!opts.force && (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } }))) continue;
     if (!(await prisma.ledgerBook.count({ where: { clientId } }))) continue;
     // Line each bank account's registry record up with the GL its Plaid feed uses, when the records prove it safe.
     const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");

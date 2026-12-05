@@ -22,7 +22,7 @@ export async function yearEndBalance(registryId: string, year: number) {
 }
 
 /** Reads the filed December statement: checks ownership, records the December 31 balance once. */
-async function readYearEnd(registry: { id: string; clientId: string }, year: number, documentId: string) {
+export async function readYearEnd(registry: { id: string; clientId: string }, year: number, documentId: string) {
   const { verifyAccount } = await import("./account-ownership");
   const v = await verifyAccount(null, registry.id).catch(() => null);
   if (await yearEndBalance(registry.id, year)) return { verified: v?.status ?? null, endingCents: null };
@@ -60,6 +60,15 @@ export async function runYearEndStatements(now = new Date(), opts: { budgetMs?: 
   for (const a of accounts) {
     if (Date.now() - started > budget) break;
     const feed = await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId: a.ledgerAccountId, connection: { clientId: a.clientId, status: "ACTIVE" } }, select: { connectionId: true, providerAccountId: true } });
+    // An uploaded December statement counts exactly like a retrieved one, feed or not.
+    const uploaded = feed ? null : await prisma.document.findFirst({ where: { clientId: a.clientId, deletedAt: null, bookkeepingAccountId: a.id, docType: { in: ["BANK_STATEMENT", "CARD_STATEMENT"] }, year, month: 12 }, orderBy: { createdAt: "desc" }, select: { id: true } });
+    if (uploaded) {
+      if (!(await yearEndBalance(a.id, year)) && !(await prisma.auditLog.count({ where: { action: "coetha.year_end_unreadable", entityId: a.id, details: { path: ["documentId"], equals: uploaded.id } } }))) {
+        const r = await readYearEnd(a, year, uploaded.id);
+        out.push({ registryId: a.id, month: ym, result: r.endingCents != null ? "December statement on file read" : "December statement on file couldn't be read" });
+      }
+      continue;
+    }
     if (!feed) {
       // Say why, once a day: the account's GL account receives no bank feed (often a feed mapped to a different GL account).
       const said = await prisma.auditLog.count({ where: { entityId: a.id, action: "coetha.statement_unavailable", createdAt: { gt: new Date(now.getTime() - 20 * 3600_000) }, details: { path: ["month"], equals: ym } } });
