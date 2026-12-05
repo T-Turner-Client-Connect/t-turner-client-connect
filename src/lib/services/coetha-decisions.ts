@@ -630,3 +630,69 @@ export async function runHoldRowsTool(actor: Actor, clientId: string, input: unk
   }
   return { held: !release, rows: out };
 }
+
+/**
+ * Whether one waiting bank row is an exact duplicate copy of another, by the bank's permanent
+ * transaction ID (Plaid's transaction_id, stored once per GL account), the date, the amount and the
+ * description. A confirmed duplicate copy can be held at once (Tabitha only); nothing is deleted,
+ * merged or excluded. Also lists every other waiting row whose bank transaction ID is stored under
+ * more than one GL account, so the rest are visible without guessing.
+ */
+export const COMPARE_ROWS_TOOL = {
+  name: "compare_bank_rows",
+  description: "Check whether waiting bank rows are exact duplicate copies of other rows, using the bank's permanent transaction ID (Plaid), date, amount and description. Give pairs by CURRENT W-reference: {ref: the suspected copy, of: the original}. Verdicts: EXACT_DUPLICATE (same permanent ID, date, amount and description), SAME_ID_DETAILS_DIFFER, SAME_DETAILS_DIFFERENT_ID (NOT confirmed: two real transactions can look alike), NO_BANK_ID (can't be confirmed by ID), DIFFERENT. hold:true (Tabitha only) puts a durable hold on each confirmed EXACT_DUPLICATE copy (never deletes, merges or excludes). Also returns other waiting rows whose bank transaction ID is stored under more than one GL account.",
+  input_schema: { type: "object" as const, properties: { pairs: { type: "array", items: { type: "object", properties: { ref: { type: "string" }, of: { type: "string" } }, required: ["ref", "of"] } }, hold: { type: "boolean" } }, required: ["pairs"] },
+};
+
+const maskId = (id: string | null) => (id ? `…${id.slice(-6)}` : null);
+
+export async function runCompareRowsTool(actor: Actor, clientId: string, input: unknown) {
+  const i = (input && typeof input === "object" ? input : {}) as { pairs?: unknown; hold?: unknown };
+  const pairs = (Array.isArray(i.pairs) ? i.pairs : []).slice(0, 50).map((p) => ({ ref: String((p as { ref?: unknown })?.ref ?? "").trim().toUpperCase(), of: String((p as { of?: unknown })?.of ?? "").trim().toUpperCase() })).filter((p) => /^W\d+$/.test(p.ref) && /^W\d+$/.test(p.of) && p.ref !== p.of);
+  if (!pairs.length) return { error: "Give pairs of W-references: {ref: the suspected copy, of: the original}." };
+  const hold = i.hold === true;
+  if (hold && !(await isPrimaryOwner(actor.id))) return { error: "Only Tabitha holds rows. Run it without hold to compare." };
+  const map = await waitingRefs(clientId);
+  const ids = [...new Set(pairs.flatMap((p) => [map.get(p.ref), map.get(p.of)]).filter((x): x is string => !!x))];
+  const rows = await prisma.bankTransaction.findMany({ where: { id: { in: ids }, clientId }, select: { id: true, accountId: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, source: true, flag: true, flagNote: true, account: { select: { code: true, name: true } } } });
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const show = (ref: string, r: (typeof rows)[number]) => ({ ref, gl: `${r.account.code} ${r.account.name}`, date: ymdOf(r.date), amount: `${r.amountCents < 0 ? "-" : ""}${usd(r.amountCents)}`, description: r.description.slice(0, 80), bankTransactionId: maskId(r.providerId), source: r.source, flag: r.flag });
+  const out = [];
+  for (const p of pairs) {
+    const a = byId.get(map.get(p.ref) ?? ""), b = byId.get(map.get(p.of) ?? "");
+    if (!a || !b) { out.push({ ref: p.ref, of: p.of, verdict: "NOT_FOUND", why: `${!a ? p.ref : p.of} isn't in the current waiting list.` }); continue; }
+    const sameDetails = a.date.getTime() === b.date.getTime() && a.amountCents === b.amountCents && a.description.trim() === b.description.trim();
+    const verdict = !a.providerId || !b.providerId ? (sameDetails ? "NO_BANK_ID" : "DIFFERENT")
+      : a.providerId === b.providerId ? (sameDetails ? "EXACT_DUPLICATE" : "SAME_ID_DETAILS_DIFFER")
+      : sameDetails ? "SAME_DETAILS_DIFFERENT_ID" : "DIFFERENT";
+    const why = {
+      EXACT_DUPLICATE: `Same permanent bank transaction ID, date, amount and description: ${p.ref} is a second copy of ${p.of}${a.accountId === b.accountId ? "" : ` stored under ${a.account.code} as well as ${b.account.code}`}.`,
+      SAME_ID_DETAILS_DIFFER: "Same bank transaction ID, but the bank changed the details; not held automatically.",
+      SAME_DETAILS_DIFFERENT_ID: "Different bank transaction IDs: the bank reports these as two transactions, so this is NOT confirmed as a duplicate.",
+      NO_BANK_ID: "One row has no bank transaction ID (it came from a file), so it can't be confirmed by ID.",
+      DIFFERENT: "Not the same transaction.",
+    }[verdict];
+    let held: boolean | string = false;
+    if (hold && verdict === "EXACT_DUPLICATE") {
+      if (a.flag === "HELD") held = "already held";
+      else {
+        const note = `Exact duplicate copy of ${ymdOf(b.date)} ${usd(b.amountCents)} under ${b.account.code} (same bank transaction ID ${maskId(b.providerId)}). Held by Tabitha; not deleted. (${ymdOf(new Date())})`;
+        await prisma.bankTransaction.update({ where: { id: a.id }, data: { flag: "HELD", flagNote: note.slice(0, 500) } });
+        await audit(prisma, { actorId: actor.id, action: "coetha.row_held", entityType: "BankTransaction", entityId: a.id, clientId, details: { ref: p.ref, duplicateOf: b.id, reason: "exact duplicate (same bank transaction ID)", previousFlag: a.flag, date: ymdOf(a.date), amountCents: a.amountCents } });
+        held = true;
+      }
+    }
+    out.push({ ref: p.ref, of: p.of, verdict, why, copy: show(p.ref, a), original: show(p.of, b), ...(hold ? { held } : {}) });
+  }
+  // Every other waiting row whose bank transaction ID is stored under more than one GL account.
+  const waiting = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", providerId: { not: null } }, select: { id: true, providerId: true } });
+  const pids = [...new Set(waiting.map((w) => w.providerId!))];
+  const all = pids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: pids } }, select: { id: true, providerId: true, accountId: true, status: true } }) : [];
+  const groups = new Map<string, typeof all>();
+  for (const t of all) groups.set(t.providerId!, [...(groups.get(t.providerId!) ?? []), t]);
+  const refOf = new Map([...map].map(([ref, id]) => [id, ref]));
+  const asked = new Set(ids);
+  const others = [...groups.values()].filter((g) => new Set(g.map((t) => t.accountId)).size > 1 && !g.some((t) => asked.has(t.id)))
+    .map((g) => ({ refs: g.map((t) => refOf.get(t.id) ?? t.status), bankTransactionId: maskId(g[0].providerId) }));
+  return { pairs: out, otherRowsWithTheSameBankIdUnderTwoGls: { count: others.length, first: others.slice(0, 20) }, note: "Nothing was deleted, merged or excluded. Held rows are never posted until Tabitha releases them." };
+}
