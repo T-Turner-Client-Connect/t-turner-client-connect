@@ -391,6 +391,24 @@ describe("Cheryle's blockers: Reconnect readiness, Plaid's reasons, and the GL m
     expect((await conn()).readiness).toMatchObject({ willRequestStatements: false, reason: expect.stringMatching(/already lists Statements/) });
   });
 
+  it("Reconnect never asks for Statements at a bank where Plaid doesn't offer them; it says why and keeps the same connection", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    instProducts = ["transactions"];
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    const body = calls.find((c) => c.path === "/link/token/create")!.body;
+    expect(body).toMatchObject({ access_token: "access-sandbox-fictional" });
+    expect(body).not.toHaveProperty("products");
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "banking.reauth_started" } })).details).toEqual({ addStatements: false, bankOffersStatements: false });
+    expect(await prisma.bankConnection.count({ where: { clientId: w.biz.id } })).toBe(1);
+    // Where Plaid offers them: the documented update-mode request.
+    instProducts = ["transactions", "statements"];
+    calls.length = 0;
+    await startBankReauth(w.daria, w.biz.id, w.conn.id);
+    expect(calls.find((c) => c.path === "/link/token/create")!.body).toMatchObject({ access_token: "access-sandbox-fictional", products: ["statements"], statements: { start_date: expect.any(String), end_date: expect.any(String) } });
+  });
+
   it("Plaid's reason is kept when the sign-in window closes without success, and a completed sign-in records whether Statements were added", async () => {
     const w = await world();
     process.env.PLAID_STATEMENTS_ENABLED = "true";

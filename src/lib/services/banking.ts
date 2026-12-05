@@ -86,8 +86,8 @@ export async function startBankReauth(actor: Actor, clientId: string, connection
   if (!c) throw new ValidationError("Connection not found.");
   if ((await activeEnvironment()) !== c.environment) throw new ValidationError(`This connection was made in ${c.environment === "PRODUCTION" ? "live" : "sandbox"} mode, which isn't active right now.`);
   const accessToken = decryptSecret(c.accessTokenEnc);
-  const addStatements = await needsStatementsConsent(accessToken);
-  await audit(prisma, { actorId: actor.id, action: "banking.reauth_started", entityType: "BankConnection", entityId: c.id, clientId, details: { addStatements } });
+  const { add: addStatements, bankOffersStatements } = await needsStatementsConsent(accessToken);
+  await audit(prisma, { actorId: actor.id, action: "banking.reauth_started", entityType: "BankConnection", entityId: c.id, clientId, details: { addStatements, bankOffersStatements } });
   return createLinkToken(`client:${clientId}`, { accessToken, webhook: plaidWebhookUrl(appUrl()), addStatements });
 }
 
@@ -96,14 +96,18 @@ export async function startBankReauth(actor: Actor, clientId: string, connection
  * doesn't have Statements yet. If Plaid can't be asked, Statements are requested (adding consent
  * the item already has is harmless; leaving it out would go in circles).
  */
-async function needsStatementsConsent(accessToken: string) {
-  const { statementsFlag, itemGet } = await import("@/lib/plaid");
-  if (!statementsFlag()) return false;
+async function needsStatementsConsent(accessToken: string): Promise<{ add: boolean; bankOffersStatements: boolean | null }> {
+  const { statementsFlag, itemGet, institutionGet } = await import("@/lib/plaid");
+  if (!statementsFlag()) return { add: false, bankOffersStatements: null };
   try {
     const { item } = await itemGet(accessToken);
-    return ![...(item.products ?? []), ...(item.consented_products ?? []), ...(item.billed_products ?? [])].includes("statements");
+    if ([...(item.products ?? []), ...(item.consented_products ?? []), ...(item.billed_products ?? [])].includes("statements")) return { add: false, bankOffersStatements: true };
+    // Plaid's own list of what it offers at this bank: never ask for Statements the bank can't provide.
+    let offers: boolean | null = null;
+    if (item.institution_id) offers = await institutionGet(item.institution_id).then((r) => (r.institution.products ?? []).includes("statements")).catch(() => null);
+    return { add: offers !== false, bankOffersStatements: offers };
   } catch {
-    return true;
+    return { add: true, bankOffersStatements: null };
   }
 }
 
@@ -129,6 +133,18 @@ export async function completeBankReauth(actor: Actor, clientId: string, connect
   if (owner) await alignRegistryWithFeeds(owner, clientId).catch(() => null);
   const { runYearEndStatements } = await import("./coetha-year-end");
   await runYearEndStatements(new Date(), { clientIds: [clientId], force: true, budgetMs: 8_000 }).catch(() => null);
+  // Then every ended month of this year that isn't reconciled yet: its statement is requested now
+  // (each month is retrieved once; a month the bank hasn't provided records the reason).
+  const { runWorkflowMonitor } = await import("./monthly-workflow");
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
+  const [y, m] = today.split("-").map(Number);
+  const accts = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, monitored: true }, select: { id: true } });
+  const started = Date.now();
+  for (let month = 1; month < m && Date.now() - started < 15_000; month++) {
+    const approved = await prisma.accountReconciliation.count({ where: { clientId, year: y, month, status: "APPROVED", bookkeepingAccountId: { in: accts.map((a) => a.id) } } });
+    if (accts.length && approved >= accts.length) continue;
+    await runWorkflowMonitor(null, clientId, y, month).catch(() => null);
+  }
 }
 
 /**
