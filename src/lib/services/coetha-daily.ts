@@ -27,6 +27,8 @@ export const DAILY_CONFIDENCE = 0.9;
 
 const PAYROLL_DESC = /\b(ADP|PAYCHEX|GUSTO|PAYROLL|WAGE|WAGES|SALARY|EFTPS|USATAXPYMT|IRS\s*TAX|941|940|FUTA|SUTA|DEPT\s*OF\s*LABOR|UNEMPLOYMENT\s*COMP)\b/i;
 const PAYROLL_GL = /payroll|wage|salar|officer\s*comp|employer\s*tax|unemployment/i;
+/** A GL account for the owner's own wages (officer/owner/shareholder/member compensation). */
+const OWNER_WAGE_GL = /^(?=.*\b(officer|owner|shareholder|member|principal)s?\b)(?=.*(wage|salar|comp|payroll)).*/i;
 
 type Row = { id: string; date: Date; amountCents: number; description: string; providerId: string | null; accountId: string };
 type Target = { id: string; code: string; name: string; type: string; subtype: string | null } | null;
@@ -38,7 +40,7 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; payrollReport?: (ym: string) => Promise<boolean> }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean> }): Promise<PostingException | null> {
   const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
@@ -54,6 +56,12 @@ export async function postingException(clientId: string, row: Row, target: Targe
     const report = ctx.payrollReport ? await ctx.payrollReport(ym) : true;
     checked.push(report ? `A payroll report for ${ym} is on file.` : `No payroll report for ${ym} is on file.`);
     if (!report) return { reason: `Payroll: no payroll report (ADP register or journal) for ${ym} is on file to verify the wages, taxes and owner compensation in this withdrawal.`, checked };
+    // The owner is never assumed to be on W-2 payroll: only an S corporation pays its owner wages.
+    // For a sole proprietor, single-member LLC or partnership, owner pay is a draw (or a guaranteed payment).
+    if (OWNER_WAGE_GL.test(target.name) && ctx.classification && ctx.classification !== "FORM_1120S") {
+      checked.push(`The business's tax classification is ${ctx.classification}, whose owners are not paid W-2 wages.`);
+      return { reason: `Payroll: Coetha proposed ${target.code} ${target.name}, but under ${ctx.classification === "SCHEDULE_C" ? "Schedule C (sole proprietor / single-member LLC)" : "Form 1065 (partnership)"} the owner isn't paid W-2 wages; the owner's pay is ${ctx.classification === "SCHEDULE_C" ? "an owner draw" : "a partner draw or guaranteed payment"}. Check the payroll report for who was paid.`, checked };
+    }
   }
   return null;
 }
@@ -126,7 +134,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of props) {
         const r = byRow.get(p.bankTransactionId!);
         if (!r) continue;
-        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, payrollReport });
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, classification: profile?.taxClassification ?? null, payrollReport });
         if (!ex) { ok.add(r.id); continue; }
         const kind = ex.reason.split(":")[0];
         held[kind] = (held[kind] ?? 0) + 1;

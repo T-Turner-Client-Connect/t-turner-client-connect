@@ -126,12 +126,27 @@ describe("a bank that supplies no statement (bank records)", () => {
     expect(v.note).toMatch(/Plaid test data \(sandbox\).*Nothing on file ties ••0042 to the business's name/);
   });
 
-  it("finds the business's name on another bank document already on file (a voided check), so the account verifies from bank records with nothing new uploaded", async () => {
+  it("a voided business check already on file (any category) verifies the account by itself: no statement for any month is needed", async () => {
     const w = await world();
     await staffUploadDocument(w.tabitha, { clientId: w.biz.id, category: "CLIENT_UPLOADS", visibility: "STAFF_ONLY", bytes: await linesPdf(["LAKESIDE PRETEND BAKERY LLC", "Pretend National Bank", "VOID", "Account Number 000123450042"]), originalName: "voided-check.pdf" });
     const v = await verifyAccount(null, w.chk.id);
     expect(v.status).toBe("VERIFIED");
-    expect(v.note).toMatch(/^Verified from bank records \(no statement on file\):.*“voided-check(\.pdf)?” prints the business's name\.$/);
+    expect(v.note).toMatch(/^Verified from a bank document on file: “voided-check(\.pdf)?” \(voided business check\) prints Pretend National Bank, ••0042 and the business's name\.$/);
+  });
+
+  it("reads the account number from a check's MICR line, searches every file for Coetha's tool, and names what each near miss lacks", async () => {
+    const { runOwnershipEvidenceTool } = await import("@/lib/services/account-ownership");
+    const w = await world();
+    // A bank letter without the business's name is only a near miss.
+    await staffUploadDocument(w.tabitha, { clientId: w.biz.id, category: "CLIENT_UPLOADS", visibility: "STAFF_ONLY", bytes: await linesPdf(["Pretend National Bank", "Account Verification", "To whom it may concern", "Account ending in 0042 is open and in good standing."]), originalName: "bank-letter.pdf" });
+    const miss = await runOwnershipEvidenceTool(w.daria, w.biz.id);
+    expect(miss.accounts[0]).toMatchObject({ status: "Not verified yet", nearMisses: [{ title: expect.stringMatching(/bank-letter/), kind: "bank account verification letter", lacks: "the business's name" }] });
+    expect(String(miss.accounts[0].stillNeeded)).toMatch(/voided business check, a bank account verification letter, or any statement\. A December statement is not required\./);
+    // A voided check: the account number only on the MICR line (routing, account, check number).
+    await staffUploadDocument(w.tabitha, { clientId: w.biz.id, category: "OTHER", visibility: "STAFF_ONLY", bytes: await linesPdf(["LAKESIDE PRETEND BAKERY LLC", "Pretend National Bank", "VOID", "A123456789A 7700120042C 1001"]), originalName: "scan-0193.pdf" });
+    const hit = await runOwnershipEvidenceTool(w.daria, w.biz.id);
+    expect(hit.accounts[0]).toMatchObject({ status: "Verified (statement or bank records)", changedFrom: "Not verified yet" });
+    expect(String(hit.accounts[0].note)).toMatch(/“scan-0193(\.pdf)?” \(voided business check\) prints Pretend National Bank, ••0042/);
   });
 
   it("an unverified account: the page re-checks ownership itself and lists each check, reports what the books actually hold for each month, and confirms no opening entry exists", async () => {
@@ -300,5 +315,35 @@ describe("what Coetha sees and does for an account without statements", () => {
     expect((await postingException(w.biz.id, row, target, { ...ctx, payrollReport: async () => false }))?.reason).toMatch(/no payroll report \(ADP register or journal\) for 2026-11 is on file/);
     expect(await postingException(w.biz.id, row, target, { ...ctx, payrollReport: async () => true })).toBeNull();
     expect((await postingException(w.biz.id, row, target, { ...ctx, classified: false, payrollReport: async () => true }))?.reason).toMatch(/tax classification isn't set/);
+    // The owner isn't assumed to be on W-2 payroll: officer wages only for an S corporation.
+    const officer = { ...target, code: "6610", name: "Officer Compensation" };
+    expect((await postingException(w.biz.id, row, officer, { ...ctx, classification: "SCHEDULE_C", payrollReport: async () => true }))?.reason).toMatch(/owner isn't paid W-2 wages; the owner's pay is an owner draw/);
+    expect((await postingException(w.biz.id, row, officer, { ...ctx, classification: "FORM_1065", payrollReport: async () => true }))?.reason).toMatch(/partner draw or guaranteed payment/);
+    expect(await postingException(w.biz.id, row, officer, { ...ctx, classification: "FORM_1120S", payrollReport: async () => true })).toBeNull();
+    expect(await postingException(w.biz.id, row, { ...target, name: "Owner Draws", type: "EQUITY" }, { ...ctx, classification: "SCHEDULE_C", payrollReport: async () => true })).toBeNull();
+  });
+
+  it("compare_bank_rows confirms an exact duplicate only by the same permanent bank transaction ID, holds the copy durably for Tabitha, and deletes nothing", async () => {
+    const { runCompareRowsTool } = await import("@/lib/services/coetha-decisions");
+    const w = await world();
+    // The same Plaid transaction stored again under a second GL (a duplicate registration), and a look-alike with its own ID.
+    const second = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "1019", name: "Checking (second registration)", type: "ASSET", subtype: "BANK" } });
+    const orig = await prisma.bankTransaction.findFirstOrThrow({ where: { clientId: w.biz.id, providerId: "fx-4" } });
+    await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: second.id, date: orig.date, amountCents: orig.amountCents, description: orig.description, fingerprint: "copy-1", source: "PLAID", providerId: "fx-4", providerAccountId: "p-chk" } });
+    await prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: w.gl, date: orig.date, amountCents: orig.amountCents, description: orig.description, fingerprint: "lookalike", source: "PLAID", providerId: "fx-other", providerAccountId: "p-chk" } });
+    const waiting = await prisma.bankTransaction.findMany({ where: { clientId: w.biz.id, status: "UNREVIEWED" }, orderBy: [{ date: "asc" }, { id: "asc" }] });
+    const ref = (pred: (t: (typeof waiting)[number]) => boolean) => `W${waiting.findIndex(pred) + 1}`;
+    const W = { orig: ref((t) => t.id === orig.id), copy: ref((t) => t.fingerprint === "copy-1"), look: ref((t) => t.fingerprint === "lookalike") };
+    expect(await runCompareRowsTool(w.daria, w.biz.id, { pairs: [{ ref: W.copy, of: W.orig }], hold: true })).toEqual({ error: "Only Tabitha holds rows. Run it without hold to compare." });
+    const r = await runCompareRowsTool(w.tabitha, w.biz.id, { pairs: [{ ref: W.copy, of: W.orig }, { ref: W.look, of: W.orig }], hold: true });
+    expect(r).toMatchObject({ pairs: [{ verdict: "EXACT_DUPLICATE", held: true, copy: { gl: "1019 Checking (second registration)", bankTransactionId: "…fx-4" } }, { verdict: "SAME_DETAILS_DIFFERENT_ID", held: false }] });
+    const copy = await prisma.bankTransaction.findFirstOrThrow({ where: { fingerprint: "copy-1" } });
+    expect(copy).toMatchObject({ flag: "HELD", status: "UNREVIEWED" });
+    expect(copy.flagNote).toMatch(/^Exact duplicate copy of 2026-11-10 \$50\.00 under \d+ \(same bank transaction ID …fx-4\)\. Held by Tabitha; not deleted\./);
+    expect((await prisma.bankTransaction.findFirstOrThrow({ where: { fingerprint: "lookalike" } })).flag).toBeNull();
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id } })).toBe(9);
+    // Asking again: already held, nothing changes.
+    const again = await runCompareRowsTool(w.tabitha, w.biz.id, { pairs: [{ ref: W.copy, of: W.orig }], hold: true });
+    expect(again).toMatchObject({ pairs: [{ verdict: "EXACT_DUPLICATE", held: "already held" }] });
   });
 });

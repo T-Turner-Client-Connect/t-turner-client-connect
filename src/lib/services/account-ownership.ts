@@ -103,12 +103,20 @@ export async function verifyAccount(actor: Actor | null, accountId: string) {
     // Any other bank document already on file for this client (a voided check, a bank letter, a
     // deposit slip, an earlier statement filed elsewhere) that prints this bank, this account
     // number and the business's name ties the account to the business as well as a statement does.
-    const { bankRecordsOwnership, feedFor } = await import("./bank-records");
-    const hasFeed = !!(await feedFor(a).catch(() => null));
-    const nameDoc = exportNamed ? { title: exportNamed, kind: "export" as const } : hasFeed && !listed ? await bankDocumentNaming(a, names, docs.map((d) => d.id)) : null;
-    const br = await bankRecordsOwnership(a, { names, listed, nameDoc }).catch(() => null);
+    const { bankRecordsOwnership } = await import("./bank-records");
+    const found = exportNamed ? null : await searchOwnershipDocuments(a, names, { skip: docs.map((d) => d.id) }).catch(() => null);
+    if (found?.match) {
+      // A bank-issued document on file (voided check, bank letter, statement filed elsewhere) that prints
+      // the bank, the account number and the business's name verifies the account as a statement does.
+      status = "VERIFIED";
+      viaBankRecords = true;
+      note = `Verified from a bank document on file: ${describeHit(found.match, a)}`;
+    }
+    const nameDoc = exportNamed ? { title: exportNamed, kind: "export" as const } : null;
+    const br = status === "VERIFIED" ? null : await bankRecordsOwnership(a, { names, listed, nameDoc }).catch(() => null);
     bankChecks = br?.checks ?? null;
-    if (br?.ok) {
+    if (status === "VERIFIED") { /* verified by the document above */ }
+    else if (br?.ok) {
       status = "VERIFIED";
       viaBankRecords = true;
       note = `Verified from bank records (no statement on file): ${br.summary}`;
@@ -127,24 +135,90 @@ export async function verifyAccount(actor: Actor | null, accountId: string) {
   return { status, note, changed, bankChecks };
 }
 
-/** A document on file for the client, not filed under this account, that prints this bank, this account's number and the business's name. */
-async function bankDocumentNaming(a: { clientId: string; institution: string; last4: string | null }, names: { own: string[] }, skip: string[]) {
-  if (!a.last4 || !names.own.length) return null;
+/** Digits printed on a check's MICR line (routing number, then the account number): every other long digit run on a line that holds a 9-digit routing number. */
+export function micrAccountDigits(lines: string[]): Set<string> {
+  const out = new Set<string>();
+  for (const l of lines.slice(0, 400)) {
+    const runs = l.match(/\d{6,17}/g) ?? [];
+    if (runs.length < 2 || !runs.some((r) => r.length === 9)) continue;
+    for (const r of runs) if (r.length !== 9 || runs.filter((x) => x.length === 9).length > 1) out.add(r);
+  }
+  return out;
+}
+
+export type OwnershipDocKind = "VOIDED_CHECK" | "BANK_LETTER" | "STATEMENT" | "OTHER";
+export function ownershipDocKind(title: string, lines: string[]): OwnershipDocKind {
+  const t = `${title}\n${lines.slice(0, 80).join("\n")}`;
+  if (/\bvoid(ed)?\b/i.test(t) && (micrAccountDigits(lines).size || /\bcheck|cheque\b/i.test(t))) return "VOIDED_CHECK";
+  if (/account\s+verification|verification\s+of\s+(deposit|account)|bank\s+(verification\s+)?letter|to\s+whom\s+it\s+may\s+concern|direct\s+deposit\s+(form|authorization)|confirm(s|ation)?\s+(that|of)\s+.{0,40}account/i.test(t)) return "BANK_LETTER";
+  if (/\bstatement\b/i.test(t) && /beginning|ending|balance/i.test(t)) return "STATEMENT";
+  return "OTHER";
+}
+const KIND_TEXT: Record<OwnershipDocKind, string> = { VOIDED_CHECK: "voided business check", BANK_LETTER: "bank account verification letter", STATEMENT: "bank statement", OTHER: "bank document" };
+
+type DocHit = { id: string; title: string; kind: OwnershipDocKind; bank: boolean; number: boolean; name: boolean };
+
+/**
+ * Searches every document on file for the client (any category, any title) for bank-issued
+ * ownership evidence for this account: a voided business check, a bank account verification
+ * letter, a statement filed elsewhere, or any bank document. A match prints this bank, this
+ * account's number (last 4, including on a check's MICR line) and the business's own name.
+ * Text PDFs are read (first 3 pages); scanned documents and pictures Coetha has already read are
+ * searched by the text kept from that reading. Near misses are returned too, with what each lacks.
+ */
+export async function searchOwnershipDocuments(a: { clientId: string; institution: string; last4: string | null }, names: { own: string[] }, opts: { skip?: string[]; maxPdfs?: number } = {}) {
+  const misses: DocHit[] = [];
+  const pictures: { id: string; title: string }[] = [];
+  if (!a.last4 || !names.own.length) return { match: null as DocHit | null, misses, pictures, searched: 0 };
   const inst = norm(a.institution);
-  if (inst.length < 3) return null;
   const { accountNumbersIn, accountDigitsIn, endingMatches } = await import("./statement-choice");
-  const docs = await prisma.document.findMany({ where: { clientId: a.clientId, deletedAt: null, id: { notIn: skip }, scanStatus: { not: "INFECTED" }, reportType: null, file: { mimeType: { contains: "pdf" } } }, orderBy: { createdAt: "desc" }, take: 40, include: { file: true } });
-  for (const d of docs) {
-    if (!d.file || (d.file.sizeBytes ?? 0) > 15_000_000) continue;
-    const bytes = await readDocumentBytes(d.file).catch(() => null);
+  const judge = (id: string, title: string, lines: string[]): DocHit => {
+    const flat = ` ${norm(lines.join(" "))} `;
+    const micr = micrAccountDigits(lines);
+    return {
+      id, title, kind: ownershipDocKind(title, lines),
+      bank: inst.length >= 3 && flat.includes(` ${inst} `),
+      number: accountNumbersIn(lines).has(a.last4!) || endingMatches(a.last4, accountDigitsIn(lines)) || [...micr].some((d) => d.endsWith(a.last4!)),
+      name: names.own.some((n) => flat.includes(` ${n} `)),
+    };
+  };
+  const skip = opts.skip ?? [];
+  const all = await prisma.document.findMany({ where: { clientId: a.clientId, deletedAt: null, id: { notIn: skip }, scanStatus: { not: "INFECTED" }, reportType: null }, orderBy: { createdAt: "desc" }, take: 2000, select: { id: true, title: true, file: { select: { id: true, mimeType: true, sizeBytes: true, storageKey: true, encrypted: true } } } });
+  // Text Coetha kept from documents she already read (scanned PDFs and pictures included).
+  const jobs = all.length ? await prisma.coethaDocJob.findMany({ where: { documentId: { in: all.map((d) => d.id) }, status: "DONE", text: { not: null } }, select: { documentId: true, text: true } }) : [];
+  const jobText = new Map(jobs.map((j) => [j.documentId, j.text!]));
+  const LIKELY = /void|check|cheque|verif|letter|bank|direct\s*deposit|ach|account|statement|premier/i;
+  const pdfs = all.filter((d) => d.file && /pdf/i.test(d.file.mimeType) && (d.file.sizeBytes ?? 0) <= 15_000_000 && !jobText.has(d.id))
+    .sort((x, y) => Number(LIKELY.test(y.title)) - Number(LIKELY.test(x.title)))
+    .slice(0, opts.maxPdfs ?? 25);
+  let searched = 0;
+  const consider = (h: DocHit) => {
+    if (h.bank && h.number && h.name) return h;
+    if (h.bank || h.number || h.kind !== "OTHER") misses.push(h);
+    return null;
+  };
+  for (const d of all) {
+    const text = jobText.get(d.id);
+    if (!text) continue;
+    searched++;
+    const hit = consider(judge(d.id, d.title, text.split("\n")));
+    if (hit) return { match: hit, misses, pictures, searched };
+  }
+  for (const d of pdfs) {
+    const bytes = await readDocumentBytes(d.file!).catch(() => null);
     const lines = bytes ? await pdfLines(bytes, { maxPages: 3 }).then((l) => l?.slice(0, 200) ?? null).catch(() => null) : null;
     if (!lines?.length) continue;
-    const flat = ` ${norm(lines.join(" "))} `;
-    if (!flat.includes(` ${inst} `) || !names.own.some((n) => flat.includes(` ${n} `))) continue;
-    if (accountNumbersIn(lines).has(a.last4) || endingMatches(a.last4, accountDigitsIn(lines))) return { title: d.title, kind: "document" as const };
+    searched++;
+    const hit = consider(judge(d.id, d.title, lines));
+    if (hit) return { match: hit, misses, pictures, searched };
   }
-  return null;
+  // Pictures not read yet (a photo of a voided check): listed, so Coetha can read them.
+  for (const d of all) if (d.file?.mimeType.startsWith("image/") && !jobText.has(d.id) && LIKELY.test(d.title)) pictures.push({ id: d.id, title: d.title });
+  return { match: null, misses, pictures: pictures.slice(0, 10), searched };
 }
+
+const describeHit = (h: DocHit, a: { institution: string; last4: string | null }) => `“${h.title}” (${KIND_TEXT[h.kind]}) prints ${a.institution}, ••${a.last4} and the business's name.`;
+const lacks = (h: DocHit, a: { institution: string; last4: string | null }) => [!h.bank && a.institution, !h.number && `••${a.last4}`, !h.name && "the business's name"].filter(Boolean).join(", ");
 
 /** Coetha (or a person) puts an account in question with the reason: its activity waits until it is resolved. */
 export async function holdAccount(actor: Actor, clientId: string, accountId: string, reason: string) {
@@ -228,4 +302,49 @@ export async function runVerifyAccountsTool(actor: Actor, clientId: string, inpu
     out.push({ accountId: a.id, account: labelOf(a), type: a.accountType, glCode: a.ledgerAccount?.code ?? null, status: r.status, why: r.note, ...("bankChecks" in r && r.bankChecks ? { bankRecordsChecks: r.bankChecks } : {}) });
   }
   return { correctedFromBankingList: applied.corrected, accounts: out, note: "IN_QUESTION accounts: their activity isn't posted or reconciled until resolved. Fix a wrong bank or number with correct_accounts, then run this again; Tabitha decides an account whose statements are in a person's name." };
+}
+
+/**
+ * Searches all of a client's records for bank-issued ownership evidence for each bank and card
+ * account not yet verified (a December statement is never required: a voided business check, a
+ * bank account verification letter, a statement filed elsewhere or the bank records all count).
+ * An account the evidence proves is verified at once; for the rest, the near misses say exactly
+ * what each document lacks, and pictures not read yet are listed for Coetha to read.
+ */
+export const OWNERSHIP_EVIDENCE_TOOL = {
+  name: "find_ownership_evidence",
+  description: "Search ALL of this client's records on file for bank-issued ownership evidence for each bank/card account not yet verified: a voided business check (its MICR line counts), a bank account verification letter, a statement filed anywhere, or other bank document that prints the bank, the account's last 4 and the business's name. No particular month's statement is required. An account the evidence proves is verified immediately (then its supported transactions post on the daily run). Returns, per account: status, the document that verified it, near misses with exactly what each lacks, the bank-records checks, and pictures not read yet (read them with read_files and tell Tabitha what they show; only she can decide ownership from a picture).",
+  input_schema: { type: "object" as const, properties: {} },
+};
+
+export async function runOwnershipEvidenceTool(actor: Actor, clientId: string) {
+  const accts = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, accountType: { in: ["CHECKING", "SAVINGS", "CREDIT_CARD", "LINE_OF_CREDIT", "LOAN"] } }, orderBy: { createdAt: "asc" } });
+  const names = await namesOf(clientId);
+  const out = [];
+  for (const a of accts) {
+    const before = a.ownershipStatus;
+    const r = a.ownershipStatus === "VERIFIED" ? null : await verifyAccount(actor, a.id).catch(() => null);
+    const status = r?.status ?? a.ownershipStatus;
+    const row: Record<string, unknown> = { account: labelOf(a), accountId: a.id, status: OWNERSHIP_LABEL[status] ?? status, ...(r && before !== status ? { changedFrom: OWNERSHIP_LABEL[before] ?? before } : {}), note: r?.note ?? a.ownershipNote };
+    if (status !== "VERIFIED" && !a.ownershipNote?.startsWith(DECIDED)) {
+      const deep = await searchOwnershipDocuments(a, names, { maxPdfs: 150 }).catch(() => null);
+      if (deep?.match) {
+        // Found by the deeper search (more files than the hourly check reads): verified now.
+        const note = `Verified from a bank document on file: ${describeHit(deep.match, a)}`;
+        await prisma.bookkeepingAccount.update({ where: { id: a.id }, data: { ownershipStatus: "VERIFIED", ownershipNote: note.slice(0, 500), ownershipCheckedAt: new Date() } });
+        await audit(prisma, { actorId: actor.id, action: "banking.account_ownership_checked", entityType: "BookkeepingAccount", entityId: a.id, clientId, details: { account: labelOf(a), from: status, to: "VERIFIED", note: note.slice(0, 300), document: deep.match.id } });
+        Object.assign(row, { status: OWNERSHIP_LABEL.VERIFIED, changedFrom: OWNERSHIP_LABEL[before] ?? before, note });
+      } else {
+        Object.assign(row, {
+          documentsSearched: deep?.searched ?? 0,
+          nearMisses: (deep?.misses ?? []).slice(0, 8).map((h) => ({ title: h.title, kind: KIND_TEXT[h.kind], lacks: lacks(h, a) })),
+          picturesNotReadYet: deep?.pictures ?? [],
+          bankRecordsChecks: r && "bankChecks" in r ? r.bankChecks : null,
+          stillNeeded: `One bank-issued document showing ${a.institution}, ••${a.last4 ?? "(last 4)"} and the business's name: a voided business check, a bank account verification letter, or any statement. A December statement is not required.`,
+        });
+      }
+    }
+    out.push(row);
+  }
+  return { accounts: out, note: "Verified accounts' supported transactions post on Coetha's daily run under Tabitha's standing authorization; opening balances stay unposted until she approves them, and months without bank evidence stay open." };
 }
