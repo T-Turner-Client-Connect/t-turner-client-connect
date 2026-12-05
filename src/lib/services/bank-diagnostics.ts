@@ -20,6 +20,7 @@ export async function bankDiagnostics(actor: Actor, clientId: string, refs: stri
   if (!(await isReportApprover(actor))) throw new ForbiddenError("Only Tabitha sees bank diagnostics.");
   const client = await prisma.client.findUniqueOrThrow({ where: { id: clientId }, select: { displayName: true, businessName: true } });
   const year = prevYear();
+  const { statementsFlag } = await import("@/lib/plaid");
   const dec31 = new Date(`${year}-12-31T00:00:00Z`);
   const conns = await prisma.bankConnection.findMany({ where: { clientId }, orderBy: { createdAt: "asc" }, include: { accounts: { orderBy: { name: "asc" } } } });
   const glName = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true } })).map((a) => [a.id, `${a.code} ${a.name}`]));
@@ -29,6 +30,8 @@ export async function bankDiagnostics(actor: Actor, clientId: string, refs: stri
   for (const c of conns) {
     // Plaid's own record of the item: which products it may use.
     let plaid: { products: string[]; consented: string[]; billed: string[]; available: string[]; error: string | null } = { products: [], consented: [], billed: [], available: [], error: null };
+    // The bank as Plaid lists it: whether Plaid offers Statements there at all.
+    let institution: { id: string | null; name: string | null; products: string[]; supportsStatements: boolean | null; error: string | null } = { id: null, name: null, products: [], supportsStatements: null, error: null };
     if (c.status !== "DISCONNECTED" && c.accessTokenEnc) {
       try {
         const { decryptSecret } = await import("@/lib/crypto");
@@ -37,12 +40,22 @@ export async function bankDiagnostics(actor: Actor, clientId: string, refs: stri
         else {
           const { item } = await itemGet(decryptSecret(c.accessTokenEnc));
           plaid = { products: item.products ?? [], consented: item.consented_products ?? [], billed: item.billed_products ?? [], available: item.available_products ?? [], error: null };
+          if (item.institution_id) {
+            institution.id = item.institution_id;
+            try {
+              const { institutionGet } = await import("@/lib/plaid");
+              const { institution: inst } = await institutionGet(item.institution_id);
+              institution = { ...institution, name: inst.name, products: inst.products ?? [], supportsStatements: (inst.products ?? []).includes("statements") };
+            } catch (e) {
+              institution.error = e instanceof Error ? e.message.slice(0, 300) : "Plaid didn't answer.";
+            }
+          }
         }
       } catch (e) {
         plaid.error = e instanceof Error ? e.message.slice(0, 300) : "Plaid didn't answer.";
       }
     }
-    const reauths = await prisma.auditLog.findMany({ where: { entityId: c.id, action: { in: ["banking.reauth_started", "banking.reauthorized", "banking.connected", "banking.statements_refresh_requested"] } }, orderBy: { createdAt: "desc" }, take: 8, select: { action: true, createdAt: true, details: true } });
+    const reauths = await prisma.auditLog.findMany({ where: { entityId: c.id, action: { in: ["banking.reauth_started", "banking.reauthorized", "banking.connected", "banking.statements_refresh_requested", "banking.link_exit"] } }, orderBy: { createdAt: "desc" }, take: 12, select: { action: true, createdAt: true, details: true } });
 
     const accounts = [];
     for (const a of c.accounts) {
@@ -82,7 +95,16 @@ export async function bankDiagnostics(actor: Actor, clientId: string, refs: stri
         registry: regs.map((r) => ({ id: r.id, label: `${r.nickname || r.institution}${r.last4 ? ` ••${r.last4}` : ""}`, gl: r.ledgerAccountId ? glName.get(r.ledgerAccountId) ?? r.ledgerAccountId : null, sameGlAsFeed: r.ledgerAccountId === a.ledgerAccountId, active: r.active, monitored: r.monitored, ownership: r.ownershipStatus, note: r.ownershipNote })),
       });
     }
-    connections.push({ id: c.id, institution: c.institutionName, environment: c.environment, status: c.status, createdAt: c.createdAt, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, cursorSet: !!c.cursor, plaid, hasStatements: [...plaid.products, ...plaid.consented, ...plaid.billed].includes("statements"), history: reauths, accounts });
+    const hasStatements = [...plaid.products, ...plaid.consented, ...plaid.billed].includes("statements");
+    // What the next Reconnect will do: the same decision startBankReauth makes.
+    const readiness = hasStatements
+      ? { willRequestStatements: false, reason: "Plaid already lists Statements on this connection." }
+      : !statementsFlag()
+        ? { willRequestStatements: false, reason: "PLAID_STATEMENTS_ENABLED is off in Netlify, so Reconnect only repairs the sign-in and does not ask for Statements. Turn it on, then Reconnect." }
+        : institution.supportsStatements === false
+          ? { willRequestStatements: false, reason: `Plaid does not offer Statements at ${institution.name ?? "this bank"} (Plaid's products there: ${institution.products.join(", ") || "none listed"}). Reconnecting cannot add them; statements for this account come from the bank directly.` }
+          : { willRequestStatements: true, reason: `Reconnect opens Plaid update mode on this same connection with products ["statements"] and the statement date range${institution.supportsStatements ? `; Plaid lists Statements at ${institution.name}` : ""}. Transactions stay connected; no new connection is made.` };
+    connections.push({ id: c.id, institution: c.institutionName, environment: c.environment, status: c.status, createdAt: c.createdAt, lastSuccessAt: c.lastSuccessAt, lastError: c.lastError, cursorSet: !!c.cursor, plaid, hasStatements, bank: institution, readiness, history: reauths, accounts });
   }
 
   // Statement retrieval: the latest results for each registry account.
@@ -94,6 +116,5 @@ export async function bankDiagnostics(actor: Actor, clientId: string, refs: stri
   const matches = clean.length ? await prisma.bankTransaction.findMany({ where: { clientId, OR: clean.map((r) => ({ description: { contains: r, mode: "insensitive" as const } })) }, orderBy: { date: "asc" }, take: 50, select: { id: true, date: true, amountCents: true, description: true, accountId: true, status: true, providerId: true } }) : [];
 
   await audit(prisma, { actorId: actor.id, action: "bank.diagnostics_viewed", entityType: "Client", entityId: clientId, clientId, details: { refs: clean } });
-  const { statementsFlag } = await import("@/lib/plaid");
   return { client: client.businessName || client.displayName, year, statementsFlagOn: statementsFlag(), connections, registry: registry.map((r) => ({ ...r, gl: r.ledgerAccountId ? glName.get(r.ledgerAccountId) ?? null : null })), statementLog, docs, refs: clean, matches: matches.map((m) => ({ ...m, gl: glName.get(m.accountId) ?? m.accountId })) };
 }

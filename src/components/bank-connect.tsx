@@ -3,15 +3,17 @@
 import { useEffect, useRef, useState } from "react";
 import { ActionForm } from "@/components/action-form";
 import { Button, Field } from "@/components/ui";
-import { bankLinkTokenAction, completeBankLinkAction, completeBankReauthAction } from "@/app/actions/ledger";
+import { bankLinkTokenAction, completeBankLinkAction, completeBankReauthAction, recordBankLinkExitAction } from "@/app/actions/ledger";
 
 type PlaidHandler = { open: () => void };
 type PlaidCreate = {
   token: string;
   receivedRedirectUri?: string;
   onSuccess: (publicToken: string, meta: { institution?: { name?: string } | null }) => void;
-  onExit?: () => void;
+  onExit?: (err: PlaidLinkError | null, meta: PlaidExitMeta) => void;
 };
+type PlaidLinkError = { error_type?: string; error_code?: string; error_message?: string; display_message?: string | null } | null;
+type PlaidExitMeta = { status?: string | null; institution?: { name?: string } | null; link_session_id?: string; request_id?: string } | null;
 declare global {
   interface Window {
     Plaid?: { create: (o: PlaidCreate) => PlaidHandler };
@@ -45,6 +47,7 @@ export function BankConnect({ clientId, consentText, live = false, reauthConnect
   const [repaired, setRepaired] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [finished, setFinished] = useState<string | null>(null);
   const resumed = useRef(false);
 
   function open(token: string, receivedRedirectUri?: string) {
@@ -53,10 +56,24 @@ export function BankConnect({ clientId, consentText, live = false, reauthConnect
       receivedRedirectUri,
       onSuccess: (publicToken, meta) => {
         try { sessionStorage.removeItem(RESUME_KEY); } catch { /* storage may be unavailable */ }
-        if (reauthConnectionId) setRepaired(true);
-        else setLinked({ publicToken, institution: meta.institution?.name ?? "" });
+        if (reauthConnectionId) {
+          setRepaired(true);
+          // Finish on its own: the connection is marked active and Coetha's statement retrieval starts now.
+          completeBankReauthAction(clientId, reauthConnectionId, null)
+            .then((r) => setFinished(r?.ok ?? r?.error ?? null))
+            .catch(() => setFinished(null));
+        } else setLinked({ publicToken, institution: meta.institution?.name ?? "" });
       },
-      onExit: () => setBusy(false),
+      onExit: (err, meta) => {
+        setBusy(false);
+        try { sessionStorage.removeItem(RESUME_KEY); } catch { /* storage may be unavailable */ }
+        // Keep Plaid's reason (for example, the bank can't add Statements) instead of losing it.
+        void recordBankLinkExitAction(clientId, reauthConnectionId ?? null, {
+          errorCode: err?.error_code ?? null, errorType: err?.error_type ?? null, message: err?.display_message || err?.error_message || null,
+          status: meta?.status ?? null, institution: meta?.institution?.name ?? null, linkSessionId: meta?.link_session_id ?? null, requestId: meta?.request_id ?? null,
+        }).catch(() => null);
+        if (err) setError(`Plaid closed the sign-in: ${err.display_message || err.error_message || err.error_code || "no reason given"}${err.error_code ? ` (${err.error_code})` : ""}. This is recorded on Bank diagnostics.`);
+      },
     }).open();
   }
 
@@ -90,7 +107,8 @@ export function BankConnect({ clientId, consentText, live = false, reauthConnect
     return (
       <ActionForm action={completeBankReauthAction.bind(null, clientId, reauthConnectionId)} className="space-y-2">
         <p className="font-semibold">The client signed in again.</p>
-        <Button type="submit">Resume automatic retrieval</Button>
+        {finished ? <p className="text-sm" role="status">{finished}</p> : <p className="text-sm text-slate-600">Finishing the reconnection and starting statement retrieval…</p>}
+        <Button type="submit" variant="secondary">Run retrieval again</Button>
       </ActionForm>
     );
   }

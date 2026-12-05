@@ -48,10 +48,16 @@ export async function ownerExceptions(actor: Actor) {
   const unverifiedAccts = await prisma.bookkeepingAccount.findMany({ where: { clientId: { in: ids }, active: true, monitored: true, parentAccountId: null, ownershipStatus: { not: "VERIFIED" } }, select: { id: true, clientId: true, institution: true, nickname: true, last4: true, ownershipStatus: true, ownershipNote: true, ledgerAccountId: true } });
   const unverified = [];
   for (const a of unverifiedAccts) {
-    const last = await prisma.auditLog.findFirst({ where: { entityId: a.id, action: { in: ["coetha.statement_unavailable", "coetha.year_end_unreadable"] } }, orderBy: { createdAt: "desc" }, select: { createdAt: true, details: true } });
+    const last = await prisma.auditLog.findFirst({ where: { entityId: a.id, action: { in: ["coetha.statement_unavailable", "coetha.year_end_unreadable", "coetha.gl_mismatch_unresolved"] } }, orderBy: { createdAt: "desc" }, select: { createdAt: true, details: true } });
     const waiting = a.ledgerAccountId ? await prisma.bankTransaction.count({ where: { clientId: a.clientId, status: "UNREVIEWED", accountId: a.ledgerAccountId } }) : null;
     unverified.push({ ...a, client: clients.get(a.clientId) ?? "", lastReason: last ? (last.details as { reason?: string }).reason ?? null : null, lastAt: last?.createdAt ?? null, waiting });
   }
 
-  return { held, uncertain, flagged, discrepancies, unverified, total: held.length + uncertain.length + flagged.length + discrepancies.length + unverified.length };
+  // 6. Uploaded statements Coetha couldn't match to an account or read (recognized later = resolved).
+  const unmatchedLogs = await prisma.auditLog.findMany({ where: { clientId: { in: ids }, action: "coetha.statement_unrecognized" }, orderBy: { createdAt: "desc" }, take: 200, select: { entityId: true, clientId: true, createdAt: true, details: true } });
+  const resolvedDocs = new Set((await prisma.auditLog.findMany({ where: { action: "coetha.statement_recognized", entityId: { in: unmatchedLogs.map((l) => l.entityId!).filter(Boolean) } }, select: { entityId: true } })).map((l) => l.entityId));
+  const live = new Set((await prisma.document.findMany({ where: { id: { in: unmatchedLogs.map((l) => l.entityId!).filter(Boolean) }, deletedAt: null }, select: { id: true } })).map((d) => d.id));
+  const statements = unmatchedLogs.filter((l) => l.entityId && !resolvedDocs.has(l.entityId) && live.has(l.entityId)).map((l) => ({ documentId: l.entityId!, clientId: l.clientId!, client: clients.get(l.clientId!) ?? "", at: l.createdAt, title: (l.details as { title?: string }).title ?? "", reason: (l.details as { reason?: string }).reason ?? "" }));
+
+  return { held, uncertain, flagged, discrepancies, unverified, statements, total: held.length + uncertain.length + flagged.length + discrepancies.length + unverified.length + statements.length };
 }

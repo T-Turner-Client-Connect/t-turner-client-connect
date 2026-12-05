@@ -17,7 +17,9 @@ import { officeBookClientIds } from "./ledger";
  *      isn't set. Rows Coetha can't classify with confidence stay proposals for Tabitha. No dollar
  *      thresholds or other approval steps may be added without Tabitha's authorization;
  *   2. reconciles each ended month of the year that isn't reconciled yet: a month is completed only
- *      when the bank's statement on file, read to the cent, agrees with the books (the existing rule).
+ *      when the books agree to the cent with the bank's statement on file (read to the cent) or, for a
+ *      bank that supplies no statement, with a month-end balance the bank itself reported (bank
+ *      records: its transaction export's running balance or Plaid's daily balance), labelled as such.
  * Questions and exceptions stay as drafts for Tabitha. Everything is audited.
  */
 
@@ -37,7 +39,7 @@ export type PostingException = { reason: string; checked: string[] };
  * checked in the client's records before deciding it is one.
  */
 export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean }): Promise<PostingException | null> {
-  const checked = ["The bank account is verified from its statement.", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
+  const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
   if (copies > 1) return { reason: "Duplicate: the same bank transaction is stored under more than one GL account.", checked };
@@ -51,7 +53,7 @@ export async function postingException(clientId: string, row: Row, target: Targe
   return null;
 }
 
-export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number } = {}) {
+export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number; clientIds?: string[]; force?: boolean } = {}) {
   const started = Date.now();
   const budget = opts.budgetMs ?? 20_000;
   const { coethaAutoPostOn } = await import("./owner-switches");
@@ -62,13 +64,16 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
   const owner = await ownerActor();
   if (!owner) return { skipped: "no owner" };
   const optedOut = await optedOutClientIds();
-  const ids = (await officeBookClientIds()).filter((id) => !optedOut.has(id));
+  const ids = (opts.clientIds ?? (await officeBookClientIds())).filter((id) => !optedOut.has(id));
   const dayAgo = new Date(now.getTime() - 20 * 3600_000);
   const out: { clientId: string; posted: number; reconciled: string[] }[] = [];
   for (const clientId of ids) {
     if (Date.now() - started > budget) break;
-    if (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } })) continue;
+    if (!opts.force && (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } }))) continue;
     if (!(await prisma.ledgerBook.count({ where: { clientId } }))) continue;
+    // Line each bank account's registry record up with the GL its Plaid feed uses, when the records prove it safe.
+    const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");
+    await alignRegistryWithFeeds(owner, clientId).catch(() => null);
     const verified = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "VERIFIED", ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!);
     // 1. Her own high-confidence categories, verified accounts only.
     let posted = 0;
@@ -80,9 +85,13 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
         orderBy: { createdAt: "asc" },
         take: 2000,
       });
-      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified } }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, accountId: true } });
+      // Until the books have an opening balance, only this year's rows post: earlier rows wait for
+      // the opening decision (posting them would start the books from zero, which is never assumed).
+      const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+      const yearStart = new Date(`${now.toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4)}-01-01T00:00:00Z`);
+      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified }, ...(book?.openingDate ? {} : { date: { gte: yearStart } }) }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, accountId: true } });
       const ids = rows.map((r) => r.providerId).filter((x): x is string => !!x);
-      const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids } }, select: { providerId: true, accountId: true } }) : [];
+      const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids }, status: { not: "EXCLUDED" } }, select: { providerId: true, accountId: true } }) : [];
       const twins = new Map<string, Set<string>>();
       for (const t of copies) twins.set(t.providerId!, (twins.get(t.providerId!) ?? new Set()).add(t.accountId));
       const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });

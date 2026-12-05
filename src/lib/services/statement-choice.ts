@@ -143,7 +143,8 @@ export async function chooseStatement(clientId: string, registryId: string, year
     const end = parsed.summary.periodEnd;
     const untyped = !d.docType;
     if (untyped && (proof !== "NUMBER" || !end || parsed.summary.endingCents == null)) continue; // not shown to be a statement
-    if (end ? end < shift(w.start, -5) || end > shift(w.end, 5) : !(d.year === year && d.month === month)) {
+    // The statement belongs to the period it ENDS in (a statement ending January 31 is January's, never February's).
+    if (end ? end < shift(w.end, -7) || end > shift(w.end, 5) : !(d.year === year && d.month === month)) {
       if (d.bookkeepingAccountId === r.id || proof === "NUMBER") skipped.push({ title: d.title, why: end ? `it covers the period ending ${end}` : "its statement period couldn't be read" });
       continue;
     }

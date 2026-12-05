@@ -14,7 +14,10 @@ export async function POST(req: Request) {
     await heartbeat("cron:refused", { route: "statements", secretSet: !!secret }).catch(() => {});
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
-  // First: each month's readable statement, proven by its account number, linked to its account.
+  // First: statements uploaded since the last run are recognized, matched to their account and month
+  // by what they print, and Coetha's bookkeeping continues for those businesses.
+  const intake = await (await import("@/lib/services/statement-intake")).processNewStatements({ budgetMs: 5_000 }).catch(() => ({ results: [], more: false }));
+  // Then: each month's readable statement, proven by its account number, linked to its account.
   const { linkStatementsOnFile } = await import("@/lib/services/statement-choice");
   const links = await linkStatementsOnFile({ budgetMs: 6_000 }).catch((err) => ({ linked: [], skipped: { error: 1, [`error:${err instanceof Error ? err.name : "unknown"}`]: 1 } as Record<string, number>, more: false }));
   // Whose account each registered bank and card account is, from its statements (once a day per account).
@@ -26,5 +29,5 @@ export async function POST(req: Request) {
   const gl = await bankAccounts.matchGlAccounts(null).catch(() => []);
   const r = await runAutomaticStatements({ budgetMs: 10_000 });
   await heartbeat("statements:auto", { built: "built" in r ? r.built.length : 0, failed: "failed" in r ? r.failed?.length ?? 0 : 0 }).catch(() => {});
-  return Response.json({ glLinked: gl.filter((g) => g.outcome === "LINKED_EXISTING" || g.outcome === "CREATED").length, accountsChecked: owned.checked, accountsInQuestion: owned.inQuestion, linked: links.linked.length, linkSkipped: links.skipped, built: r.built.length, failed: "failed" in r ? r.failed : [], more: "more" in r ? r.more : false });
+  return Response.json({ statementsRecognized: intake.results.filter((x) => x.outcome === "RECOGNIZED").length, statementsUnrecognized: intake.results.filter((x) => x.outcome === "UNRECOGNIZED").length, glLinked: gl.filter((g) => g.outcome === "LINKED_EXISTING" || g.outcome === "CREATED").length, accountsChecked: owned.checked, accountsInQuestion: owned.inQuestion, linked: links.linked.length, linkSkipped: links.skipped, built: r.built.length, failed: "failed" in r ? r.failed : [], more: "more" in r ? r.more : false });
 }

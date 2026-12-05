@@ -36,6 +36,18 @@ export default async function ExceptionsPage() {
             </ul>
           </Card>
         )}
+        {x.statements.length > 0 && (
+          <Card title={`Uploaded statements Coetha couldn't match (${x.statements.length})`}>
+            <ul className="divide-y divide-ivory-200 text-sm" data-testid="exc-statements">
+              {x.statements.map((s) => (
+                <li key={s.documentId} className="py-2">
+                  <p className="font-semibold text-navy-900"><Link className="underline" href={`/bookkeeping/${s.clientId}`}>{s.client}</Link> · {s.title}</p>
+                  <p className="text-xs text-slate-700">Why: {s.reason} ({fmtDateTime(s.at)})</p>
+                </li>
+              ))}
+            </ul>
+          </Card>
+        )}
         <Card title={`Held by Coetha (${x.held.length})`}>
           {x.held.length ? (
             <ul className="divide-y divide-ivory-200 text-sm" data-testid="exc-held">

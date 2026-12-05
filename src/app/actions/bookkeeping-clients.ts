@@ -457,3 +457,15 @@ export async function returnMonthStatementsAction(clientId: string, year: number
     return "Returned to Coetha with your note. Nothing was published.";
   });
 }
+
+/** Tabitha's one-time approval of opening balances from bank records (the figures she was shown). */
+export async function approveOpeningFromBankRecordsAction(clientId: string, year: number, shown: { registryId: string; cents: number }[], _prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { approveOpeningFromBankRecords } = await import("@/lib/services/bank-records");
+    const r = await approveOpeningFromBankRecords(actor, clientId, year, shown);
+    refresh(clientId);
+    revalidatePath("/owner", "layout");
+    return `Approved. Opening balances posted as of ${r.date} for ${r.accounts} account${r.accounts === 1 ? "" : "s"}; ${r.priorRowsSetAside} earlier transaction${r.priorRowsSetAside === 1 ? " is" : "s are"} included in the opening balance (kept, not deleted). Coetha continues the ${year + 1} books.`;
+  });
+}

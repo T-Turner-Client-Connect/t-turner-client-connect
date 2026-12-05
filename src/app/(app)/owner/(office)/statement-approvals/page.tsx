@@ -32,6 +32,7 @@ export default async function StatementApprovalsPage() {
             <ul className="text-sm">
               {g.docs.map((d) => <li key={d.id}><a className="underline" href={link(d.id)} target="_blank" rel="noopener">{REPORT_LABELS[d.reportType as keyof typeof REPORT_LABELS] ?? d.title}</a> <span className="text-xs text-slate-500">v{d.version ?? 1}</span></li>)}
             </ul>
+            <p className="mt-1 text-xs text-slate-600" data-testid="approval-basis">{g.basis}</p>
             {g.submittedAt && <p className="mt-1 text-xs text-slate-500">Submitted by Coetha {fmtDateTime(g.submittedAt)}</p>}
             <div className="mt-3 flex flex-wrap items-start gap-3">
               <ActionForm action={approveMonthStatementsAction.bind(null, g.clientId, g.year, g.month)} confirm={`Approve ${g.client}'s ${MONTHS[g.month - 1]} ${g.year} statements? They'll be published to the client's portal and the client will be notified.`}>

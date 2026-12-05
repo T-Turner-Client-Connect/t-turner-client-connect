@@ -45,6 +45,11 @@ export default async function BankDiagnosticsPage({ searchParams }: { searchPara
                 <strong>Statements on this connection (from Plaid): {c.plaid.error ? "couldn't ask Plaid" : c.hasStatements ? "Yes" : "No"}</strong>
                 {c.plaid.error ? ` — ${c.plaid.error}` : ` · products: ${c.plaid.products.join(", ") || "none"} · consented: ${c.plaid.consented.join(", ") || "none"} · billed: ${c.plaid.billed.join(", ") || "none"} · available to add: ${c.plaid.available.join(", ") || "none"}`}
               </p>
+              <p className="text-sm" data-testid="bank-statements-support">
+                <strong>Plaid offers Statements at {c.bank.name ?? c.institution ?? "this bank"}: {c.bank.supportsStatements == null ? `couldn't tell${c.bank.error ? ` — ${c.bank.error}` : ""}` : c.bank.supportsStatements ? "Yes" : "No"}</strong>
+                {c.bank.id ? ` · Plaid institution ${c.bank.id}` : ""}{c.bank.products.length ? ` · products there: ${c.bank.products.join(", ")}` : ""}
+              </p>
+              <p className={`text-sm ${c.readiness.willRequestStatements ? "text-green-800" : "text-red-700"}`} data-testid="reconnect-readiness"><strong>Next Reconnect requests Statements: {c.readiness.willRequestStatements ? "Yes" : "No"}</strong> · {c.readiness.reason}</p>
               <p className="text-xs text-slate-600">Connected {fmtDate(c.createdAt)} · last success {c.lastSuccessAt ? fmtDateTime(c.lastSuccessAt) : "never"}{c.lastError ? ` · last error: ${c.lastError}` : ""}</p>
               <ul className="mt-1 text-xs text-slate-600">
                 {c.history.map((h, i) => <li key={i}>{fmtDateTime(h.createdAt)} · {h.action}{h.details ? ` · ${JSON.stringify(h.details)}` : ""}</li>)}
