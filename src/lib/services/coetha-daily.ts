@@ -74,6 +74,13 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     // Line each bank account's registry record up with the GL its Plaid feed uses, when the records prove it safe.
     const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");
     await alignRegistryWithFeeds(owner, clientId).catch(() => null);
+    // Accounts not verified yet with a live bank feed are checked again first (a statement, an
+    // export or other evidence may have arrived; for a bank without statements, its bank records).
+    const pending = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, ownershipStatus: "NOT_CHECKED", last4: { not: null } }, select: { id: true } });
+    if (pending.length) {
+      const { verifyAccount } = await import("./account-ownership");
+      for (const p of pending) await verifyAccount(null, p.id).catch(() => null);
+    }
     const verified = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "VERIFIED", ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!);
     // 1. Her own high-confidence categories, verified accounts only.
     let posted = 0;

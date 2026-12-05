@@ -12,19 +12,25 @@ import { usd } from "@/lib/services/ledger";
 export const metadata = { title: "Bank records & opening" };
 
 const BASIS: Record<string, string> = {
-  CONFIRMED: "Confirmed: a figure the bank printed for December 31 agrees.",
+  CONFIRMED: "Independently confirmed: a figure the bank printed for December 31 agrees.",
   COMPLETE_HISTORY: "Supported by a complete history: every transaction since a zero balance adds up to the bank's balance.",
-  DERIVED: "Derived from Plaid's bank-reported balance; nothing the bank printed shows December 31 yet.",
+  DERIVED: "Not independently confirmed: derived from Plaid's bank-reported balance and the feed's transactions; nothing the bank printed shows the December 31 figure.",
   CONFLICT: "The bank's printed figure and the Plaid-derived figure differ (see below).",
   NONE: "No bank balance to work from.",
 };
 
-function Account({ e }: { e: Evidence }) {
+function Account({ e }: { e: Evidence & { ownershipChecks?: { ok: boolean; text: string }[] | null } }) {
   const y = e.yearEnd;
   return (
     <div className="mt-3 border-t pt-3 text-sm" data-testid="bank-records-account">
       <p className="font-semibold">{e.account.label} <span className="text-xs font-normal text-slate-500">ownership: {e.ownership.status === "VERIFIED" ? "verified" : e.ownership.status.toLowerCase().replace(/_/g, " ")}</span></p>
       {e.ownership.note && <p className="text-xs text-slate-600">{e.ownership.note}</p>}
+      {e.ownershipChecks && e.ownership.status !== "VERIFIED" && (
+        <ul className="mt-1 text-xs" data-testid="ownership-checks">
+          {e.ownershipChecks.map((c, i) => <li key={i} className={c.ok ? "text-emerald-700" : "text-red-700"}>{c.ok ? "✓" : "✗"} {c.text}</li>)}
+        </ul>
+      )}
+      <p className="mt-1 text-xs" data-testid="opening-entry">{e.opening.posted ? `Opening entry already in the books${e.opening.date ? ` as of ${e.opening.date}` : ""}${e.opening.thisAccountCents != null ? ` (this account ${usd(e.opening.thisAccountCents)})` : ""}.` : "No opening entry exists in the books yet (checked the journal)."}</p>
       <p className="mt-2" data-testid="year-end-proposal">December 31, {y.year}: <strong>{y.proposal ? usd(y.proposal.cents) : "—"}</strong>{y.proposal && <span className="text-slate-600"> from {y.proposal.source}</span>}</p>
       <p className="text-xs" data-testid="year-end-basis">{BASIS[y.basis]}</p>
       <ul className="mt-1 list-disc pl-5 text-xs text-slate-700">
@@ -37,7 +43,7 @@ function Account({ e }: { e: Evidence }) {
       {e.months.length > 0 && (
         <table className="mt-2 text-xs" data-testid="bank-records-months">
           <tbody>
-            {e.months.map((m) => <tr key={m.month}><td className="pr-3">{m.month}</td><td className="pr-3">{m.basis ?? m.status.toLowerCase().replace(/_/g, " ")}</td><td className="text-slate-600">{m.basis ? "" : m.bankReported ? `bank reported ${usd(m.bankReported.cents)}` : m.why}</td></tr>)}
+            {e.months.map((m) => <tr key={m.month}><td className="pr-3">{m.month}</td><td className="pr-3">{m.basis ?? m.status.toLowerCase().replace(/_/g, " ")}</td><td className="pr-3" data-testid="month-posting">{m.posting.text}</td><td className="text-slate-600">{m.basis ? "" : m.bankReported ? `bank reported ${usd(m.bankReported.cents)}` : m.why}</td></tr>)}
           </tbody>
         </table>
       )}

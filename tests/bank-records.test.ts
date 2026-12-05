@@ -123,7 +123,41 @@ describe("a bank that supplies no statement (bank records)", () => {
     const w = await world({ production: false });
     const v = await verifyAccount(null, w.chk.id);
     expect(v.status).toBe("NOT_CHECKED");
-    expect(v.note).toMatch(/Plaid test data \(sandbox\).*Nothing from the bank shows the business's name/);
+    expect(v.note).toMatch(/Plaid test data \(sandbox\).*Nothing on file ties ••0042 to the business's name/);
+  });
+
+  it("finds the business's name on another bank document already on file (a voided check), so the account verifies from bank records with nothing new uploaded", async () => {
+    const w = await world();
+    await staffUploadDocument(w.tabitha, { clientId: w.biz.id, category: "CLIENT_UPLOADS", visibility: "STAFF_ONLY", bytes: await linesPdf(["LAKESIDE PRETEND BAKERY LLC", "Pretend National Bank", "VOID", "Account Number 000123450042"]), originalName: "voided-check.pdf" });
+    const v = await verifyAccount(null, w.chk.id);
+    expect(v.status).toBe("VERIFIED");
+    expect(v.note).toMatch(/^Verified from bank records \(no statement on file\):.*“voided-check(\.pdf)?” prints the business's name\.$/);
+  });
+
+  it("an unverified account: the page re-checks ownership itself and lists each check, reports what the books actually hold for each month, and confirms no opening entry exists", async () => {
+    const w = await world();
+    // A stale earlier check left it NOT_CHECKED.
+    await prisma.bookkeepingAccount.update({ where: { id: w.chk.id }, data: { ownershipStatus: "NOT_CHECKED", ownershipNote: "No readable statement for this account is on file yet.", ownershipCheckedAt: new Date() } });
+    const [c] = await openingQueue(w.tabitha, 2025);
+    const e = c.accounts[0];
+    expect(e.ownership.status).toBe("NOT_CHECKED");
+    expect(e.ownershipChecks?.filter((x) => !x.ok).map((x) => x.text)).toEqual([expect.stringMatching(/^Nothing on file ties ••0042 to the business's name/)]);
+    expect(e.ownershipChecks?.filter((x) => x.ok)).toHaveLength(5);
+    expect(e.months.find((m) => m.month === "2026-11")?.posting).toEqual({ rows: 2, posted: 0, waiting: 2, text: "0 of 2 transactions posted to the books; 2 waiting: Coetha posts only a verified account's transactions, and this account isn't verified yet." });
+    expect(e.months.find((m) => m.month === "2026-03")?.posting.text).toBe("No transactions in the feed.");
+    expect(e.opening).toMatchObject({ posted: false, entries: 0 });
+    expect(e.yearEnd.basis).toBe("DERIVED");
+  });
+
+  it("Coetha's daily run checks an unverified account again before posting, so new evidence takes effect without anyone pressing anything", async () => {
+    const w = await world();
+    await setOwnerSwitch(w.tabitha, "coetha", true);
+    await setOwnerSwitch(w.tabitha, "coethaAutoPost", true);
+    await prisma.bookkeepingAccount.update({ where: { id: w.chk.id }, data: { ownershipStatus: "NOT_CHECKED", ownershipCheckedAt: new Date() } });
+    await prisma.bookkeepingProfile.update({ where: { clientId: w.biz.id }, data: { bankingReference: [{ institution: "Pretend National Bank", ending: "0042", note: "" }] } });
+    const { runDailyCoethaBookkeeping } = await import("@/lib/services/coetha-daily");
+    await runDailyCoethaBookkeeping(new Date(), { clientIds: [w.biz.id], force: true });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ownershipStatus).toBe("VERIFIED");
   });
 
   it("derives December 31 from the bank-reported balance, confirms it against the export's running balance, and says exactly what is still necessary", async () => {

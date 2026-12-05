@@ -98,9 +98,16 @@ export async function verifyAccount(actor: Actor | null, accountId: string) {
   // bank (its export, its own name for the account) or Tabitha's banking list ties it to the
   // business. Every check must hold; the note says it was verified from bank records.
   let viaBankRecords = false;
+  let bankChecks: { ok: boolean; text: string }[] | null = null;
   if (status === "NOT_CHECKED" && a.last4) {
-    const { bankRecordsOwnership } = await import("./bank-records");
-    const br = await bankRecordsOwnership(a, { names, listed, exportsPrintName: exportNamed }).catch(() => null);
+    // Any other bank document already on file for this client (a voided check, a bank letter, a
+    // deposit slip, an earlier statement filed elsewhere) that prints this bank, this account
+    // number and the business's name ties the account to the business as well as a statement does.
+    const { bankRecordsOwnership, feedFor } = await import("./bank-records");
+    const hasFeed = !!(await feedFor(a).catch(() => null));
+    const nameDoc = exportNamed ? { title: exportNamed, kind: "export" as const } : hasFeed && !listed ? await bankDocumentNaming(a, names, docs.map((d) => d.id)) : null;
+    const br = await bankRecordsOwnership(a, { names, listed, nameDoc }).catch(() => null);
+    bankChecks = br?.checks ?? null;
     if (br?.ok) {
       status = "VERIFIED";
       viaBankRecords = true;
@@ -117,7 +124,26 @@ export async function verifyAccount(actor: Actor | null, accountId: string) {
   const changed = status !== a.ownershipStatus || note !== a.ownershipNote;
   await prisma.bookkeepingAccount.update({ where: { id: a.id }, data: { ownershipStatus: status, ownershipNote: note.slice(0, 500), ownershipCheckedAt: new Date() } });
   if (changed) await audit(prisma, { actorId: actor?.id ?? null, action: "banking.account_ownership_checked", entityType: "BookkeepingAccount", entityId: a.id, clientId: a.clientId, details: { account: labelOf(a), from: a.ownershipStatus, to: status, note: note.slice(0, 300) } });
-  return { status, note, changed };
+  return { status, note, changed, bankChecks };
+}
+
+/** A document on file for the client, not filed under this account, that prints this bank, this account's number and the business's name. */
+async function bankDocumentNaming(a: { clientId: string; institution: string; last4: string | null }, names: { own: string[] }, skip: string[]) {
+  if (!a.last4 || !names.own.length) return null;
+  const inst = norm(a.institution);
+  if (inst.length < 3) return null;
+  const { accountNumbersIn, accountDigitsIn, endingMatches } = await import("./statement-choice");
+  const docs = await prisma.document.findMany({ where: { clientId: a.clientId, deletedAt: null, id: { notIn: skip }, scanStatus: { not: "INFECTED" }, reportType: null, file: { mimeType: { contains: "pdf" } } }, orderBy: { createdAt: "desc" }, take: 40, include: { file: true } });
+  for (const d of docs) {
+    if (!d.file || (d.file.sizeBytes ?? 0) > 15_000_000) continue;
+    const bytes = await readDocumentBytes(d.file).catch(() => null);
+    const lines = bytes ? await pdfLines(bytes, { maxPages: 3 }).then((l) => l?.slice(0, 200) ?? null).catch(() => null) : null;
+    if (!lines?.length) continue;
+    const flat = ` ${norm(lines.join(" "))} `;
+    if (!flat.includes(` ${inst} `) || !names.own.some((n) => flat.includes(` ${n} `))) continue;
+    if (accountNumbersIn(lines).has(a.last4) || endingMatches(a.last4, accountDigitsIn(lines))) return { title: d.title, kind: "document" as const };
+  }
+  return null;
 }
 
 /** Coetha (or a person) puts an account in question with the reason: its activity waits until it is resolved. */
@@ -150,7 +176,8 @@ export async function checkAllAccounts(opts: { budgetMs: number; actor?: Actor |
   const started = Date.now();
   const stale = new Date(Date.now() - (opts.staleHours ?? 24) * 3_600_000);
   const accts = await prisma.bookkeepingAccount.findMany({
-    where: { active: true, parentAccountId: null, accountType: { in: ["CHECKING", "SAVINGS", "CREDIT_CARD", "LINE_OF_CREDIT", "LOAN"] }, OR: [{ ownershipCheckedAt: null }, { ownershipCheckedAt: { lt: stale } }] },
+    // Accounts not verified yet are checked again hourly; the rest daily.
+    where: { active: true, parentAccountId: null, accountType: { in: ["CHECKING", "SAVINGS", "CREDIT_CARD", "LINE_OF_CREDIT", "LOAN"] }, OR: [{ ownershipCheckedAt: null }, { ownershipCheckedAt: { lt: stale } }, { ownershipStatus: "NOT_CHECKED", ownershipCheckedAt: { lt: new Date(Date.now() - 3_600_000) } }] },
     orderBy: [{ ownershipCheckedAt: { sort: "asc", nulls: "first" } }], take: 300, select: { id: true },
   });
   let checked = 0, inQuestion = 0;

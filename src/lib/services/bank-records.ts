@@ -50,7 +50,7 @@ export type Check = { ok: boolean; text: string };
  * account's GL; and something from the bank, or Tabitha's own banking list, ties it to the
  * business by name. Each check is listed, met or not.
  */
-export async function bankRecordsOwnership(a: Registry, ctx: { names: { own: string[] }; listed: boolean; exportsPrintName: string | null }) {
+export async function bankRecordsOwnership(a: Registry, ctx: { names: { own: string[] }; listed: boolean; nameDoc: { title: string; kind: "export" | "document" } | null }) {
   const { norm } = await import("./account-ownership");
   const f = await feedFor(a);
   const checks: Check[] = [];
@@ -64,15 +64,15 @@ export async function bankRecordsOwnership(a: Registry, ctx: { names: { own: str
     checks.push({ ok: sameBank, text: sameBank ? `The bank matches the registration (${a.institution}).` : `Registered as ${a.institution}, but the connection is to ${f.connection.institutionName ?? "an unnamed bank"}.` });
   }
   const plaidName = f ? ctx.names.own.find((n) => ` ${norm(f.name)} `.includes(` ${n} `)) : null;
-  const nameOk = !!ctx.exportsPrintName || ctx.listed || !!plaidName;
+  const nameOk = !!ctx.nameDoc || ctx.listed || !!plaidName;
   checks.push({
     ok: nameOk,
-    text: ctx.exportsPrintName ? `The bank's transaction export “${ctx.exportsPrintName}” prints the business's name and this account.`
+    text: ctx.nameDoc ? (ctx.nameDoc.kind === "export" ? `The bank's transaction export “${ctx.nameDoc.title}” prints the business's name and this account.` : `“${ctx.nameDoc.title}” on file prints ${a.institution}, ••${a.last4} and the business's name.`)
       : plaidName ? "The bank's own name for the account (from Plaid) includes the business's name."
       : ctx.listed ? "The account is on your banking list for this business."
-      : "Nothing from the bank shows the business's name for this account, and it isn't on your banking list.",
+      : `Nothing on file ties ••${a.last4 ?? "?"} to the business's name: the transaction export doesn't print the name, no other document on file prints ${a.institution}, ••${a.last4 ?? "?"} and the name together, Plaid's name for the account (“${f?.name ?? "—"}”) doesn't include it, and the account isn't on your banking list.`,
   });
-  const nameBy = ctx.exportsPrintName ? `the bank's export “${ctx.exportsPrintName.slice(0, 60)}” prints the business's name` : plaidName ? "the bank's name for the account includes the business's name" : "the account is on your banking list";
+  const nameBy = ctx.nameDoc ? `${ctx.nameDoc.kind === "export" ? "the bank's export " : ""}“${ctx.nameDoc.title.slice(0, 60)}” prints the business's name` : plaidName ? "the bank's name for the account includes the business's name" : "the account is on your banking list";
   const summary = f ? `client-authorized Plaid connection (${f.connection.authorizedByName}, ${centralDay(f.connection.createdAt)}) to ${f.connection.institutionName ?? a.institution} returns ••${f.mask} into this account's GL; ${nameBy}.` : "";
   return { ok: checks.every((c) => c.ok), checks, feed: f, summary };
 }
@@ -275,16 +275,29 @@ export async function bankRecordsEvidence(clientId: string, registryId: string, 
   const today = centralDay(new Date());
   const recs = await prisma.accountReconciliation.findMany({ where: { bookkeepingAccountId: a.id, year: year + 1 }, select: { month: true, status: true, balanceSource: true, endingBalanceCents: true, statementDocumentId: true, exceptions: true } });
   const monthRows = [];
+  const book0 = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+  const allRows = a.ledgerAccountId ? await prisma.bankTransaction.findMany({ where: { clientId, accountId: a.ledgerAccountId }, select: { date: true, status: true, journalEntryId: true, flag: true } }) : [];
   for (let m = 1; m <= 12; m++) {
     const end = ymdOf(new Date(Date.UTC(year + 1, m, 0)));
     if (end >= today) break;
     const r = recs.find((x) => x.month === m);
+    // What the books actually hold for the month: rows with a journal entry, and rows still waiting.
+    const ym = end.slice(0, 7);
+    const inMonth = allRows.filter((x) => ymdOf(x.date).slice(0, 7) === ym && x.status !== "EXCLUDED");
+    const posted = inMonth.filter((x) => x.status === "POSTED" && x.journalEntryId).length;
+    const waitingRows = inMonth.length - posted;
+    const waitingWhy = !waitingRows ? null
+      : a.ownershipStatus !== "VERIFIED" ? "Coetha posts only a verified account's transactions, and this account isn't verified yet"
+      : inMonth.some((x) => x.flag) ? "some are flagged (possible duplicates or changed by the bank) and wait for a decision"
+      : !book0?.openingDate && ym < `${today.slice(0, 4)}-01` ? "they're before this year and wait for the opening balance"
+      : "they wait for Coetha's next run, or their category isn't certain enough to post on her own (see Coetha's proposals)";
+    const posting = { rows: inMonth.length, posted, waiting: waitingRows, text: !inMonth.length ? "No transactions in the feed." : waitingRows ? `${posted} of ${inMonth.length} transactions posted to the books; ${waitingRows} waiting: ${waitingWhy}.` : `All ${inMonth.length} transactions posted to the books.` };
     const reported = r?.status === "APPROVED" ? null : await bankReportedBalanceAt(a, end, { rows, exports });
     monthRows.push({
-      month: `${year + 1}-${String(m).padStart(2, "0")}`, status: r?.status ?? "NOT_STARTED",
+      month: `${year + 1}-${String(m).padStart(2, "0")}`, status: r?.status ?? "NOT_STARTED", posting,
       basis: r?.status === "APPROVED" ? (r.balanceSource === "BANK_RECORDS" ? "Reconciled to bank records (no statement)" : "Reconciled to the bank's statement") : null,
       bankReported: reported ? { cents: reported.cents, detail: reported.detail } : null,
-      why: r?.status === "APPROVED" ? null : reported ? (r?.exceptions?.[0] ?? "A bank-reported balance exists for this month-end; Coetha reconciles it on her next run once the opening balance is posted and every transaction through the month is posted.") : `No statement, and nothing from the bank reports the ${end} balance (Plaid's daily balances ${daily?.first ? `start ${daily.first}` : "aren't recorded yet"}; no transaction export with a running balance reaches it). Its transactions are posted; the month isn't marked reconciled.`,
+      why: r?.status === "APPROVED" ? null : reported ? (r?.exceptions?.[0] ?? "A bank-reported balance exists for this month-end; Coetha reconciles it on her next run once the opening balance is posted and every transaction through the month is posted.") : `No statement, and nothing from the bank reports the ${end} balance (Plaid's daily balances ${daily?.first ? `start ${daily.first}` : "aren't recorded yet"}; no transaction export with a running balance reaches it). The month isn't marked reconciled.`,
     });
   }
 
@@ -311,9 +324,10 @@ export async function bankRecordsEvidence(clientId: string, registryId: string, 
   if (flagged) remaining.push(`${flagged} transaction(s) flagged (possible duplicates or changed by the bank) need a decision.`);
   if (elsewhere) remaining.push(`${elsewhere} of this account's transactions are also stored under another GL account.`);
   const unreconciled = monthRows.filter((m) => !m.basis && !m.bankReported);
-  if (unreconciled.length) remaining.push(`To mark ${unreconciled.map((m) => m.month).join(", ")} reconciled, a balance the bank reports for each month-end is necessary: that month's statement, or a transaction-history download with a running balance through it. Until then their transactions are posted and the months stay open (not reconciled).`);
+  if (unreconciled.length) remaining.push(`To mark ${unreconciled.map((m) => m.month).join(", ")} reconciled, a balance the bank reports for each month-end is necessary: that month's statement, or a transaction-history download with a running balance through it. Until then the months stay open (not reconciled); their transactions still post once the account is verified.`);
 
-  const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+  const book = book0;
+  const openingEntries = await prisma.journalEntry.findMany({ where: { clientId, OR: [{ sourceKey: "opening" }, { source: "OPENING" }] }, select: { id: true, date: true, createdAt: true, lines: { select: { accountId: true, debitCents: true, creditCents: true } } } });
   const opening = await prisma.auditLog.findFirst({ where: { clientId, action: { in: ["ledger.opening_from_bank_records", "ledger.opening_from_year_end_statement"] } }, orderBy: { createdAt: "desc" }, select: { action: true, createdAt: true, details: true } });
 
   return {
@@ -325,7 +339,11 @@ export async function bankRecordsEvidence(clientId: string, registryId: string, 
     yearEnd: { year, date: yearEnd, derivedCents: derived, rowsAfter: after.length, rowsAfterCents: after.reduce((n, r) => n + r.amountCents, 0), printed, proposal, basis },
     months: monthRows,
     remaining,
-    opening: { posted: !!book?.openingDate, date: book?.openingDate ? ymdOf(book.openingDate) : null, how: opening ? { action: opening.action, at: opening.createdAt, details: opening.details } : null },
+    opening: {
+      posted: !!book?.openingDate || openingEntries.length > 0, date: book?.openingDate ? ymdOf(book.openingDate) : null, entries: openingEntries.length,
+      thisAccountCents: openingEntries.flatMap((e) => e.lines).filter((l) => l.accountId === a.ledgerAccountId).reduce((n, l) => n + (l.debitCents ?? 0) - (l.creditCents ?? 0), 0) || null,
+      how: opening ? { action: opening.action, at: opening.createdAt, details: opening.details } : null,
+    },
   };
 }
 
@@ -349,7 +367,12 @@ export async function openingQueue(actor: Actor, year = priorYear()) {
     const accts = await prisma.bookkeepingAccount.findMany({ where: { clientId: b.clientId, active: true, parentAccountId: null, ledgerAccountId: { not: null } }, orderBy: { createdAt: "asc" }, select: { id: true } });
     if (!accts.length) continue;
     const evidence = [];
-    for (const a of accts) evidence.push(await bankRecordsEvidence(b.clientId, a.id, year));
+    const { verifyAccount } = await import("./account-ownership");
+    for (const a of accts) {
+      // Ownership is checked again now (not read from an earlier check), so the page always shows today's result and each check.
+      const v = await verifyAccount(null, a.id).catch(() => null);
+      evidence.push({ ...(await bankRecordsEvidence(b.clientId, a.id, year)), ownershipChecks: v?.bankChecks ?? null });
+    }
     // Only businesses with something from the bank to go on.
     if (!evidence.some((e) => e.feed || e.yearEnd.printed.length)) continue;
     out.push({ clientId: b.clientId, client: b.client.businessName || b.client.displayName, year, accounts: evidence });
