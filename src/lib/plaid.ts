@@ -214,7 +214,12 @@ export function exchangePublicToken(publicToken: string) {
 
 /** Which products this connection (Item) may use, as Plaid records them (read-only, no charge). */
 export function itemGet(accessToken: string) {
-  return call<{ item: { products?: string[]; consented_products?: string[]; billed_products?: string[]; available_products?: string[] } }>("/item/get", { access_token: accessToken });
+  return call<{ item: { institution_id?: string | null; products?: string[]; consented_products?: string[]; billed_products?: string[]; available_products?: string[] } }>("/item/get", { access_token: accessToken });
+}
+
+/** Plaid's record of an institution: its name and the products Plaid offers there (e.g. whether "statements" is one). */
+export function institutionGet(institutionId: string) {
+  return call<{ institution: { institution_id: string; name: string; products?: string[]; oauth?: boolean } }>("/institutions/get_by_id", { institution_id: institutionId, country_codes: ["US"] });
 }
 
 export function getAccounts(accessToken: string) {

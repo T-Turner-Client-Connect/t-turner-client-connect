@@ -13,7 +13,7 @@ import type { FileBalanceResult } from "@/lib/services/manual-bank";
 import { RepeatedSubmission } from "@/lib/services/office-actions";
 import { fmtDateTime } from "@/lib/format";
 import { clearBankFlag } from "@/lib/services/ledger";
-import { completeBankLink, completeBankReauth, disconnectBank, mapBankAccount, retrieveNow, startBankLink, startBankReauth } from "@/lib/services/banking";
+import { completeBankLink, completeBankReauth, disconnectBank, mapBankAccount, recordLinkExit, retrieveNow, startBankLink, startBankReauth } from "@/lib/services/banking";
 import { addCustomer, addRecurringInvoice, createInvoice, generateRecurringDrafts, issueInvoice, recordInvoicePayment, voidInvoice } from "@/lib/services/client-invoicing";
 
 const refresh = (clientId: string) => revalidatePath(`/bookkeeping/${clientId}/books`);
@@ -247,6 +247,17 @@ export async function bankLinkTokenAction(clientId: string, reauthConnectionId?:
     return { token: (reauthConnectionId ? await startBankReauth(actor, clientId, reauthConnectionId) : await startBankLink(actor, clientId)).link_token };
   } catch (e) {
     return { error: e instanceof Error && (e.name === "PlaidError" || e.name === "ValidationError" || e.name === "ForbiddenError") ? e.message : "Couldn't start the bank connection." };
+  }
+}
+
+/** Plaid Link closed without success: keep Plaid's reason on record (shown on Bank diagnostics). */
+export async function recordBankLinkExitAction(clientId: string, connectionId: string | null, info: { errorCode?: string | null; errorType?: string | null; message?: string | null; status?: string | null; institution?: string | null; linkSessionId?: string | null; requestId?: string | null }): Promise<{ ok: boolean }> {
+  const actor = await requireUser();
+  try {
+    await recordLinkExit(actor, clientId, connectionId, info ?? {});
+    return { ok: true };
+  } catch {
+    return { ok: false };
   }
 }
 

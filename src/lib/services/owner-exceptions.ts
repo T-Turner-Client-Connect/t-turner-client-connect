@@ -48,7 +48,7 @@ export async function ownerExceptions(actor: Actor) {
   const unverifiedAccts = await prisma.bookkeepingAccount.findMany({ where: { clientId: { in: ids }, active: true, monitored: true, parentAccountId: null, ownershipStatus: { not: "VERIFIED" } }, select: { id: true, clientId: true, institution: true, nickname: true, last4: true, ownershipStatus: true, ownershipNote: true, ledgerAccountId: true } });
   const unverified = [];
   for (const a of unverifiedAccts) {
-    const last = await prisma.auditLog.findFirst({ where: { entityId: a.id, action: { in: ["coetha.statement_unavailable", "coetha.year_end_unreadable"] } }, orderBy: { createdAt: "desc" }, select: { createdAt: true, details: true } });
+    const last = await prisma.auditLog.findFirst({ where: { entityId: a.id, action: { in: ["coetha.statement_unavailable", "coetha.year_end_unreadable", "coetha.gl_mismatch_unresolved"] } }, orderBy: { createdAt: "desc" }, select: { createdAt: true, details: true } });
     const waiting = a.ledgerAccountId ? await prisma.bankTransaction.count({ where: { clientId: a.clientId, status: "UNREVIEWED", accountId: a.ledgerAccountId } }) : null;
     unverified.push({ ...a, client: clients.get(a.clientId) ?? "", lastReason: last ? (last.details as { reason?: string }).reason ?? null : null, lastAt: last?.createdAt ?? null, waiting });
   }

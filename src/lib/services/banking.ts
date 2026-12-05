@@ -112,12 +112,37 @@ export async function completeBankReauth(actor: Actor, clientId: string, connect
   const c = await prisma.bankConnection.findFirst({ where: { id: connectionId, clientId, status: { not: "DISCONNECTED" } } });
   if (!c) throw new ValidationError("Connection not found.");
   await prisma.bankConnection.update({ where: { id: c.id }, data: { status: "ACTIVE", errorCode: null, reauthRequiredAt: null, lastError: null } });
-  await audit(prisma, { actorId: actor.id, action: "banking.reauthorized", entityType: "BankConnection", entityId: c.id, clientId, details: { previousStatus: c.status, previousError: c.errorCode } });
+  // What Plaid now says the connection may use: whether this sign-in actually added Statements.
+  let statementsNow: boolean | null = null;
+  try {
+    const { itemGet } = await import("@/lib/plaid");
+    const { item } = await itemGet(decryptSecret(c.accessTokenEnc));
+    statementsNow = [...(item.products ?? []), ...(item.consented_products ?? []), ...(item.billed_products ?? [])].includes("statements");
+  } catch { /* Plaid didn't answer: recorded as unknown */ }
+  await audit(prisma, { actorId: actor.id, action: "banking.reauthorized", entityType: "BankConnection", entityId: c.id, clientId, details: { previousStatus: c.status, previousError: c.errorCode, statementsNow } });
   await closeReauthTask(clientId);
   // Right after the client authorizes, Coetha retrieves the prior year's December statement (the
   // account's verification and its December 31 balance); the 2026 months follow in her monthly check.
+  const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");
+  const { ownerActor } = await import("./coetha-decisions");
+  const owner = await ownerActor();
+  if (owner) await alignRegistryWithFeeds(owner, clientId).catch(() => null);
   const { runYearEndStatements } = await import("./coetha-year-end");
   await runYearEndStatements(new Date(), { clientIds: [clientId], force: true, budgetMs: 8_000 }).catch(() => null);
+}
+
+/**
+ * Plaid Link closed without success (the client cancelled, or Plaid or the bank refused, e.g. the
+ * bank can't add Statements to this connection). Plaid's own error code and message are kept, so
+ * the reason is on record instead of lost when the window closes.
+ */
+export async function recordLinkExit(actor: Actor, clientId: string, connectionId: string | null, info: { errorCode?: string | null; errorType?: string | null; message?: string | null; status?: string | null; institution?: string | null; linkSessionId?: string | null; requestId?: string | null }) {
+  await assertLedgerWrite(actor, clientId);
+  if (connectionId && !(await prisma.bankConnection.findFirst({ where: { id: connectionId, clientId }, select: { id: true } }))) throw new ValidationError("Connection not found.");
+  const clip = (v: string | null | undefined, n = 300) => (v ? String(v).slice(0, n) : null);
+  const details = { errorCode: clip(info.errorCode, 80), errorType: clip(info.errorType, 80), message: clip(info.message), status: clip(info.status, 80), institution: clip(info.institution, 120), linkSessionId: clip(info.linkSessionId, 120), requestId: clip(info.requestId, 120) };
+  await audit(prisma, { actorId: actor.id, action: "banking.link_exit", entityType: connectionId ? "BankConnection" : "Client", entityId: connectionId ?? clientId, clientId, details });
+  return details;
 }
 
 /** Plaid's cached balances, in cents (credit: amount owed). */

@@ -69,6 +69,9 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     if (Date.now() - started > budget) break;
     if (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } })) continue;
     if (!(await prisma.ledgerBook.count({ where: { clientId } }))) continue;
+    // Line each bank account's registry record up with the GL its Plaid feed uses, when the records prove it safe.
+    const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");
+    await alignRegistryWithFeeds(owner, clientId).catch(() => null);
     const verified = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "VERIFIED", ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!);
     // 1. Her own high-confidence categories, verified accounts only.
     let posted = 0;
@@ -82,7 +85,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       });
       const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified } }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, accountId: true } });
       const ids = rows.map((r) => r.providerId).filter((x): x is string => !!x);
-      const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids } }, select: { providerId: true, accountId: true } }) : [];
+      const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids }, status: { not: "EXCLUDED" } }, select: { providerId: true, accountId: true } }) : [];
       const twins = new Map<string, Set<string>>();
       for (const t of copies) twins.set(t.providerId!, (twins.get(t.providerId!) ?? new Set()).add(t.accountId));
       const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });

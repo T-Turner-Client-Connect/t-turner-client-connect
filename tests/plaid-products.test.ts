@@ -3,7 +3,9 @@ import { makeUser, prisma, resetDb } from "./db";
 import { createClient } from "@/lib/services/clients";
 import { saveProfile } from "@/lib/services/bookkeeping-clients";
 import { setupLedger } from "@/lib/services/ledger";
-import { completeBankLink, completeBankReauth, mapBankAccount, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
+import { completeBankLink, completeBankReauth, mapBankAccount, recordLinkExit, startBankLink, startBankReauth, syncConnection } from "@/lib/services/banking";
+import { alignRegistryWithFeeds } from "@/lib/services/bank-gl-alignment";
+import { postJournalEntry } from "@/lib/services/ledger";
 import { monitorConnectionAccount, prepareReconciliation, registerAccount } from "@/lib/services/bank-accounts";
 import { runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { optionalProducts } from "@/lib/plaid";
@@ -23,6 +25,7 @@ const calls: { path: string; body: Record<string, unknown> }[] = [];
 let statementsError: string | null = null;
 let linkRefusesStatements = false;
 let itemProducts: string[] = ["transactions"];
+let instProducts: string[] = ["transactions", "statements"];
 let syncAdded: unknown[] = [];
 let listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
 const PDF = new TextEncoder().encode("%PDF-1.4\n% fictional statement from the bank\n");
@@ -34,6 +37,7 @@ beforeEach(async () => {
   statementsError = null;
   linkRefusesStatements = false;
   itemProducts = ["transactions"];
+  instProducts = ["transactions", "statements"];
   syncAdded = [];
   downloadBytes = PDF;
   listed = [{ statement_id: "st-oct", month: 10, year: 2026, date_posted: "2026-11-02" }];
@@ -51,7 +55,8 @@ beforeEach(async () => {
       case "/link/token/create":
         if (linkRefusesStatements && JSON.stringify(body).includes("statements")) return new Response(JSON.stringify({ error_type: "INVALID_REQUEST", error_code: "INVALID_FIELD", error_message: "fictional: statements not accepted here" }), { status: 400 });
         return json({ link_token: "link-sandbox-fictional", expiration: "2026-11-05T00:00:00Z" });
-      case "/item/get": return json({ item: { products: itemProducts, consented_products: itemProducts, billed_products: itemProducts } });
+      case "/item/get": return json({ item: { institution_id: "ins_fictional", products: itemProducts, consented_products: itemProducts, billed_products: itemProducts } });
+      case "/institutions/get_by_id": return json({ institution: { institution_id: body.institution_id, name: "Pretend National Bank", products: instProducts } });
       case "/item/public_token/exchange": return json({ access_token: "access-sandbox-fictional", item_id: "item-fictional" });
       case "/accounts/get": return json({ accounts: [{ account_id: "p-chk", name: "Operating", mask: "0042", type: "depository", subtype: "checking" }, { account_id: "p-card", name: "Pretend Card", mask: "7001", type: "credit", subtype: "credit card" }], item: {} });
       case "/transactions/sync": return json({ added: syncAdded, modified: [], removed: [], next_cursor: "c-1", has_more: false });
@@ -363,5 +368,95 @@ describe("Cheryle's case: a bank account re-mapped to another GL account", () =>
     const r = await yearEnd(new Date("2026-12-04T18:00:00Z"), { clientIds: [w.biz.id], force: true });
     expect(r.results.find((x) => x.registryId === w.chk.id)!.result).toMatch(/mapped to GL 1090/);
     expect(await prisma.auditLog.count({ where: { entityId: w.chk.id, action: "coetha.statement_unavailable" } })).toBe(1);
+  });
+});
+
+describe("Cheryle's blockers: Reconnect readiness, Plaid's reasons, and the GL mismatch", () => {
+  const txn = (id: string, amount: number, date: string, name: string) => ({ transaction_id: id, account_id: "p-chk", amount, date, name, pending: false });
+
+  it("diagnostics say whether the next Reconnect requests Statements and whether Plaid offers them at the bank", async () => {
+    const w = await world();
+    const conn = async () => (await bankDiagnostics(w.tabitha as never, w.biz.id)).connections[0];
+    // Flag off: Reconnect only repairs the sign-in.
+    expect((await conn()).readiness).toMatchObject({ willRequestStatements: false, reason: expect.stringMatching(/PLAID_STATEMENTS_ENABLED is off/) });
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    const ready = await conn();
+    expect(ready.bank).toMatchObject({ id: "ins_fictional", name: "Pretend National Bank", supportsStatements: true });
+    expect(ready.readiness).toMatchObject({ willRequestStatements: true, reason: expect.stringMatching(/products \["statements"\]/) });
+    // The bank doesn't offer Statements through Plaid: Reconnect can't add them, and says so.
+    instProducts = ["transactions", "auth"];
+    expect((await conn()).readiness).toMatchObject({ willRequestStatements: false, reason: expect.stringMatching(/does not offer Statements at Pretend National Bank/) });
+    instProducts = ["transactions", "statements"];
+    itemProducts = ["transactions", "statements"];
+    expect((await conn()).readiness).toMatchObject({ willRequestStatements: false, reason: expect.stringMatching(/already lists Statements/) });
+  });
+
+  it("Plaid's reason is kept when the sign-in window closes without success, and a completed sign-in records whether Statements were added", async () => {
+    const w = await world();
+    process.env.PLAID_STATEMENTS_ENABLED = "true";
+    await recordLinkExit(w.daria, w.biz.id, w.conn.id, { errorCode: "PRODUCTS_NOT_SUPPORTED", errorType: "ITEM_ERROR", message: "fictional: this bank can't share statements", status: "requires_credentials", institution: "Pretend National Bank" });
+    let h = (await bankDiagnostics(w.tabitha as never, w.biz.id)).connections[0].history;
+    expect(h.find((x) => x.action === "banking.link_exit")?.details).toMatchObject({ errorCode: "PRODUCTS_NOT_SUPPORTED", message: "fictional: this bank can't share statements" });
+    await completeBankReauth(w.daria, w.biz.id, w.conn.id);
+    h = (await bankDiagnostics(w.tabitha as never, w.biz.id)).connections[0].history;
+    expect(h.find((x) => x.action === "banking.reauthorized")?.details).toMatchObject({ statementsNow: false });
+    itemProducts = ["transactions", "statements"];
+    await completeBankReauth(w.daria, w.biz.id, w.conn.id);
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "banking.reauthorized" }, orderBy: { createdAt: "desc" } })).details).toMatchObject({ statementsNow: true });
+  });
+
+  it("registry pointing at an empty GL while the feed stores the rows elsewhere: lined up with the feed's GL; never when the registry's GL has postings", async () => {
+    const w = await world();
+    syncAdded = [txn("t1", -1000, "2025-12-15", "DEPOSIT"), txn("t2", 200, "2026-01-05", "ONLINE TRANSFER W849")];
+    const feed = w.conn.accounts.find((a) => a.mask === "0042")!;
+    const other = await addAccount(w.tabitha, w.biz.id, { code: "1090", name: "Checking (second)", type: "ASSET", subtype: "BANK" });
+    await mapBankAccount(w.tabitha, w.biz.id, feed.id, other.id);
+    await syncConnection(w.conn.id, "MANUAL", w.daria);
+    const regGl = (await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ledgerAccountId!;
+    expect(regGl).not.toBe(other.id);
+
+    // A posting on the registry's GL: left exactly as it is, with the reason.
+    const income = (await prisma.ledgerAccount.findFirstOrThrow({ where: { clientId: w.biz.id, type: "INCOME" } })).id;
+    const je = await postJournalEntry(w.tabitha, w.biz.id, { date: "2026-01-02", memo: "Fictional", lines: [{ accountId: regGl, debit: "10.00" }, { accountId: income, credit: "10.00" }] });
+    const r1 = await alignRegistryWithFeeds(w.tabitha, w.biz.id);
+    expect(r1.find((r) => r.accountId === w.chk.id)).toMatchObject({ aligned: false, reason: expect.stringMatching(/journal line is already posted/) });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ledgerAccountId).toBe(regGl);
+    expect(await prisma.auditLog.count({ where: { action: "coetha.gl_mismatch_unresolved", entityId: w.chk.id } })).toBe(1);
+
+    // Without postings there: lined up with the feed's GL; every row stays as it was.
+    await prisma.journalLine.deleteMany({ where: { entryId: je.id } });
+    await prisma.journalEntry.delete({ where: { id: je.id } });
+    const r2 = await alignRegistryWithFeeds(w.tabitha, w.biz.id);
+    expect(r2.find((r) => r.accountId === w.chk.id)).toMatchObject({ aligned: true });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ledgerAccountId).toBe(other.id);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id, accountId: other.id, status: "UNREVIEWED" } })).toBe(2);
+    expect(await prisma.auditLog.count({ where: { action: "coetha.registry_gl_aligned", entityId: w.chk.id } })).toBe(1);
+  });
+
+  it("copies left under the old GL by an earlier re-mapping are set aside (kept, not deleted) only when identical; posted copies are never touched", async () => {
+    const w = await world();
+    syncAdded = [txn("t1", -1000, "2025-12-15", "DEPOSIT"), txn("t2", 200, "2026-01-05", "ONLINE TRANSFER W849"), txn("t3", 50, "2026-02-03", "UTILITY")];
+    await syncConnection(w.conn.id, "MANUAL", w.daria);
+    const feed = w.conn.accounts.find((a) => a.mask === "0042")!;
+    const firstGl = (await prisma.bankConnectionAccount.findUniqueOrThrow({ where: { id: feed.id } })).ledgerAccountId!;
+    const other = await addAccount(w.tabitha, w.biz.id, { code: "1090", name: "Checking (second)", type: "ASSET", subtype: "BANK" });
+    await mapBankAccount(w.tabitha, w.biz.id, feed.id, other.id);
+    // A previous release stored the rows again under the new GL (simulated).
+    const old = await prisma.bankTransaction.findMany({ where: { accountId: firstGl } });
+    for (const r of old) await prisma.bankTransaction.create({ data: { clientId: r.clientId, accountId: other.id, date: r.date, amountCents: r.amountCents, description: r.description, fingerprint: `${r.fingerprint}-copy`, source: "PLAID", providerId: r.providerId, providerAccountId: r.providerAccountId } });
+    // One old copy was already posted (simulated): it stays exactly as it is.
+    await prisma.bankTransaction.update({ where: { id: old.find((r) => r.providerId === "t3")!.id }, data: { status: "POSTED" } });
+
+    const total = await prisma.bankTransaction.count({ where: { clientId: w.biz.id } });
+    await alignRegistryWithFeeds(w.tabitha, w.biz.id);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id } })).toBe(total); // nothing deleted
+    const after = await prisma.bankTransaction.findMany({ where: { accountId: firstGl }, orderBy: { providerId: "asc" } });
+    expect(after.map((r) => [r.providerId, r.status === "EXCLUDED"])).toEqual([["t1", true], ["t2", true], ["t3", false]]);
+    expect(after[0].flagNote).toMatch(/Duplicate copy of Plaid transaction t1 .* is kept/);
+    expect(await prisma.bankTransaction.count({ where: { accountId: other.id, status: { not: "EXCLUDED" } } })).toBe(3);
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.duplicate_copies_set_aside" } })).details).toMatchObject({ count: 2 });
+    // The posted copy under the registry's GL means the registry isn't reassigned on its own: the reason is recorded.
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).ledgerAccountId).toBe(firstGl);
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "coetha.gl_mismatch_unresolved", entityId: w.chk.id } })).details).toMatchObject({ reason: expect.stringMatching(/already reviewed or posted/) });
   });
 });
