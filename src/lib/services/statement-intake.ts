@@ -4,6 +4,7 @@ import { audit } from "@/lib/audit";
 import { parseStatementLines, pdfLines } from "@/lib/statement-pdf";
 import { readDocumentBytes } from "./documents";
 import { STATEMENT_DOC_TYPES } from "./client-request-scope";
+import { EXPORT_DOC_TYPE } from "./bank-records";
 
 /**
  * Statement intake: a bank or card statement uploaded to Client Connect (by Tabitha, staff, or the
@@ -19,20 +20,25 @@ import { STATEMENT_DOC_TYPES } from "./client-request-scope";
  * shown on Owner's Office → Exceptions. Nothing is deleted; the original file is never changed.
  */
 
-const DONE = ["coetha.statement_recognized", "coetha.statement_unrecognized", "coetha.statement_intake_skipped"];
+const DONE = ["coetha.statement_recognized", "coetha.statement_unrecognized", "coetha.statement_intake_skipped", "coetha.bank_export_recognized"];
 
-export type IntakeResult = { documentId: string; clientId: string; outcome: "RECOGNIZED" | "UNRECOGNIZED" | "SKIPPED"; reason: string; accountId?: string; month?: string };
+// A bank's transaction-history download, not a statement: it says so, and it has no statement period/summary.
+const EXPORT_WORDS = /\b(transaction history|account history|account activity|activity (export|report|download)|transaction (search|export|download|detail)|downloaded|export(ed)? (on|date))\b/i;
+const STATEMENT_WORDS = /\b(statement period|statement date|statement of account|statement ending|statement closing|this statement)\b/i;
+
+export type IntakeResult = { documentId: string; clientId: string; outcome: "RECOGNIZED" | "UNRECOGNIZED" | "SKIPPED"; reason: string; accountId?: string; month?: string; export?: boolean };
 
 export async function recognizeStatement(documentId: string): Promise<IntakeResult> {
   const doc = await prisma.document.findUniqueOrThrow({ where: { id: documentId }, include: { file: true } });
   const clientId = doc.clientId;
   const out = async (outcome: IntakeResult["outcome"], reason: string, extra: Partial<IntakeResult> = {}) => {
-    const action = outcome === "RECOGNIZED" ? "coetha.statement_recognized" : outcome === "UNRECOGNIZED" ? "coetha.statement_unrecognized" : "coetha.statement_intake_skipped";
+    const action = outcome === "RECOGNIZED" ? (extra.export ? "coetha.bank_export_recognized" : "coetha.statement_recognized") : outcome === "UNRECOGNIZED" ? "coetha.statement_unrecognized" : "coetha.statement_intake_skipped";
     await audit(prisma, { actorId: null, action, entityType: "Document", entityId: documentId, clientId, details: { reason: reason.slice(0, 400), title: doc.title.slice(0, 200), ...(extra.month ? { month: extra.month } : {}), ...(extra.accountId ? { accountId: extra.accountId } : {}) } });
     return { documentId, clientId, outcome, reason, ...extra };
   };
-  const bytes = doc.file && /pdf/i.test(doc.file.mimeType ?? "") ? await readDocumentBytes(doc.file).catch(() => null) : null;
-  const lines = bytes ? await pdfLines(bytes).catch(() => null) : null;
+  const csv = !!doc.file && /csv|text\/plain/i.test(doc.file.mimeType ?? "");
+  const bytes = doc.file && (csv || /pdf/i.test(doc.file.mimeType ?? "")) ? await readDocumentBytes(doc.file).catch(() => null) : null;
+  const lines = bytes ? (csv ? new TextDecoder().decode(bytes).split(/\r?\n/).filter((l) => l.trim()) : await pdfLines(bytes).catch(() => null)) : null;
   if (!lines?.length) return out(doc.docType && STATEMENT_DOC_TYPES.includes(doc.docType) ? "UNRECOGNIZED" : "SKIPPED", "No readable text in the file (a scan or photo); the original is kept.");
 
   const { accountNumbersIn, accountDigitsIn, endingMatches } = await import("./statement-choice");
@@ -42,7 +48,40 @@ export async function recognizeStatement(documentId: string): Promise<IntakeResu
   const looksLikeStatement = probe.summary.endingCents != null && !!probe.summary.periodEnd;
   const accounts = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null }, select: { id: true, last4: true, accountType: true, institution: true, nickname: true } });
   const matched = accounts.filter((a) => a.last4 && (numbers.has(a.last4) || endingMatches(a.last4, digits)));
-  const filedType = !!doc.docType && STATEMENT_DOC_TYPES.includes(doc.docType);
+  const filedType = !!doc.docType && (STATEMENT_DOC_TYPES.includes(doc.docType) || doc.docType === EXPORT_DOC_TYPE);
+  // A transaction-history export: dated rows, no statement summary (or it calls itself a history/download).
+  const { parseExportLines, parseExportCsv } = await import("@/lib/bank-export");
+  const { parseCsv } = await import("./ledger");
+  const exp = csv ? parseExportCsv(parseCsv(lines.join("\n"))) : parseExportLines(lines);
+  const head = lines.slice(0, 40).join(" ");
+  const isExport = exp.rows.length >= 3 && (csv || !looksLikeStatement || doc.docType === EXPORT_DOC_TYPE || (EXPORT_WORDS.test(head) && !STATEMENT_WORDS.test(head)));
+  if (isExport) {
+    let target = matched.length === 1 ? matched[0] : null;
+    let how = target ? `it shows ••${target.last4}` : "";
+    if (!target && !matched.length) {
+      // No account number printed: match by its transactions against each account's bank feed.
+      const { crossCheck } = await import("./bank-records");
+      const withAmounts = exp.rows.filter((r) => r.amountCents != null).length;
+      const fits = [];
+      for (const acct of accounts) {
+        const reg = await prisma.bookkeepingAccount.findUnique({ where: { id: acct.id }, select: { ledgerAccountId: true } });
+        if (!reg?.ledgerAccountId) continue;
+        const rows = await prisma.bankTransaction.findMany({ where: { clientId, accountId: reg.ledgerAccountId, status: { not: "EXCLUDED" } }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, status: true, flag: true } });
+        const cc = crossCheck(exp, rows);
+        if (withAmounts >= 3 && cc.matched >= 3 && cc.matched >= withAmounts * 0.8) fits.push({ acct, matched: cc.matched });
+      }
+      if (fits.length === 1) { target = fits[0].acct; how = `${fits[0].matched} of its ${withAmounts} transactions match ••${target.last4}'s bank feed (date and amount)`; }
+      else if (fits.length > 1) return out("UNRECOGNIZED", `A transaction-history export with no account number whose transactions match more than one account (${fits.map((f) => `••${f.acct.last4}`).join(", ")}); which one needs a look.`);
+    }
+    if (!target && !matched.length && !filedType && !EXPORT_WORDS.test(head)) return out("SKIPPED", "Not a bank statement or a bank transaction export.");
+    if (!target) return out("UNRECOGNIZED", matched.length > 1 ? `A transaction-history export showing more than one of this client's account numbers (${matched.map((a) => `••${a.last4}`).join(", ")}).` : `A transaction-history export (${exp.rows.length} rows, ${exp.first} to ${exp.last}) that doesn't match any registered account by account number or by its transactions.`);
+    const [ly, lm] = exp.last!.split("-").map(Number);
+    await prisma.document.update({ where: { id: doc.id }, data: { docType: EXPORT_DOC_TYPE, bookkeepingAccountId: target.id, year: ly, month: lm, periodStart: new Date(`${exp.first}T00:00:00Z`), periodEnd: new Date(`${exp.last}T00:00:00Z`) } });
+    const { verifyAccount } = await import("./account-ownership");
+    const v = await verifyAccount(null, target.id).catch(() => null);
+    const bal = exp.withBalance ? (exp.balanceBreaks ? `a running balance that doesn't hold together in ${exp.balanceBreaks} place(s)` : "a running balance that holds together row by row") : "no running-balance column";
+    return out("RECOGNIZED", `Bank transaction-history export for ${target.nickname || target.institution} ••${target.last4} (supporting bank documentation, not a statement): ${exp.rows.length} transactions, ${exp.first} to ${exp.last}, ${bal}; matched because ${how}; ownership ${v?.status?.toLowerCase().replace(/_/g, " ") ?? "not checked"}.`, { accountId: target.id, month: `${ly}-${String(lm).padStart(2, "0")}`, export: true });
+  }
   if (!matched.length) {
     if (!looksLikeStatement && !filedType) return out("SKIPPED", "Not a bank or card statement.");
     const shown = [...numbers].slice(0, 3).map((n) => `••${n}`).join(", ");
@@ -97,8 +136,10 @@ export async function processNewStatements(opts: { budgetMs?: number; sinceDays?
     where: {
       clientId: { in: ids }, deletedAt: null, reportType: null, createdAt: { gte: since }, scanStatus: { not: "INFECTED" },
       category: { in: ["BOOKKEEPING", "CLIENT_UPLOADS", "OTHER"] },
-      OR: [{ docType: null }, { docType: { in: STATEMENT_DOC_TYPES } }],
-      file: { mimeType: { contains: "pdf" } },
+      AND: [
+        { OR: [{ docType: null }, { docType: { in: [...STATEMENT_DOC_TYPES, EXPORT_DOC_TYPE] } }] },
+        { OR: [{ file: { mimeType: { contains: "pdf" } } }, { file: { mimeType: { contains: "csv" } } }] },
+      ],
     },
     orderBy: { createdAt: "asc" },
     select: { id: true },

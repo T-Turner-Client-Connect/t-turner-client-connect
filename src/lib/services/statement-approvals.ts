@@ -79,7 +79,14 @@ export async function statementApprovalQueue(actor: Actor) {
     g.docs.push({ id: d.id, reportType: d.reportType!, version: d.version, title: d.title });
     groups.set(k, g);
   }
-  return [...groups.values()].sort((a, b) => a.client.localeCompare(b.client) || a.year - b.year || a.month - b.month);
+  // How each month was reconciled: the bank's statement, or bank records where the bank supplies none.
+  const out = [];
+  for (const g of groups.values()) {
+    const recs = await prisma.accountReconciliation.findMany({ where: { clientId: g.clientId, year: g.year, month: g.month, status: "APPROVED" }, select: { balanceSource: true, bookkeepingAccount: { select: { institution: true, nickname: true, last4: true } } } });
+    const byRecords = recs.filter((r) => r.balanceSource === "BANK_RECORDS").map((r) => `${r.bookkeepingAccount.nickname || r.bookkeepingAccount.institution}${r.bookkeepingAccount.last4 ? ` ••${r.bookkeepingAccount.last4}` : ""}`);
+    out.push({ ...g, basis: byRecords.length ? `Reconciled to bank records (no statement) for ${byRecords.join(", ")}; ${recs.length - byRecords.length ? "the other accounts to their statements" : "no statement was available"}.` : "Reconciled to the bank's statements." });
+  }
+  return out.sort((a, b) => a.client.localeCompare(b.client) || a.year - b.year || a.month - b.month);
 }
 
 /**

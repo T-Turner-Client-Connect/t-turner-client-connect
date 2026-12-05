@@ -21,9 +21,9 @@ import { readDocumentBytes } from "./documents";
  * the automatic check.
  */
 
-const STATEMENT_TYPES = ["BANK_STATEMENT", "CARD_STATEMENT"];
+const STATEMENT_TYPES = ["BANK_STATEMENT", "CARD_STATEMENT", "BANK_ACTIVITY_EXPORT"];
 const DECIDED = "Decided by Tabitha";
-const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\b(llc|inc|co|corp|corporation|company|the|pllc|ltd|bank|na|n a|of|and)\b/g, " ").replace(/\s+/g, " ").trim();
+export const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\b(llc|inc|co|corp|corporation|company|the|pllc|ltd|bank|na|n a|of|and)\b/g, " ").replace(/\s+/g, " ").trim();
 
 export const OWNERSHIP_LABEL: Record<string, string> = { VERIFIED: "Verified from its statement", IN_QUESTION: "Ownership in question", NOT_CHECKED: "Not verified yet" };
 
@@ -36,7 +36,7 @@ export async function assertOwnershipResolved(ledgerAccountId: string | null | u
   if (a?.ownershipStatus === "IN_QUESTION") throw new ValidationError(`Whose account ${labelOf(a)} is, is in question${a.ownershipNote ? `: ${a.ownershipNote}` : ""}. Its activity isn't posted, imported or reconciled until that is resolved.`);
 }
 
-async function namesOf(clientId: string) {
+export async function namesOf(clientId: string) {
   const c = await prisma.client.findUniqueOrThrow({ where: { id: clientId }, select: { clientType: true, displayName: true, businessName: true, firstName: true, lastName: true, bookkeepingProfile: { select: { legalName: true, dba: true } } } });
   const business = c.clientType === "BUSINESS" || !!c.businessName;
   const own = business
@@ -64,6 +64,7 @@ export async function verifyAccount(actor: Actor | null, accountId: string) {
   let status = "NOT_CHECKED";
   let note = "No readable statement for this account is on file yet.";
   const problems: string[] = [];
+  let exportNamed: string | null = null;
   for (const d of docs) {
     const bytes = d.file ? await readDocumentBytes(d.file).catch(() => null) : null;
     const lines = bytes && /pdf/i.test(d.file?.mimeType ?? "") ? await pdfLines(bytes).then((l) => l?.slice(0, 200) ?? null).catch(() => null) : null;
@@ -75,17 +76,42 @@ export async function verifyAccount(actor: Actor | null, accountId: string) {
     const numberOk = !a.last4 || numbers.has(a.last4) || endingMatches(a.last4, accountDigitsIn(lines));
     const ownOk = names.own.some((n) => flat.includes(` ${n} `));
     const personOnly = !ownOk && names.business && names.owners.some((n) => flat.includes(` ${n} `));
+    // An export filed under this account (by its number, or by its transactions matching the feed) that prints the business's name.
+    if (d.docType === "BANK_ACTIVITY_EXPORT" && (numberOk || !numbers.size) && ownOk && a.last4 && !exportNamed) exportNamed = d.title;
     if (bankOk && numberOk && ownOk && a.last4) { status = "VERIFIED"; note = `“${d.title}” prints ${a.institution}, ••${a.last4} and the business's name.`; break; }
+    // An export only contradicts the registration by what it shows (another bank, another account
+    // number, a person's name); one that simply doesn't print a detail contradicts nothing.
+    if (d.docType === "BANK_ACTIVITY_EXPORT") {
+      if (!bankOk && printedBank) problems.push(`Registered as ${a.institution}, but “${d.title}” is from ${printedBank}.`);
+      else if (!numberOk && numbers.size) problems.push(`“${d.title}” shows ${[...numbers].slice(0, 3).map((n) => `••${n}`).join(", ")}, not ••${a.last4}.`);
+      else if (personOnly) problems.push(`“${d.title}” is in a person's name, not the business's: it may be a personal account.`);
+      continue;
+    }
     if (!bankOk && printedBank) problems.push(`Registered as ${a.institution}, but “${d.title}” is from ${printedBank}.`);
     else if (!numberOk) problems.push(`“${d.title}” doesn't show ••${a.last4}${numbers.size ? ` (it shows ${[...numbers].slice(0, 3).map((n) => `••${n}`).join(", ")})` : ""}.`);
     else if (personOnly) problems.push(`“${d.title}” is in a person's name, not the business's: it may be a personal account.`);
     else if (!ownOk) problems.push(`“${d.title}” doesn't show this client's name.`);
   }
   if (status !== "VERIFIED" && problems.length) { status = "IN_QUESTION"; note = problems.slice(0, 3).join(" "); }
+  // No statement on file (the bank may not supply one): the bank records. The client-authorized
+  // Plaid connection to this bank returns this account and feeds its GL, and something from the
+  // bank (its export, its own name for the account) or Tabitha's banking list ties it to the
+  // business. Every check must hold; the note says it was verified from bank records.
+  let viaBankRecords = false;
+  if (status === "NOT_CHECKED" && a.last4) {
+    const { bankRecordsOwnership } = await import("./bank-records");
+    const br = await bankRecordsOwnership(a, { names, listed, exportsPrintName: exportNamed }).catch(() => null);
+    if (br?.ok) {
+      status = "VERIFIED";
+      viaBankRecords = true;
+      note = `Verified from bank records (no statement on file): ${br.summary}`;
+    } else if (br?.feed) note = `No statement on file. Bank records: ${br.checks.filter((c) => !c.ok).map((c) => c.text).join(" ")}`;
+  }
   // Tabitha's banking list never verifies an account by itself: only a statement showing the business,
   // the bank and the ending does. It is noted, so what still needs a statement is plain to see; an
   // account it doesn't list is flagged in the note without blocking anything.
-  if (status === "NOT_CHECKED" && listed) note = "Matches the banking list; waiting for a statement on file to confirm it is the business's.";
+  if (viaBankRecords) { /* the note lists what was checked */ }
+  else if (status === "NOT_CHECKED" && listed && !note.startsWith("No statement on file. Bank records")) note = "Matches the banking list; waiting for a statement on file to confirm it is the business's.";
   else if (status === "VERIFIED" && ref.length && !listed) note = `${note} Not on the banking list yet.`;
   else if (status === "NOT_CHECKED" && ref.length && !listed) note = "Not on the banking list for this client, and no statement on file shows it yet.";
   const changed = status !== a.ownershipStatus || note !== a.ownershipNote;

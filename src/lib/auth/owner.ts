@@ -94,6 +94,9 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     { href: "/owner/coetha-review", label: "Coetha Accounting Review", show: access.isOwner || c("coetha", "view") },
     { href: "/owner/automation", label: "Coetha & bank feeds", show: access.isOwner },
     { href: "/owner/bank-diagnostics", label: "Bank diagnostics", show: access.isOwner },
+    // Bank records: for banks that supply no statement, the evidence for each account's December 31
+    // balance and Tabitha's one-time approval of the opening balance. Owner only.
+    { href: "/owner/bank-records", label: "Bank records & opening", show: access.isOwner },
     // Office Files: Tabitha's private records across clients (Bookkeeping Clients Status). Owner only, not grantable.
     { href: "/owner/office-files", label: "Office Files", show: access.isOwner },
     // Account verification: every client's actual bank and card accounts, proved from their statements. Owner only.

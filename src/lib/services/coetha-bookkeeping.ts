@@ -168,27 +168,38 @@ export async function reconcileAccounts(actor: Actor, clientId: string, input: {
         }
       } catch (err) { statement = err instanceof Error ? err.message : "The statement couldn't be read."; }
     }
+    // No statement (the bank may not supply one): a month-end balance the bank itself reported
+    // (its transaction export's running balance, or Plaid's daily balance) stands in for it, marked
+    // as bank records. Nothing is set when the bank reported nothing for that month-end.
+    let bankRecords: string | null = null;
+    if (!doc) {
+      const { prepareFromBankRecords } = await import("./bank-records");
+      const br = await prepareFromBankRecords(actor, clientId, a.id, year, month).catch(() => null);
+      if (br?.detail) { bankRecords = br.detail; statement = `No statement on file; bank records: ${br.detail}.`; }
+      else if (br?.reason) statement = br.reason;
+    }
     let rec = await prepareReconciliation(clientId, a.id, year, month, { preparedById: actor.id, statementDocumentId: doc?.id ?? null });
     if (!rec) continue;
     let completed: string | null = null;
     // Under Tabitha's standing authorization Coetha completes a reconciliation ONLY when the balances
     // come from the bank's own statement on file, read to the cent, AND the books agree with it
     // (every row reviewed, difference zero, nothing flagged). A cash proof alone never counts.
-    if (rec.status === "READY" && verified && rec.statementDocumentId === doc?.id) {
+    const byBankRecords = !!bankRecords && !doc && rec.balanceSource === "BANK_RECORDS" && a.ownershipStatus === "VERIFIED";
+    if (rec.status === "READY" && ((verified && rec.statementDocumentId === doc?.id) || byBankRecords)) {
       const { coethaAutoPostOn } = await import("./owner-switches");
       const { ownerActor } = await import("./coetha-decisions");
       const owner = (await coethaAutoPostOn()) ? await ownerActor() : null;
       if (owner) {
         try {
           rec = await approveReconciliation(owner, clientId, rec.id);
-          completed = "Reconciled: the statement on file and the books agree to the cent.";
-          await audit(prisma, { actorId: owner.id, action: "coetha.reconciliation_completed", entityType: "AccountReconciliation", entityId: rec.id, clientId, details: { account: label, month: input.month, statementDocumentId: doc?.id ?? null, endingCents: rec.endingBalanceCents, requestedById: actor.id } });
+          completed = byBankRecords ? `Reconciled to bank records (no statement): the books agree to the cent with the balance the bank reported (${bankRecords}).` : "Reconciled: the statement on file and the books agree to the cent.";
+          await audit(prisma, { actorId: owner.id, action: "coetha.reconciliation_completed", entityType: "AccountReconciliation", entityId: rec.id, clientId, details: { account: label, month: input.month, statementDocumentId: doc?.id ?? null, endingCents: rec.endingBalanceCents, requestedById: actor.id, basis: byBankRecords ? "BANK_RECORDS" : "STATEMENT", ...(byBankRecords ? { bankRecords } : {}) } });
         } catch (err) { completed = `Not marked reconciled: ${err instanceof Error ? err.message : "the books don't agree with the statement yet"}`; }
-      } else completed = "Balanced against the statement, but the standing authorization is off (Owner's Office → Automation), so it waits for Tabitha's approval.";
+      } else completed = "Balanced against the bank's balance, but the standing authorization is off (Owner's Office → Automation), so it waits for Tabitha's approval.";
     }
     out.push({ account: label, statement, statementPassedOver: skipped, statementVerified: verified, completed, status: rec.status, beginning: rec.beginningBalanceCents != null ? usd(rec.beginningBalanceCents) : null, ending: rec.endingBalanceCents != null ? usd(rec.endingBalanceCents) : null, difference: rec.differenceCents != null ? usd(rec.differenceCents) : null, unmatched: rec.unmatchedCount, exceptions: rec.exceptions });
   }
-  return { month: input.month, accounts: out, note: "Differences are reported as they are; nothing was forced to balance. An account is marked reconciled only when its statement on file, read to the cent, agrees with the books." };
+  return { month: input.month, accounts: out, note: "Differences are reported as they are; nothing was forced to balance. An account is marked reconciled only when the books agree to the cent with its statement on file (read to the cent) or, with no statement, with a month-end balance the bank itself reported (labelled bank records)." };
 }
 
 export const DUPLICATES_TOOL = {
