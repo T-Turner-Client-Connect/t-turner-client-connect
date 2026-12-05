@@ -452,3 +452,55 @@ export async function prepareFromBankRecords(actor: Actor, clientId: string, reg
   const rec = await prepareReconciliation(clientId, a.id, year, month, { preparedById: actor.id });
   return { rec, detail: ending.detail, reason: null };
 }
+
+// --- Coetha's view: three separate questions, each with its own evidence ----------------------------
+
+export const BANK_RECORDS_TOOL = {
+  name: "bank_records_status",
+  description: "For each of this client's bank and card accounts, today's evidence from bank records, as three SEPARATE questions that never block each other: (1) ownership: verified or not, and each check met or missing (a statement is NOT required: the client-authorized Plaid connection plus a document or the banking list tying the account to the business verifies it); (2) the opening balance: the December 31 figure, whether a bank-printed figure independently confirms it, and whether an opening entry already exists in the journal; (3) monthly reconciliation evidence: for each month of this year, what the books actually hold (posted vs waiting) and whether a bank-reported month-end balance exists. Also: the latest bank-reported balance WITH ITS DATE, and whether the bank account's transactions are duplicated under two GL accounts or only registered twice. Re-checks ownership first. Use these figures, never figures from earlier messages.",
+  input_schema: { type: "object" as const, properties: {} },
+};
+
+export async function runBankRecordsTool(clientId: string) {
+  const year = priorYear();
+  const { verifyAccount } = await import("./account-ownership");
+  const accts = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null }, orderBy: { createdAt: "asc" } });
+  const glName = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true } })).map((g) => [g.id, `${g.code} ${g.name}`]));
+  const out = [];
+  for (const a of accts) {
+    const v = await verifyAccount(null, a.id).catch(() => null);
+    const e = await bankRecordsEvidence(clientId, a.id, year);
+    // The same bank account under two GL accounts: duplicate RECORDS (one Plaid transaction stored twice) vs duplicate REGISTRATIONS (two registry/GL entries, one set of rows).
+    const f = await feedFor(a);
+    let gl: Record<string, unknown> | null = null;
+    if (a.last4) {
+      const feeds = await prisma.bankConnectionAccount.findMany({ where: { mask: a.last4, connection: { clientId, status: { not: "DISCONNECTED" } } }, select: { providerAccountId: true } });
+      const pids = feeds.map((x) => x.providerAccountId);
+      const byGl = pids.length ? await prisma.bankTransaction.groupBy({ by: ["accountId", "status"], where: { clientId, providerAccountId: { in: pids } }, _count: true }) : [];
+      const twins = pids.length ? await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*)::bigint AS n FROM (SELECT "providerId" FROM "BankTransaction" WHERE "clientId" = ${clientId} AND "providerAccountId" = ANY(${pids}) AND "providerId" IS NOT NULL AND "status" <> 'EXCLUDED' GROUP BY "providerId" HAVING count(DISTINCT "accountId") > 1) d` : [{ n: BigInt(0) }];
+      const regs = await prisma.bookkeepingAccount.findMany({ where: { clientId, last4: a.last4 }, select: { id: true, active: true, ledgerAccountId: true } });
+      const glIds = [...new Set([...byGl.map((g) => g.accountId), ...regs.map((r) => r.ledgerAccountId).filter((x): x is string => !!x)])];
+      gl = {
+        feedStoresUnder: f?.ledgerAccountId ? glName.get(f.ledgerAccountId) : null,
+        perGl: await Promise.all(glIds.map(async (id) => ({ gl: glName.get(id) ?? id, rowsByStatus: Object.fromEntries(byGl.filter((g) => g.accountId === id).map((g) => [g.status, g._count])), journalLines: await prisma.journalLine.count({ where: { accountId: id, entry: { clientId } } }), registryAccounts: regs.filter((r) => r.ledgerAccountId === id).map((r) => (r.active ? "active" : "inactive")) }))),
+        sameTransactionUnderTwoGls: Number(twins[0]?.n ?? 0),
+        verdict: Number(twins[0]?.n ?? 0) ? "Duplicate transaction RECORDS: the same Plaid transactions are stored under more than one GL (not posted twice unless journal lines show it). Coetha's GL alignment sets aside only exact, unposted copies; nothing is deleted." : glIds.length > 1 ? "Duplicate REGISTRATION only: more than one GL/registry entry for this account, but each transaction is stored once. Neither GL is deactivated or deleted automatically." : "One GL; no duplicates.",
+      };
+    }
+    out.push({
+      account: e.account.label,
+      ownership: { status: v?.status ?? e.ownership.status, note: v?.note ?? e.ownership.note, checks: v?.bankChecks ?? null, missing: (v?.bankChecks ?? []).filter((c) => !c.ok).map((c) => c.text) },
+      latestBankBalance: e.bank ? { amount: usd(e.bank.cents), asOf: e.bank.asOf, source: "Plaid (bank-reported)" } : null,
+      openingBalance: {
+        december31: e.yearEnd.proposal ? usd(e.yearEnd.proposal.cents) : null, from: e.yearEnd.proposal?.source ?? null, basis: e.yearEnd.basis,
+        independentlyConfirmed: e.yearEnd.basis === "CONFIRMED", printedFigures: e.yearEnd.printed.map((p) => ({ source: p.source, amount: usd(p.cents), agrees: p.agrees })),
+        openingEntryInJournal: e.opening.posted ? { date: e.opening.date, thisAccount: e.opening.thisAccountCents != null ? usd(e.opening.thisAccountCents) : null } : null,
+        approval: e.opening.posted ? "Already posted." : "Waits for Tabitha's one-time Approve on Owner's Office → Bank records & opening. It does NOT block posting this year's transactions.",
+      },
+      months: e.months.map((m) => ({ month: m.month, posting: m.posting.text, reconciled: m.basis ?? null, bankReportedMonthEnd: m.bankReported ? usd(m.bankReported.cents) : null, reconciliationEvidence: m.basis ? "done" : m.bankReported ? "available" : "missing (doesn't block posting)" })),
+      glDuplicates: gl,
+      stillNecessary: e.remaining,
+    });
+  }
+  return { asOf: centralDay(new Date()), accounts: out, rule: "Three separate problems: missing ownership evidence blocks only automatic posting for that account; an unconfirmed opening balance blocks only the opening entry; missing month-end evidence blocks only marking that month reconciled. Everything else that is supported is done." };
+}

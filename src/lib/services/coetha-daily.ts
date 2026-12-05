@@ -11,10 +11,10 @@ import { officeBookClientIds } from "./ledger";
  *   1. posts her own high-confidence category proposals (the same Approve & Post path, so closed and
  *      finalized months, accounts in question and every other check still apply), only for rows of
  *      accounts whose ownership is VERIFIED (a statement shows the bank, the ending and the business);
- *      possible duplicates and flagged rows are never posted. There is no dollar limit: Tabitha's
+ *      possible duplicates, flagged rows and rows Tabitha holds are never posted. There is no dollar limit: Tabitha's
  *      operating policy is exceptions-based. A row is held for her only when it is an exception
  *      (see postingException): a duplicate, or payroll while the business's tax classification
- *      isn't set. Rows Coetha can't classify with confidence stay proposals for Tabitha. No dollar
+ *      isn't set or the month's payroll report isn't on file. Rows Coetha can't classify with confidence stay proposals for Tabitha. No dollar
  *      thresholds or other approval steps may be added without Tabitha's authorization;
  *   2. reconciles each ended month of the year that isn't reconciled yet: a month is completed only
  *      when the books agree to the cent with the bank's statement on file (read to the cent) or, for a
@@ -38,7 +38,7 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; payrollReport?: (ym: string) => Promise<boolean> }): Promise<PostingException | null> {
   const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
@@ -49,6 +49,11 @@ export async function postingException(clientId: string, row: Row, target: Targe
   if (PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) {
     checked.push(ctx.classified ? "The business's tax classification is set." : "The business's tax classification (entity type) isn't set.");
     if (!ctx.classified) return { reason: "Payroll: the business's tax classification isn't set, so the owner's pay can't be recorded as wages or a draw yet.", checked };
+    // The actual payroll report (ADP register/journal) for the month must be on file to verify what the withdrawal paid.
+    const ym = row.date.toISOString().slice(0, 7);
+    const report = ctx.payrollReport ? await ctx.payrollReport(ym) : true;
+    checked.push(report ? `A payroll report for ${ym} is on file.` : `No payroll report for ${ym} is on file.`);
+    if (!report) return { reason: `Payroll: no payroll report (ADP register or journal) for ${ym} is on file to verify the wages, taxes and owner compensation in this withdrawal.`, checked };
   }
   return null;
 }
@@ -103,6 +108,16 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const t of copies) twins.set(t.providerId!, (twins.get(t.providerId!) ?? new Set()).add(t.accountId));
       const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });
       const classified = !!profile?.taxClassification && profile.taxClassification !== "OTHER_REVIEW";
+      const reports = new Map<string, boolean>();
+      const payrollReport = async (ym: string) => {
+        if (!reports.has(ym)) {
+          const from = new Date(`${ym}-01T00:00:00Z`), to = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 0));
+          const [y, m] = ym.split("-").map(Number);
+          const n = await prisma.document.count({ where: { clientId, deletedAt: null, docType: "PAYROLL_REPORT", OR: [{ year: y, month: m }, { periodStart: { lte: to }, periodEnd: { gte: from } }] } });
+          reports.set(ym, n > 0);
+        }
+        return reports.get(ym)!;
+      };
       const full = await prisma.coethaProposal.findMany({ where: { id: { in: props.map((p) => p.id) } }, select: { id: true, payload: true } });
       const targetId = new Map(full.map((p) => [p.id, (p.payload as { accountId?: string }).accountId ?? null]));
       const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
@@ -111,7 +126,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of props) {
         const r = byRow.get(p.bankTransactionId!);
         if (!r) continue;
-        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified });
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, payrollReport });
         if (!ex) { ok.add(r.id); continue; }
         const kind = ex.reason.split(":")[0];
         held[kind] = (held[kind] ?? 0) + 1;

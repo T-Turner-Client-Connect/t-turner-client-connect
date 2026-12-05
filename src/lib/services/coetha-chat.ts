@@ -205,6 +205,8 @@ export async function chatTools(actor: Actor, clientId: string, records: unknown
   const { DUPLICATES_TOOL, RECONCILE_TOOL, REVERSE_TOOL, PRIOR_MONTHS_TOOL, CORRECT_ACCOUNTS_TOOL, IMPORT_STATEMENT_TOOL, MOVE_DOCUMENT_TOOL, runBookkeepingTool } = await import("./coetha-bookkeeping");
   const { VERIFY_ACCOUNTS_TOOL } = await import("./account-ownership");
   const { COMPLIANCE_TOOL } = await import("./state-compliance");
+  const { BANK_RECORDS_TOOL, runBankRecordsTool } = await import("./bank-records");
+  const { HOLD_ROWS_TOOL, runHoldRowsTool } = await import("./coetha-decisions");
   const bookkeeping = new Set([DUPLICATES_TOOL.name, RECONCILE_TOOL.name, MOVE_DOCUMENT_TOOL.name, COMPLIANCE_TOOL.name, ...(owner ? [REVERSE_TOOL.name, PRIOR_MONTHS_TOOL.name, CORRECT_ACCOUNTS_TOOL.name, IMPORT_STATEMENT_TOOL.name, VERIFY_ACCOUNTS_TOOL.name] : [])]);
   // Documents already on file (a stored bank statement): read in the background, answered in this chat.
   const { FIND_FILES_TOOL, findFilesOnFile, READ_FILES_TOOL, runReadFilesTool } = await import("./coetha-reading");
@@ -216,9 +218,11 @@ export async function chatTools(actor: Actor, clientId: string, records: unknown
     }
   };
   return {
-    defs: owner ? [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, REVERSE_TOOL, PRIOR_MONTHS_TOOL, CORRECT_ACCOUNTS_TOOL, IMPORT_STATEMENT_TOOL, MOVE_DOCUMENT_TOOL, VERIFY_ACCOUNTS_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, PREPARE_TOOL, APPROVE_TOOL, ...MEMORY_TOOLS, ASK_CLIENT_TOOL] : [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, MOVE_DOCUMENT_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL],
+    defs: owner ? [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, REVERSE_TOOL, PRIOR_MONTHS_TOOL, CORRECT_ACCOUNTS_TOOL, IMPORT_STATEMENT_TOOL, MOVE_DOCUMENT_TOOL, VERIFY_ACCOUNTS_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, PREPARE_TOOL, APPROVE_TOOL, ...MEMORY_TOOLS, ASK_CLIENT_TOOL, BANK_RECORDS_TOOL, HOLD_ROWS_TOOL] : [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, MOVE_DOCUMENT_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, BANK_RECORDS_TOOL],
     run: (name: string, input: unknown) =>
-      owner && name === PREPARE_TOOL.name ? runPrepareTool(actor, clientId, input, currentQuestion)
+      name === BANK_RECORDS_TOOL.name ? runBankRecordsTool(clientId).catch((e) => ({ problem: e instanceof Error ? e.message.slice(0, 200) : "Bank records couldn't be read." }))
+      : owner && name === HOLD_ROWS_TOOL.name ? runHoldRowsTool(actor, clientId, input)
+      : owner && name === PREPARE_TOOL.name ? runPrepareTool(actor, clientId, input, currentQuestion)
         : owner && name === APPROVE_TOOL.name ? runApproveTool(actor, clientId, input, currentQuestion)
         : owner && memoryNames.has(name) ? runMemoryTool(actor, clientId, name, input)
           : asks && name === ASK_CLIENT_TOOL.name ? runAskClientTool(actor, clientId, input)

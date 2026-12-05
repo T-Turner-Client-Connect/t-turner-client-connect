@@ -592,3 +592,41 @@ export async function runApproveTool(actor: Actor, clientId: string, input: unkn
   }
 }
 
+
+/**
+ * Tabitha's hold on specific bank rows ("keep W849 and W893 as exceptions"). W-numbers are positions
+ * in the waiting list and shift as rows post, so the hold is put on the rows themselves (flag HELD
+ * with her reason): nothing posts them, automatically or otherwise, until she releases them.
+ */
+export const HOLD_ROWS_TOOL = {
+  name: "hold_bank_rows",
+  description: "Tabitha only. Put specific waiting bank rows on hold as exceptions (or release them), by their W-reference in the CURRENT waiting list. The hold is stored on the row itself, so it survives renumbering: held rows are never posted (by you, the daily run, or anyone) until released. Returns each row's date, amount and description so you can confirm to Tabitha exactly which transactions were held.",
+  input_schema: { type: "object" as const, properties: { refs: { type: "array", items: { type: "string" }, description: "W-references, e.g. [\"W849\",\"W893\"]" }, reason: { type: "string" }, release: { type: "boolean", description: "true: release the hold" } }, required: ["refs"] },
+};
+
+export async function runHoldRowsTool(actor: Actor, clientId: string, input: unknown) {
+  if (!(await isPrimaryOwner(actor.id))) return { error: "Only Tabitha holds or releases rows." };
+  const i = (input && typeof input === "object" ? input : {}) as { refs?: unknown; reason?: unknown; release?: unknown };
+  const refs = Array.isArray(i.refs) ? i.refs.map((r) => String(r).trim().toUpperCase()).filter((r) => /^W\d+$/.test(r)).slice(0, 100) : [];
+  if (!refs.length) return { error: "Give the W-references to hold." };
+  const release = i.release === true;
+  const reason = clip(i.reason, 300) || "Held by Tabitha as an exception until identified.";
+  const map = await waitingRefs(clientId);
+  const out = [];
+  for (const ref of refs) {
+    // Already held rows stay in the waiting list, so a ref still resolves; a released hold looks it up the same way.
+    const id = map.get(ref);
+    if (!id) { out.push({ ref, done: false, why: "No waiting row has that reference now." }); continue; }
+    const t = await prisma.bankTransaction.findUniqueOrThrow({ where: { id }, select: { id: true, date: true, amountCents: true, description: true, flag: true } });
+    if (release) {
+      if (t.flag !== "HELD") { out.push({ ref, done: false, why: "That row isn't held." }); continue; }
+      await prisma.bankTransaction.update({ where: { id }, data: { flag: null, flagNote: null } });
+    } else {
+      if (t.flag && t.flag !== "HELD") { out.push({ ref, done: false, why: `Already flagged ${t.flag}; it isn't posted automatically either.` }); continue; }
+      await prisma.bankTransaction.update({ where: { id }, data: { flag: "HELD", flagNote: `${reason} (${ymdOf(new Date())})`.slice(0, 500) } });
+    }
+    await audit(prisma, { actorId: actor.id, action: release ? "coetha.row_hold_released" : "coetha.row_held", entityType: "BankTransaction", entityId: id, clientId, details: { ref, reason: release ? null : reason, date: ymdOf(t.date), amountCents: t.amountCents } });
+    out.push({ ref, done: true, date: ymdOf(t.date), amount: usd(t.amountCents), description: t.description.slice(0, 80) });
+  }
+  return { held: !release, rows: out };
+}

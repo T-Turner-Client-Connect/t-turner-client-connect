@@ -134,7 +134,7 @@ export async function postYearEndOpening(actor: Actor, clientId: string, registr
   }
   const a = await prisma.bookkeepingAccount.findFirst({ where: { id: registryId, clientId } });
   if (!a?.ledgerAccountId) throw new ValidationError("That account isn't linked to a GL account.");
-  if (a.ownershipStatus !== "VERIFIED") throw new ValidationError("The account isn't verified from its statement yet, so its balance isn't used.");
+  if (a.ownershipStatus !== "VERIFIED") throw new ValidationError("The account isn't verified yet (from a statement or its bank records), so its balance isn't used.");
   const bal = await yearEndBalance(a.id, year);
   if (!bal) throw new ValidationError(`No December ${year} statement balance has been read for this account yet.`);
   const { postOpeningBalances } = await import("./ledger");
