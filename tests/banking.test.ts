@@ -285,13 +285,13 @@ describe("Coetha repairs a connection that lost its history (one client, no new 
     const conn = await completeBankLink(s.daria, s.vessel.id, { publicToken: "public-sandbox-5502", authorizedByName: "Mario Example", authorizationMethod: "CLIENT_PRESENT", institutionName: "Fictional Bank", confirmed: true });
     const history = [tx("h1", "acc-chk", 20, "2026-01-02", "Fictional Office Supply"), tx("h2", "acc-chk", -1500, "2026-06-15", "Fictional Client Payment"), tx("h3", "acc-chk", 75, "2026-11-30", "Fictional Utility")];
     pages = [{ added: history }];
+    // Onboarding links it at once (its ending matches exactly one registered account), so the first retrieval keeps the history.
     await syncConnection(conn.id, "WEBHOOK");
-    expect(await prisma.bankTransaction.count({ where: { clientId: s.vessel.id } })).toBe(0);
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(3);
 
-    // Hourly: Coetha links it (ending matches exactly one registered account), and the history comes again.
+    // Hourly: nothing left to link (the card and savings have no registered account: left alone), and the history isn't doubled.
     const mapped = await autoMapConnectionAccounts(null);
-    expect(mapped.find((m) => m.result.startsWith("linked"))).toBeTruthy();
-    expect(mapped.filter((m) => m.result.startsWith("linked"))).toHaveLength(1); // the card and savings have no registered account: left alone
+    expect(mapped.filter((m) => m.result.startsWith("linked"))).toHaveLength(0);
     pages = [{ added: history }];
     await runDailyBankRetrieval();
     expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(3);
