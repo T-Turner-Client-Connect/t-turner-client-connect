@@ -151,7 +151,8 @@ export async function consolidateBankAccount(actor: Actor, clientId: string, inp
       } catch (e) { problems.push(`The duplicate connection couldn't be disconnected (${e instanceof Error ? e.message.slice(0, 100) : "error"}); it no longer feeds the books.`); }
     }
   }
-  const keepReg = regs.find((r) => r.active && r.ledgerAccountId === auth) ?? regs.find((r) => r.active && r.ownershipStatus === "VERIFIED") ?? regs.find((r) => r.active) ?? null;
+  // The registry entry kept: one not in question first (a duplicate's mislabeled statement shouldn't put the account in question), then the one on the authoritative GL, then a verified one.
+  const keepReg = regs.find((r) => r.active && r.ownershipStatus !== "IN_QUESTION" && r.ledgerAccountId === auth) ?? regs.find((r) => r.active && r.ownershipStatus === "VERIFIED") ?? regs.find((r) => r.active && r.ownershipStatus !== "IN_QUESTION") ?? regs.find((r) => r.active && r.ledgerAccountId === auth) ?? regs.find((r) => r.active) ?? null;
   const retired: string[] = [];
   for (const r of regs.filter((x) => x.id !== keepReg?.id && (x.active || x.ledgerAccountId === auth))) {
     await prisma.bookkeepingAccount.update({ where: { id: r.id }, data: { active: false, ...(r.ledgerAccountId === auth ? { ledgerAccountId: null } : {}) } });
