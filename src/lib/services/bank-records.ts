@@ -484,6 +484,7 @@ export async function runBankRecordsTool(clientId: string) {
         feedStoresUnder: f?.ledgerAccountId ? glName.get(f.ledgerAccountId) : null,
         perGl: await Promise.all(glIds.map(async (id) => ({ gl: glName.get(id) ?? id, rowsByStatus: Object.fromEntries(byGl.filter((g) => g.accountId === id).map((g) => [g.status, g._count])), journalLines: await prisma.journalLine.count({ where: { accountId: id, entry: { clientId } } }), registryAccounts: regs.filter((r) => r.ledgerAccountId === id).map((r) => (r.active ? "active" : "inactive")) }))),
         sameTransactionUnderTwoGls: Number(twins[0]?.n ?? 0),
+        tabithaConfirmedOneAccount: (await prisma.auditLog.findFirst({ where: { clientId, action: "banking.single_account_confirmed", details: { path: ["last4"], equals: a.last4 } }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }))?.createdAt.toISOString().slice(0, 10) ?? null,
         verdict: Number(twins[0]?.n ?? 0) ? "Duplicate transaction RECORDS: the same Plaid transactions are stored under more than one GL (not posted twice unless journal lines show it). Coetha's GL alignment sets aside only exact, unposted copies; nothing is deleted." : glIds.length > 1 ? "Duplicate REGISTRATION only: more than one GL/registry entry for this account, but each transaction is stored once. Neither GL is deactivated or deleted automatically." : "One GL; no duplicates.",
       };
     }

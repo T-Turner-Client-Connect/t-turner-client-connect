@@ -62,6 +62,9 @@ export async function completeBankLink(actor: Actor, clientId: string, input: { 
   const { access_token, item_id } = await exchangePublicToken(input.publicToken);
   const { accounts } = await getAccounts(access_token);
   if (await prisma.bankConnection.count({ where: { itemId: item_id } })) throw new ValidationError("That bank login is already connected.");
+  // The same bank account(s) already connected: this sign-in RECONNECTS that connection; never a second one.
+  const again = await reconnectInPlace(actor, clientId, { itemId: item_id, accessToken: access_token, environment, institutionName: input.institutionName ?? null, accounts });
+  if (again) return again;
   const conn = await prisma.bankConnection.create({
     data: {
       clientId, itemId: item_id, accessTokenEnc: encryptSecret(access_token), environment, institutionName: input.institutionName?.trim().slice(0, 120) || null,
@@ -72,8 +75,67 @@ export async function completeBankLink(actor: Actor, clientId: string, input: { 
   });
   // Employee / authorized-user cards on one shared credit account are suggested as one liability.
   await applySharedCardDetection(conn.id);
+  // Onboarding: each new account that is already registered (same last 4 and type at this bank) feeds
+  // that account's GL at once, and its ownership is checked straight away.
+  await mapToRegisteredAccounts(actor, clientId, conn.id).catch(() => null);
   await audit(prisma, { actorId: actor.id, action: "banking.connected", entityType: "BankConnection", entityId: conn.id, clientId, details: { environment, institution: conn.institutionName, accounts: conn.accounts.length, authorizedByName: who, method: input.authorizationMethod, consentVersion: BANK_CONSENT_VERSION } });
   return conn;
+}
+
+async function mapToRegisteredAccounts(actor: Actor, clientId: string, connectionId: string) {
+  const { monitorConnectionAccount, registryTypeOf } = await import("./bank-accounts");
+  const conn = await prisma.bankConnection.findUniqueOrThrow({ where: { id: connectionId }, include: { accounts: true } });
+  for (const a of conn.accounts.filter((x) => x.mask && !x.ledgerAccountId)) {
+    const regs = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, last4: a.mask, accountType: registryTypeOf(a) }, select: { id: true, institution: true, ownershipStatus: true } }))
+      .filter((r) => sameInstitution(r.institution, conn.institutionName));
+    if (regs.length !== 1 || regs[0].ownershipStatus === "IN_QUESTION") continue;
+    await monitorConnectionAccount(actor, clientId, a.id, regs[0].id).catch(() => null);
+  }
+  const { verifyAccount } = await import("./account-ownership");
+  for (const r of await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "NOT_CHECKED", last4: { not: null } }, select: { id: true } })) await verifyAccount(actor, r.id).catch(() => null);
+}
+
+/** The same bank, however its name was typed ("Premier Bank" / "Premier Bank of the South"); unknown names don't rule it out. */
+const sameInstitution = (a: string | null | undefined, b: string | null | undefined) => { const x = instKey(a), y = instKey(b); return !x || !y || x === y || x.includes(y) || y.includes(x); };
+const instKey = (s: string | null | undefined) => (s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(the|of|na|n a|bank|inc|co)\b/g, " ").replace(/\s+/g, " ").trim();
+
+/**
+ * An account can be connected only once. When a new sign-in returns accounts this client already has
+ * connected at the same bank (same last 4, type and subtype), it is a RECONNECT of that connection:
+ * the existing connection takes the new sign-in, keeps its record, GL accounts, balances and history,
+ * and its accounts take the bank's new account IDs (their stored rows too). Retrieval then links the
+ * history the bank sends again to the rows already stored, instead of adding copies. The superseded
+ * bank login is removed at Plaid. Returns the existing connection, or null when nothing matches.
+ */
+export async function reconnectInPlace(actor: Actor, clientId: string, input: { itemId: string; accessToken: string; environment: string; institutionName: string | null; accounts: PlaidAccount[] }) {
+  const existing = (await prisma.bankConnection.findMany({ where: { clientId, status: { not: "DISCONNECTED" }, environment: input.environment }, include: { accounts: true }, orderBy: { createdAt: "asc" } }))
+    .filter((c) => sameInstitution(c.institutionName, input.institutionName));
+  const same = (o: { mask: string | null; type: string; subtype: string | null }, a: PlaidAccount) => !!o.mask && o.mask === a.mask && o.type === a.type && (o.subtype ?? null) === (a.subtype ?? null);
+  const target = existing.find((c) => c.accounts.some((o) => input.accounts.some((a) => same(o, a))));
+  if (!target) return null;
+  const oldToken = target.accessTokenEnc ? decryptSecret(target.accessTokenEnc) : null;
+  const pairs: { from: string; to: string }[] = [];
+  await prisma.$transaction(async (tx) => {
+    const used = new Set<string>();
+    for (const a of input.accounts) {
+      const o = target.accounts.find((x) => same(x, a) && !used.has(x.id));
+      if (o) {
+        used.add(o.id);
+        if (o.providerAccountId !== a.account_id) {
+          await tx.bankConnectionAccount.update({ where: { id: o.id }, data: { providerAccountId: a.account_id, name: (a.official_name || a.name).slice(0, 120), ...balanceData(a) } });
+          await tx.bankTransaction.updateMany({ where: { clientId, providerAccountId: o.providerAccountId }, data: { providerAccountId: a.account_id } });
+          pairs.push({ from: o.providerAccountId, to: a.account_id });
+        }
+      } else {
+        await tx.bankConnectionAccount.create({ data: { connectionId: target.id, providerAccountId: a.account_id, name: (a.official_name || a.name).slice(0, 120), mask: a.mask ?? null, type: a.type, subtype: a.subtype ?? null, ...balanceData(a) } });
+      }
+    }
+    await tx.bankConnection.update({ where: { id: target.id }, data: { itemId: input.itemId, accessTokenEnc: encryptSecret(input.accessToken), status: "ACTIVE", errorCode: null, lastError: null, reauthRequiredAt: null, cursor: null, relinkedAt: new Date() } });
+  });
+  // The superseded bank login: removed at Plaid so it isn't a second live connection.
+  if (oldToken) await removeItem(oldToken, target.environment === "PRODUCTION" ? "PRODUCTION" : "SANDBOX").catch(() => undefined);
+  await audit(prisma, { actorId: actor.id, action: "banking.reconnected", entityType: "BankConnection", entityId: target.id, clientId, details: { via: "new sign-in", accountsMatched: pairs.length + target.accounts.filter((o) => input.accounts.some((a) => same(o, a) && a.account_id === o.providerAccountId)).length, newAccounts: input.accounts.filter((a) => !target.accounts.some((o) => same(o, a))).length, note: "Same bank account(s) already connected: reconnected the existing connection; no second connection was created." } });
+  return prisma.bankConnection.findUniqueOrThrow({ where: { id: target.id }, include: { accounts: true } });
 }
 
 /**
@@ -178,6 +240,13 @@ export async function mapBankAccount(actor: Actor, clientId: string, connectionA
     if (!la) throw new ValidationError("Choose one of this client's bank or credit card accounts.");
     const taken = feedsShared(ca) ? null : await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId, NOT: { id: ca.id }, OR: [{ sharedWithId: null }, { sharedStatus: "SEPARATE" }] } });
     if (taken) throw new ValidationError("That ledger account already receives another bank account's transactions.");
+    // One bank account, one GL: the same account (same last 4 and type) already feeding another GL
+    // through another connection is never mapped to a second GL.
+    if (ca.mask) {
+      const twin = await prisma.bankConnectionAccount.findFirst({ where: { id: { not: ca.id }, mask: ca.mask, type: ca.type, subtype: ca.subtype, ledgerAccountId: { not: null, notIn: [ledgerAccountId] }, connection: { clientId, status: { not: "DISCONNECTED" } } } });
+      const gl = twin ? await prisma.ledgerAccount.findUnique({ where: { id: twin.ledgerAccountId! }, select: { code: true, name: true } }) : null;
+      if (twin) throw new ValidationError(`The account ending ${ca.mask} already feeds ${gl ? `${gl.code} ${gl.name}` : "another GL account"}. One bank account is recorded under one GL only.`);
+    }
   }
   await prisma.bankConnectionAccount.update({ where: { id: ca.id }, data: { ledgerAccountId } });
   await audit(prisma, { actorId: actor.id, action: "banking.account_mapped", entityType: "BankConnectionAccount", entityId: ca.id, clientId, details: { ledgerAccountId } });
@@ -272,6 +341,14 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
         if (sharedLedgers.has(accountId)) {
           const twins = await tx.bankTransaction.findMany({ where: { accountId, source: "PLAID", date: toDate(t.date), amountCents: row.amountCents, NOT: { providerAccountId: t.account_id } }, select: { description: true } });
           if (twins.some((x) => normDesc(x.description) === normDesc(row.description))) { r.matched++; continue; }
+        }
+        // After a reconnect with a new sign-in the bank sends the history again under new IDs: the row
+        // already stored (same date, amount and description, stored before the reconnect and not yet
+        // linked to a new ID) is linked to the new ID instead of being added again.
+        if (conn.relinkedAt) {
+          const earlier = await tx.bankTransaction.findMany({ where: { accountId, source: "PLAID", providerAccountId: t.account_id, date: toDate(t.date), amountCents: row.amountCents, createdAt: { lt: conn.relinkedAt } }, select: { id: true, description: true, providerId: true, fingerprint: true } });
+          const same = earlier.find((x) => x.fingerprint === `plaid:${x.providerId}` && normDesc(x.description) === normDesc(row.description));
+          if (same) { await tx.bankTransaction.update({ where: { id: same.id }, data: { providerId: t.transaction_id } }); r.matched++; continue; }
         }
         const m = await crossSourceMatch(tx, accountId, row, "PLAID");
         if (m.match) {

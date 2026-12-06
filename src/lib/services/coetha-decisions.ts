@@ -662,11 +662,17 @@ export async function runCompareRowsTool(actor: Actor, clientId: string, input: 
     const a = byId.get(map.get(p.ref) ?? ""), b = byId.get(map.get(p.of) ?? "");
     if (!a || !b) { out.push({ ref: p.ref, of: p.of, verdict: "NOT_FOUND", why: `${!a ? p.ref : p.of} isn't in the current waiting list.` }); continue; }
     const sameDetails = a.date.getTime() === b.date.getTime() && a.amountCents === b.amountCents && a.description.trim() === b.description.trim();
+    // The same bank account connected twice: Plaid gives the second connection new IDs for the same transactions.
+    const relinked = sameDetails && !!a.providerId && !!b.providerId && a.providerId !== b.providerId && !!a.providerAccountId && !!b.providerAccountId && a.providerAccountId !== b.providerAccountId && await (async () => {
+      const fs = await prisma.bankConnectionAccount.findMany({ where: { providerAccountId: { in: [a.providerAccountId!, b.providerAccountId!] }, connection: { clientId } }, select: { mask: true, type: true, connectionId: true } });
+      return fs.length === 2 && !!fs[0].mask && fs[0].mask === fs[1].mask && fs[0].type === fs[1].type && fs[0].connectionId !== fs[1].connectionId;
+    })();
     const verdict = !a.providerId || !b.providerId ? (sameDetails ? "NO_BANK_ID" : "DIFFERENT")
       : a.providerId === b.providerId ? (sameDetails ? "EXACT_DUPLICATE" : "SAME_ID_DETAILS_DIFFER")
+      : relinked ? "EXACT_DUPLICATE"
       : sameDetails ? "SAME_DETAILS_DIFFERENT_ID" : "DIFFERENT";
     const why = {
-      EXACT_DUPLICATE: `Same permanent bank transaction ID, date, amount and description: ${p.ref} is a second copy of ${p.of}${a.accountId === b.accountId ? "" : ` stored under ${a.account.code} as well as ${b.account.code}`}.`,
+      EXACT_DUPLICATE: `${relinked ? "Same date, amount and description from the SAME bank account connected twice (the second connection got new IDs)" : "Same permanent bank transaction ID, date, amount and description"}: ${p.ref} is a second copy of ${p.of}${a.accountId === b.accountId ? "" : ` stored under ${a.account.code} as well as ${b.account.code}`}.`,
       SAME_ID_DETAILS_DIFFER: "Same bank transaction ID, but the bank changed the details; not held automatically.",
       SAME_DETAILS_DIFFERENT_ID: "Different bank transaction IDs: the bank reports these as two transactions, so this is NOT confirmed as a duplicate.",
       NO_BANK_ID: "One row has no bank transaction ID (it came from a file), so it can't be confirmed by ID.",
@@ -676,7 +682,7 @@ export async function runCompareRowsTool(actor: Actor, clientId: string, input: 
     if (hold && verdict === "EXACT_DUPLICATE") {
       if (a.flag === "HELD") held = "already held";
       else {
-        const note = `Exact duplicate copy of ${ymdOf(b.date)} ${usd(b.amountCents)} under ${b.account.code} (same bank transaction ID ${maskId(b.providerId)}). Held by Tabitha; not deleted. (${ymdOf(new Date())})`;
+        const note = `Exact duplicate copy of ${ymdOf(b.date)} ${usd(b.amountCents)} under ${b.account.code} (${relinked ? "same bank account connected twice" : `same bank transaction ID ${maskId(b.providerId)}`}). Held by Tabitha; not deleted. (${ymdOf(new Date())})`;
         await prisma.bankTransaction.update({ where: { id: a.id }, data: { flag: "HELD", flagNote: note.slice(0, 500) } });
         await audit(prisma, { actorId: actor.id, action: "coetha.row_held", entityType: "BankTransaction", entityId: a.id, clientId, details: { ref: p.ref, duplicateOf: b.id, reason: "exact duplicate (same bank transaction ID)", previousFlag: a.flag, date: ymdOf(a.date), amountCents: a.amountCents } });
         held = true;
