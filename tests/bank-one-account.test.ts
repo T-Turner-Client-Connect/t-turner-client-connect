@@ -123,6 +123,17 @@ describe("an account already recorded under two GLs (connected twice before this
     return { ...w, gl2, c2, income, expense };
   }
 
+  it("the account entry kept is never the one put in question by a mislabeled statement; it takes the authoritative GL", async () => {
+    const w = await twice();
+    await prisma.bookkeepingAccount.update({ where: { id: w.chk.id }, data: { ownershipStatus: "IN_QUESTION", ownershipNote: "“Bank statement — CHECKING ••5502 — December 2025” doesn't show ••5502." } });
+    const r = await consolidateBankAccount(w.tabitha, w.biz.id, { last4: "5502" });
+    expect(r).toMatchObject({ registry: { kept: "Checking again ••5502" } });
+    const active = await prisma.bookkeepingAccount.findMany({ where: { clientId: w.biz.id, last4: "5502", active: true } });
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({ nickname: "Checking again", ledgerAccountId: w.gl });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: w.chk.id } })).active).toBe(false);
+  });
+
   it("Coetha's daily run never posts a transaction stored from both connections", async () => {
     const { postingException } = await import("@/lib/services/coetha-daily");
     const w = await twice();
