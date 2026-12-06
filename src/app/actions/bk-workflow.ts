@@ -252,3 +252,27 @@ export async function answerRequestYourselfAction(clientId: string, requestId: s
     return r.handed ? "Saved. Coetha is recording it now; nothing was sent to the client." : "Saved. Nothing was sent to the client; Coetha will use it the next time she works on this client.";
   });
 }
+
+/** Tabitha: two accounts in the list are the same bank account. Keeps one (with its history) and removes the duplicate; nothing is deleted. */
+export async function removeDuplicateAccountAction(clientId: string, last4: string, _prev: ActionState, _fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { consolidateBankAccount } = await import("@/lib/services/bank-consolidation");
+    const r = await consolidateBankAccount(actor, clientId, { last4 });
+    refresh(clientId);
+    revalidatePath(`/bookkeeping/${clientId}/books`);
+    revalidatePath(`/bookkeeping/${clientId}/banking`);
+    revalidatePath(`/bookkeeping/${clientId}/coetha/ask`);
+    if ("error" in r) throw new ValidationError(r.error ?? "The duplicate couldn't be removed.");
+    const parts = [
+      `Kept one account ••${last4} on ${r.authoritativeGl}.`,
+      r.registry.deactivated.length ? `Removed the duplicate: ${r.registry.deactivated.join(", ")}.` : "",
+      r.copiesSetAside ? `${r.copiesSetAside} duplicate transaction${r.copiesSetAside === 1 ? "" : "s"} set aside (kept in the history, not in the books).` : "",
+      r.postedTwiceReversed ? `${r.postedTwiceReversed} posted twice, reversed.` : "",
+      r.reclassEntries.length ? `${r.reclassEntries.length} month${r.reclassEntries.length === 1 ? "" : "s"} moved from the other GL.` : "",
+      r.duplicateConnectionsRemoved ? "The duplicate bank connection was removed." : "",
+      r.couldNotDo.length ? `Not done: ${r.couldNotDo.join(" ")}` : "",
+    ];
+    return parts.filter(Boolean).join(" ");
+  });
+}

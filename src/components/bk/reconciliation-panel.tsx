@@ -10,7 +10,7 @@ import { canApproveCoethaWork } from "@/lib/auth/permissions";
 import { usd } from "@/lib/services/ledger";
 import { workMonth } from "@/lib/services/bookkeeping-clients";
 import { MONTH_NAMES } from "@/lib/bk-uploads";
-import { approveReconciliationAction, postOpeningFromStatementAction, readAllStatementsAction, readStatementAction, runMonitorAction, statementBalancesAction } from "@/app/actions/bk-workflow";
+import { approveReconciliationAction, postOpeningFromStatementAction, readAllStatementsAction, readStatementAction, removeDuplicateAccountAction, runMonitorAction, statementBalancesAction } from "@/app/actions/bk-workflow";
 import { cashProof } from "@/lib/services/cash-proof";
 
 const STMT: Record<string, string> = { RECEIVED: "Statement received", REQUESTED: "Statement requested", MISSING: "Statement missing", NOT_NEEDED: "Not needed" };
@@ -38,6 +38,10 @@ export async function ReconciliationPanel({ user, clientId, month, pagePath }: {
   const proofs = await cashProof(user, clientId).catch(() => []);
   const months = Array.from({ length: 12 }, (_, i) => { const d = new Date(Date.UTC(wm.year, wm.month - 1 - i, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`; });
   const needsYou = owner && p.awaitingApproval > 0;
+  // Two accounts in the list with the same ending: offered to Tabitha as one account to keep.
+  const endings = new Map<string, number>();
+  for (const r of p.rows) if (r.account.last4) endings.set(r.account.last4, (endings.get(r.account.last4) ?? 0) + 1);
+  const dupEndings = new Set([...endings].filter(([, n]) => n > 1).map(([k]) => k));
 
   return (
     <section id="reconciliation" className={clsx(card, "scroll-mt-4 p-3 sm:p-4")} data-testid="reconciliation-page">
@@ -122,6 +126,16 @@ export async function ReconciliationPanel({ user, clientId, month, pagePath }: {
                 {/* Errors that block the month, apart from unusual-activity notices (worth a look, never an error). */}
                 {rec && rec.exceptions.some((e) => !e.startsWith("Unusual activity")) && <ul className="mt-2 space-y-0.5 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-900">{rec.exceptions.filter((e) => !e.startsWith("Unusual activity")).map((e, i) => <li key={i}>{e}</li>)}</ul>}
                 {rec && rec.exceptions.some((e) => e.startsWith("Unusual activity")) && <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900"><strong>For review, not an error:</strong> {rec.exceptions.filter((e) => e.startsWith("Unusual activity")).join(" ")}</p>}
+                {a.last4 && dupEndings.has(a.last4) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-900" data-testid="duplicate-account">
+                    <span>Another account in this list also ends in ••{a.last4}. If it is the same bank account, keep one.</span>
+                    {owner && (
+                      <ActionForm action={removeDuplicateAccountAction.bind(null, clientId, a.last4)} confirm={`Is ••${a.last4} ONE bank account? Client Connect keeps one account (the one with the posted history), removes the duplicate, sets aside its duplicate transactions and removes the extra bank connection. Nothing is deleted; every change is recorded.`}>
+                        <button type="submit" className={navyBtn} data-testid="remove-duplicate-account">Remove the duplicate ••{a.last4}</button>
+                      </ActionForm>
+                    )}
+                  </div>
+                )}
                 <div className="mt-2 flex flex-wrap items-end gap-2">
                   {manage && rec && rec.status !== "APPROVED" && rec.status !== "NOT_DUE" && (
                     <ActionForm action={statementBalancesAction.bind(null, clientId, a.id, y, m)} className="flex flex-wrap items-end gap-2" showSuccess={false}>
