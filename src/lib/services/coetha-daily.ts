@@ -1,4 +1,5 @@
 import "server-only";
+import { normDesc } from "./ledger";
 import { prisma } from "@/lib/prisma";
 import { audit } from "@/lib/audit";
 import { optedOutClientIds } from "./coetha-opt-out";
@@ -30,7 +31,7 @@ const PAYROLL_GL = /payroll|wage|salar|officer\s*comp|employer\s*tax|unemploymen
 /** A GL account for the owner's own wages (officer/owner/shareholder/member compensation). */
 const OWNER_WAGE_GL = /^(?=.*\b(officer|owner|shareholder|member|principal)s?\b)(?=.*(wage|salar|comp|payroll)).*/i;
 
-type Row = { id: string; date: Date; amountCents: number; description: string; providerId: string | null; accountId: string };
+type Row = { id: string; date: Date; amountCents: number; description: string; providerId: string | null; providerAccountId?: string | null; accountId: string };
 type Target = { id: string; code: string; name: string; type: string; subtype: string | null } | null;
 
 export type PostingException = { reason: string; checked: string[] };
@@ -40,11 +41,13 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean> }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean> }): Promise<PostingException | null> {
   const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
   if (copies > 1) return { reason: "Duplicate: the same bank transaction is stored under more than one GL account.", checked };
+  // The same bank account connected twice: the other connection stored this transaction too (new IDs).
+  if (ctx.connectedTwice && (await ctx.connectedTwice(row))) return { reason: "Duplicate: the same bank account is connected twice and this transaction is stored from both connections. Consolidate the account (one GL) first.", checked };
   if (!target) return { reason: "Uncertain classification: no GL account proposed.", checked };
   // Payroll: the owner's compensation is recorded by the business's tax classification (wages for an
   // S corporation, a draw otherwise), so payroll waits only while that classification isn't set.
@@ -109,7 +112,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       // the opening decision (posting them would start the books from zero, which is never assumed).
       const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
       const yearStart = new Date(`${now.toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4)}-01-01T00:00:00Z`);
-      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified }, ...(book?.openingDate ? {} : { date: { gte: yearStart } }) }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, accountId: true } });
+      const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified }, ...(book?.openingDate ? {} : { date: { gte: yearStart } }) }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, accountId: true } });
       const ids = rows.map((r) => r.providerId).filter((x): x is string => !!x);
       const copies = ids.length ? await prisma.bankTransaction.findMany({ where: { clientId, providerId: { in: ids }, status: { not: "EXCLUDED" } }, select: { providerId: true, accountId: true } }) : [];
       const twins = new Map<string, Set<string>>();
@@ -126,6 +129,18 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
         }
         return reports.get(ym)!;
       };
+      // Each bank account connected through more than one connection (same last 4 and type).
+      const feedAccts = await prisma.bankConnectionAccount.findMany({ where: { connection: { clientId }, mask: { not: null } }, select: { providerAccountId: true, mask: true, type: true, connectionId: true } });
+      const otherConnections = (pid: string | null) => {
+        const me = feedAccts.find((f) => f.providerAccountId === pid);
+        return me ? feedAccts.filter((f) => f.mask === me.mask && f.type === me.type && f.connectionId !== me.connectionId).map((f) => f.providerAccountId) : [];
+      };
+      const connectedTwice = async (row: { date: Date; amountCents: number; description: string; providerAccountId?: string | null }) => {
+        const others = otherConnections(row.providerAccountId ?? null);
+        if (!others.length) return false;
+        const same = await prisma.bankTransaction.findMany({ where: { clientId, providerAccountId: { in: others }, date: row.date, amountCents: row.amountCents, status: { not: "EXCLUDED" } }, select: { description: true } });
+        return same.some((x) => normDesc(x.description) === normDesc(row.description));
+      };
       const full = await prisma.coethaProposal.findMany({ where: { id: { in: props.map((p) => p.id) } }, select: { id: true, payload: true } });
       const targetId = new Map(full.map((p) => [p.id, (p.payload as { accountId?: string }).accountId ?? null]));
       const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
@@ -134,7 +149,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of props) {
         const r = byRow.get(p.bankTransactionId!);
         if (!r) continue;
-        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, classification: profile?.taxClassification ?? null, payrollReport });
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, classification: profile?.taxClassification ?? null, payrollReport, connectedTwice });
         if (!ex) { ok.add(r.id); continue; }
         const kind = ex.reason.split(":")[0];
         held[kind] = (held[kind] ?? 0) + 1;

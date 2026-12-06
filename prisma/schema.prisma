@@ -4551,6 +4551,8 @@ model BankConnection {
   disconnectedById    String?
   // The client's own "Refresh now" from the portal (rate-limited: once per 5 minutes).
   lastClientRefreshAt DateTime?
+  // When the client connected the same bank again with a new sign-in (it reconnected this connection).
+  relinkedAt          DateTime?
   accounts            BankConnectionAccount[]
   runs                BankSyncRun[]
 

@@ -218,6 +218,13 @@ export async function registerAccount(actor: Actor, clientId: string, input: Reg
     if (!parent || parent.accountType !== "CREDIT_CARD" || parent.parentAccountId) throw new ValidationError("An employee card belongs under one of this business's own credit card accounts.");
     if (type !== "CREDIT_CARD") throw new ValidationError("Only a card can be an employee card on a shared account.");
   }
+  // An account is entered only once: the same bank, type and ending already registered is refused.
+  if (last4) {
+    const instKey = (x: string) => x.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(the|of|na|n a|bank|inc|co)\b/g, " ").replace(/\s+/g, " ").trim();
+    const twin = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, last4, accountType: type, parentAccountId: parent?.id ?? null }, select: { institution: true, nickname: true, ledgerAccount: { select: { code: true, name: true } } } }))
+      .find((x) => instKey(x.institution) === instKey(institution));
+    if (twin) throw new ValidationError(`${twin.nickname || twin.institution} ••${last4} is already registered${twin.ledgerAccount ? ` (GL ${twin.ledgerAccount.code} ${twin.ledgerAccount.name})` : ""}. An account is entered only once; to repair its bank connection, use Reconnect.`);
+  }
   const name = `${nickname || institution}${last4 ? ` ••${last4}` : ""}`;
   // An employee card has no GL account of its own: its charges belong to the shared liability.
   const ledgerAccountId = parent ? null : await assignGl(clientId, type, input.gl ?? "NEW", name, institution, last4);
