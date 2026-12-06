@@ -87,6 +87,9 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     if (Date.now() - started > budget) break;
     if (!opts.force && (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } }))) continue;
     if (!(await prisma.ledgerBook.count({ where: { clientId } }))) continue;
+    // A bank account recorded twice (registered twice, or connected twice with mirrored transactions) is consolidated to one GL first.
+    const { autoConsolidateMirrored } = await import("./bank-consolidation");
+    await autoConsolidateMirrored(owner, clientId).catch(() => null);
     // Line each bank account's registry record up with the GL its Plaid feed uses, when the records prove it safe.
     const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");
     await alignRegistryWithFeeds(owner, clientId).catch(() => null);

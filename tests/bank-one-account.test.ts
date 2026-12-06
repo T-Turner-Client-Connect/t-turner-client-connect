@@ -163,3 +163,44 @@ describe("an account already recorded under two GLs (connected twice before this
     expect(again).toMatchObject({ copiesSetAside: 0, postedTwiceReversed: 0, movedToAuthoritative: 0, reclassEntries: [], duplicateConnectionsRemoved: 0 });
   });
 });
+
+describe("found automatically, for every client", () => {
+  it("the daily check consolidates an account whose transactions mirror each other under two GLs, even with different Plaid IDs; too little overlap changes nothing", async () => {
+    const { autoConsolidateMirrored } = await import("@/lib/services/bank-consolidation");
+    const w = await world();
+    history = [txn(1, "a", "2026-03-02", -900, "CUSTOMER DEPOSIT"), txn(1, "b", "2026-03-04", 18, "SOFTWARE"), txn(1, "c", "2026-03-09", 55, "FUEL")];
+    await syncConnection(w.conn.id, "MANUAL");
+    const gl2 = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "1019", name: "Checking (second)", type: "ASSET", subtype: "BANK" } });
+    await prisma.bankConnection.create({ data: { clientId: w.biz.id, itemId: "item-7", accessTokenEnc: "", environment: "SANDBOX", institutionName: "Pretend Bank", authorizedByName: "Pat", authorizationMethod: "CLIENT_PRESENT", consentVersion: "1", connectedById: w.daria.id, lastSuccessAt: new Date(), accounts: { create: [{ providerAccountId: "chk-7", name: "Checking", mask: "5502", type: "depository", subtype: "checking", ledgerAccountId: gl2.id }] } } });
+    const add = (d: string, c: number, desc: string, i: number) => prisma.bankTransaction.create({ data: { clientId: w.biz.id, accountId: gl2.id, date: new Date(`${d}T00:00:00Z`), amountCents: c, description: desc, fingerprint: `plaid:y7-${i}`, source: "PLAID", providerId: `y7-${i}`, providerAccountId: "chk-7" } });
+    await add("2026-03-02", 90000, "CUSTOMER DEPOSIT", 1);
+    // Only 1 of 3 mirrored: not proof.
+    await add("2026-03-20", -1000, "OTHER", 2); await add("2026-03-21", -2000, "OTHER 2", 3);
+    expect(await autoConsolidateMirrored(w.tabitha, w.biz.id)).toEqual([{ last4: "5502", consolidated: false, evidence: expect.stringMatching(/^1 of 3 transactions .*nothing was changed$/) }]);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id, status: "EXCLUDED" } })).toBe(0);
+    // The rest of the mirror arrives: proof.
+    await prisma.bankTransaction.deleteMany({ where: { accountId: gl2.id, description: { startsWith: "OTHER" } } });
+    await add("2026-03-04", -1800, "SOFTWARE", 4); await add("2026-03-09", -5500, "FUEL", 5);
+    const r = await autoConsolidateMirrored(w.tabitha, w.biz.id);
+    expect(r).toEqual([{ last4: "5502", consolidated: true, evidence: "3 of 3 transactions under one GL are mirrored under the other (same date, amount and description)" }]);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id, status: { not: "EXCLUDED" } } })).toBe(3);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id } })).toBe(6);
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "banking.single_account_confirmed" } })).details).toMatchObject({ statement: expect.stringMatching(/^Found automatically: 3 of 3/) });
+  });
+
+  it("onboarding reuses the registered account: a new connection of an account already registered feeds its GL at once, and \"New account\" for it reuses it instead of a second GL", async () => {
+    const { monitorConnectionAccount } = await import("@/lib/services/bank-accounts");
+    const tabitha = await makeUser("ADMIN", "Tabitha");
+    await prisma.ownerAccess.create({ data: { userId: tabitha.id, isPrimary: true } });
+    const biz = await createClient(tabitha, { businessName: "Harbor Pretend Studio LLC", clientType: "BUSINESS", status: "ACTIVE" });
+    await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY", payroll: false });
+    await setupLedger(tabitha, biz.id, { basis: "CASH" });
+    const reg = await registerAccount(tabitha, biz.id, { institution: "Pretend Bank", accountType: "CHECKING", last4: "5502" });
+    const conn = await completeBankLink(tabitha, biz.id, { publicToken: "tok", authorizedByName: "Pat Pretend", authorizationMethod: "CLIENT_PRESENT", institutionName: "Pretend Bank of the South", confirmed: true });
+    expect(conn.accounts[0].ledgerAccountId ?? (await prisma.bankConnectionAccount.findUniqueOrThrow({ where: { id: conn.accounts[0].id } })).ledgerAccountId).toBe((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: reg.id } })).ledgerAccountId);
+    const glCount = await prisma.ledgerAccount.count({ where: { clientId: biz.id } });
+    await monitorConnectionAccount(tabitha, biz.id, conn.accounts[0].id, "NEW");
+    expect(await prisma.ledgerAccount.count({ where: { clientId: biz.id } })).toBe(glCount);
+    expect(await prisma.bookkeepingAccount.count({ where: { clientId: biz.id, last4: "5502" } })).toBe(1);
+  });
+});

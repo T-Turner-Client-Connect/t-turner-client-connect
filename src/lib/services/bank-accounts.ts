@@ -342,6 +342,13 @@ export async function monitorConnectionAccount(actor: Actor, clientId: string, c
   if (!ca) throw new ValidationError("Bank account not found.");
   let ledgerAccountId: string | null = null;
   let regId: string | null = null;
+  // "New account" for an account already registered (same last 4 and type at this bank) reuses it: an account is entered once.
+  if (registryId === "NEW" && ca.mask) {
+    const instKey = (x: string | null) => (x ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(the|of|na|n a|bank|inc|co)\b/g, " ").replace(/\s+/g, " ").trim();
+    const same = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, last4: ca.mask, accountType: registryTypeOf(ca) }, select: { id: true, institution: true } }))
+      .filter((r) => { const x = instKey(r.institution), y = instKey(ca.connection.institutionName); return !x || !y || x === y || x.includes(y) || y.includes(x); });
+    if (same.length === 1) registryId = same[0].id;
+  }
   if (registryId === "NEW") {
     const r = await registerAccount(actor, clientId, { institution: ca.connection.institutionName ?? "Bank", accountType: registryTypeOf(ca), nickname: ca.name.slice(0, 80).replace(LONG_NUMBER, "").trim() || null, last4: ca.mask && /^\d{4}$/.test(ca.mask) ? ca.mask : null, gl: "NEW" });
     ledgerAccountId = r.ledgerAccountId;

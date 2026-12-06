@@ -39,12 +39,13 @@ type Row = { id: string; accountId: string; date: Date; amountCents: number; des
 
 const monthEnd = (ym: string) => { const [y, m] = ym.split("-").map(Number); return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10); };
 
-export async function consolidateBankAccount(actor: Actor, clientId: string, input: { last4: string; glCodes?: string[] }) {
+export async function consolidateBankAccount(actor: Actor, clientId: string, input: { last4: string; glCodes?: string[]; evidence?: string }) {
   if (!(await isPrimaryOwner(actor.id))) return { error: "Only Tabitha confirms one account and consolidates it." };
   const last4 = String(input.last4 ?? "").replace(/\D/g, "").slice(-4);
   if (last4.length !== 4) return { error: "Give the account's last 4 digits." };
   const today = ymdOf(new Date());
-  await audit(prisma, { actorId: actor.id, action: "banking.single_account_confirmed", entityType: "LedgerBook", entityId: clientId, clientId, details: { last4, glCodes: input.glCodes ?? null, statement: `Tabitha confirmed the client has ONE bank account ending ${last4}.` } });
+  // Tabitha's confirmation, or (the daily run) the records' own proof that it is one account.
+  await audit(prisma, { actorId: actor.id, action: "banking.single_account_confirmed", entityType: "LedgerBook", entityId: clientId, clientId, details: { last4, glCodes: input.glCodes ?? null, statement: input.evidence ? `Found automatically: ${input.evidence}` : `Tabitha confirmed the client has ONE bank account ending ${last4}.` } });
 
   const glAll = await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, subtype: true } });
   const glName = new Map(glAll.map((g) => [g.id, `${g.code} ${g.name}`]));
@@ -171,4 +172,47 @@ export async function consolidateBankAccount(actor: Actor, clientId: string, inp
   };
   await audit(prisma, { actorId: actor.id, action: "banking.account_consolidated", entityType: "LedgerBook", entityId: clientId, clientId, details: { last4, authoritative: glName.get(auth), why, others: gls.filter((g) => g !== auth).map((g) => glName.get(g) ?? g), ...done, couldNotDo: problems.slice(0, 50), registryDeactivated: retired } });
   return result;
+}
+
+/**
+ * The daily run's check, for every client: a bank account recorded twice is found and consolidated
+ * without anyone asking, when the records prove it is one account:
+ *   - two active registry entries for the same bank, type and last 4 (an account is entered once); or
+ *   - its last 4 feeds more than one GL (through one or several connections) and the transactions
+ *     mirror each other: at least 80% of the smaller side's transactions (date, amount and
+ *     description, occurrences counted) are also on the other side, over at least 3 transactions.
+ * Anything short of that proof is left as it is (Coetha's daily run never posts a transaction stored
+ * from two connections) and reported with the numbers.
+ */
+export async function autoConsolidateMirrored(owner: Actor, clientId: string) {
+  const out: { last4: string; consolidated: boolean; evidence: string }[] = [];
+  const instKey = (x: string | null) => (x ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(the|of|na|n a|bank|inc|co)\b/g, " ").replace(/\s+/g, " ").trim();
+  const regs = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, last4: { not: null } }, select: { last4: true, institution: true, accountType: true, ledgerAccountId: true } });
+  const feeds = await prisma.bankConnectionAccount.findMany({ where: { mask: { not: null }, connection: { clientId, status: { not: "DISCONNECTED" } } }, select: { mask: true, providerAccountId: true, ledgerAccountId: true } });
+  const masks = new Set([...regs.map((r) => r.last4!.slice(-4)), ...feeds.map((f) => f.mask!)]);
+  for (const m of masks) {
+    const rs = regs.filter((r) => r.last4!.slice(-4) === m);
+    const twinRegs = rs.length > 1 && rs.every((r) => instKey(r.institution) === instKey(rs[0].institution) && r.accountType === rs[0].accountType);
+    const pids = feeds.filter((f) => f.mask === m).map((f) => f.providerAccountId);
+    const gls = [...new Set([...rs.map((r) => r.ledgerAccountId), ...feeds.filter((f) => f.mask === m).map((f) => f.ledgerAccountId)].filter((x): x is string => !!x))];
+    let evidence: string | null = twinRegs ? `the same account (${rs[0].institution} ••${m}) is registered ${rs.length} times` : null;
+    if (!evidence && gls.length > 1 && pids.length) {
+      const rows = await prisma.bankTransaction.findMany({ where: { clientId, accountId: { in: gls }, status: { not: "EXCLUDED" }, OR: [{ providerAccountId: { in: pids } }, { providerAccountId: null }] }, select: { accountId: true, date: true, amountCents: true, description: true } });
+      const per = new Map<string, Map<string, number>>();
+      for (const r of rows) { const k = `${ymdOf(r.date)}|${r.amountCents}|${normDesc(r.description)}`; const g = per.get(r.accountId) ?? new Map(); g.set(k, (g.get(k) ?? 0) + 1); per.set(r.accountId, g); }
+      const sides = [...per.values()].sort((a, b) => [...a.values()].reduce((x, y) => x + y, 0) - [...b.values()].reduce((x, y) => x + y, 0));
+      if (sides.length >= 2) {
+        const [small, big] = sides;
+        const total = [...small.values()].reduce((x, y) => x + y, 0);
+        const shared = [...small].reduce((n, [k, c]) => n + Math.min(c, big.get(k) ?? 0), 0);
+        const text = `${shared} of ${total} transactions under one GL are mirrored under the other`;
+        if (total >= 3 && shared / total >= 0.8) evidence = `${text} (same date, amount and description)`;
+        else { out.push({ last4: m, consolidated: false, evidence: `${text}; not enough to prove one account, so nothing was changed` }); continue; }
+      }
+    }
+    if (!evidence) continue;
+    const r = await consolidateBankAccount(owner, clientId, { last4: m, evidence });
+    out.push({ last4: m, consolidated: !("error" in r), evidence: "error" in r ? `${evidence}; ${r.error}` : evidence });
+  }
+  return out;
 }

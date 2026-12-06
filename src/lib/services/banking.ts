@@ -75,10 +75,28 @@ export async function completeBankLink(actor: Actor, clientId: string, input: { 
   });
   // Employee / authorized-user cards on one shared credit account are suggested as one liability.
   await applySharedCardDetection(conn.id);
+  // Onboarding: each new account that is already registered (same last 4 and type at this bank) feeds
+  // that account's GL at once, and its ownership is checked straight away.
+  await mapToRegisteredAccounts(actor, clientId, conn.id).catch(() => null);
   await audit(prisma, { actorId: actor.id, action: "banking.connected", entityType: "BankConnection", entityId: conn.id, clientId, details: { environment, institution: conn.institutionName, accounts: conn.accounts.length, authorizedByName: who, method: input.authorizationMethod, consentVersion: BANK_CONSENT_VERSION } });
   return conn;
 }
 
+async function mapToRegisteredAccounts(actor: Actor, clientId: string, connectionId: string) {
+  const { monitorConnectionAccount, registryTypeOf } = await import("./bank-accounts");
+  const conn = await prisma.bankConnection.findUniqueOrThrow({ where: { id: connectionId }, include: { accounts: true } });
+  for (const a of conn.accounts.filter((x) => x.mask && !x.ledgerAccountId)) {
+    const regs = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, last4: a.mask, accountType: registryTypeOf(a) }, select: { id: true, institution: true, ownershipStatus: true } }))
+      .filter((r) => sameInstitution(r.institution, conn.institutionName));
+    if (regs.length !== 1 || regs[0].ownershipStatus === "IN_QUESTION") continue;
+    await monitorConnectionAccount(actor, clientId, a.id, regs[0].id).catch(() => null);
+  }
+  const { verifyAccount } = await import("./account-ownership");
+  for (const r of await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "NOT_CHECKED", last4: { not: null } }, select: { id: true } })) await verifyAccount(actor, r.id).catch(() => null);
+}
+
+/** The same bank, however its name was typed ("Premier Bank" / "Premier Bank of the South"); unknown names don't rule it out. */
+const sameInstitution = (a: string | null | undefined, b: string | null | undefined) => { const x = instKey(a), y = instKey(b); return !x || !y || x === y || x.includes(y) || y.includes(x); };
 const instKey = (s: string | null | undefined) => (s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(the|of|na|n a|bank|inc|co)\b/g, " ").replace(/\s+/g, " ").trim();
 
 /**
@@ -90,9 +108,8 @@ const instKey = (s: string | null | undefined) => (s ?? "").toLowerCase().replac
  * bank login is removed at Plaid. Returns the existing connection, or null when nothing matches.
  */
 export async function reconnectInPlace(actor: Actor, clientId: string, input: { itemId: string; accessToken: string; environment: string; institutionName: string | null; accounts: PlaidAccount[] }) {
-  const inst = instKey(input.institutionName);
   const existing = (await prisma.bankConnection.findMany({ where: { clientId, status: { not: "DISCONNECTED" }, environment: input.environment }, include: { accounts: true }, orderBy: { createdAt: "asc" } }))
-    .filter((c) => !inst || !instKey(c.institutionName) || instKey(c.institutionName) === inst);
+    .filter((c) => sameInstitution(c.institutionName, input.institutionName));
   const same = (o: { mask: string | null; type: string; subtype: string | null }, a: PlaidAccount) => !!o.mask && o.mask === a.mask && o.type === a.type && (o.subtype ?? null) === (a.subtype ?? null);
   const target = existing.find((c) => c.accounts.some((o) => input.accounts.some((a) => same(o, a))));
   if (!target) return null;
