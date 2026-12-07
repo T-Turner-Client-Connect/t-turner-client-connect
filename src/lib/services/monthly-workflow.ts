@@ -133,10 +133,15 @@ export async function monthlyChecklist(clientId: string, year: number, month: nu
   if (!reportMonth) {
     items.push({ key: "PREPARED", label: "Financial statements prepared", state: "NA", detail: "Quarterly client: statements at quarter end" });
   } else {
-    items.push({ key: "PREPARED", label: "Financial statements prepared (P&L / BS)", state: reports.length ? "DONE" : due ? "IN_PROGRESS" : "NOT_DUE", pill: reports.length ? "Prepared" : due ? "In Progress" : "Not Started", detail: reports.length ? `${reports.length} statement${reports.length === 1 ? "" : "s"} prepared` : "Not prepared yet" });
+    // Statements for a month with unposted transactions or an unreconciled account are drafts: never "Prepared" or ready for approval.
+    const incomplete = open > 0 || (recon.total > 0 && recon.reconciled < recon.total);
+    const why = [open ? `${open} transaction${open === 1 ? "" : "s"} not posted` : "", recon.total > recon.reconciled ? `${recon.reconciled} of ${recon.total} accounts reconciled` : ""].filter(Boolean).join("; ");
+    if (reports.length && incomplete && period?.status !== "COMPLETE") items.push({ key: "PREPARED", label: "Financial statements prepared (P&L / BS)", state: "IN_PROGRESS", pill: "Draft — unreconciled", detail: `${reports.length} draft statement${reports.length === 1 ? "" : "s"}; not final until the month is complete (${why})` });
+    else items.push({ key: "PREPARED", label: "Financial statements prepared (P&L / BS)", state: reports.length ? "DONE" : due ? "IN_PROGRESS" : "NOT_DUE", pill: reports.length ? "Prepared" : due ? "In Progress" : "Not Started", detail: reports.length ? `${reports.length} statement${reports.length === 1 ? "" : "s"} prepared` : "Not prepared yet" });
     const waiting = reports.filter((r) => r.reviewStatus === "AWAITING_REVIEW").length;
     const approved = reports.length > 0 && reports.every((r) => r.reviewStatus === "APPROVED" || r.visibility === "PUBLISHED");
-    items.push({ key: "APPROVAL", label: "Awaiting Tabitha's approval", state: approved ? "DONE" : waiting ? "IN_PROGRESS" : "NOT_DUE", pill: approved ? "Approved" : "Pending Approval", detail: approved ? "Approved by Tabitha" : waiting ? `${waiting} statement${waiting === 1 ? "" : "s"} waiting for Tabitha` : "After statements are prepared" });
+    if (!approved && incomplete && period?.status !== "COMPLETE") items.push({ key: "APPROVAL", label: "Awaiting Tabitha's approval", state: "NOT_DUE", pill: "Not ready — draft", detail: `Not ready for approval: ${why}` });
+    else items.push({ key: "APPROVAL", label: "Awaiting Tabitha's approval", state: approved ? "DONE" : waiting ? "IN_PROGRESS" : "NOT_DUE", pill: approved ? "Approved" : "Pending Approval", detail: approved ? "Approved by Tabitha" : waiting ? `${waiting} statement${waiting === 1 ? "" : "s"} waiting for Tabitha` : "After statements are prepared" });
     const released = reports.length > 0 && reports.every((r) => r.visibility === "PUBLISHED");
     items.push({ key: "RELEASED", label: "Statements released to client", state: released ? "DONE" : approved ? "IN_PROGRESS" : "NOT_DUE", pill: released ? "Released" : "Not Released", detail: released ? "Released to the client portal" : approved ? "Approved — ready to release" : "After Tabitha approves" });
   }

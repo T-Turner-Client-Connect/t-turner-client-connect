@@ -1,5 +1,6 @@
 import Link from "next/link";
 import clsx from "clsx";
+import { dashboardFigures } from "@/lib/services/dashboard-figures";
 import { connection } from "next/server";
 import { notFound } from "next/navigation";
 import {
@@ -70,7 +71,7 @@ export default async function BookkeepingDashboard({ params, searchParams }: { p
 
   const [o, banking, manage, canSend] = await Promise.all([businessOverview(user, clientId, ym), canViewBanking(user, clientId), canManageBanking(user, clientId), canSendClientRequests(user, clientId)]);
   const [reg, prog, reqs] = await Promise.all([banking ? bankingRegistry(user, clientId) : null, banking ? monthlyAccountProgress(user, clientId, sel.year, sel.month) : null, requestsFor(clientId)]);
-  const [optOut, canSetOptOut] = await Promise.all([coethaOptOutView(clientId), canSetCoethaOptOut(user, clientId)]);
+  const [optOut, canSetOptOut, fig] = await Promise.all([coethaOptOutView(clientId), canSetCoethaOptOut(user, clientId), dashboardFigures(clientId, ym)]);
   const pct = o.close.percent;
 
   // Accounts overview (registry: top-level accounts; employee cards live under their shared account).
@@ -144,23 +145,42 @@ export default async function BookkeepingDashboard({ params, searchParams }: { p
             <span title="Figures come only from this business's own books and bank feeds."><Info className="size-5 text-navy-700" aria-label="About these figures" /></span>
           </div>
         </div>
-        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          {[
-            { icon: Landmark, label: "Total Bank Balance", value: o.ledger ? usd(o.ledger.bank) : "—", sub: o.ledger ? `Per the books (${o.ledger.bankAccounts} account${o.ledger.bankAccounts === 1 ? "" : "s"})${o.ledger.waitingRows ? ` · ${o.ledger.waitingRows} bank row${o.ledger.waitingRows === 1 ? "" : "s"} not posted yet` : ""}` : "Books not set up", tone: "text-gold-600", id: "fo-bank" },
-            { icon: TrendingUp, label: "Income (MTD)", value: o.ledger ? usd(o.ledger.income) : "—", tone: "text-emerald-600", id: "fo-income" },
-            { icon: TrendingDown, label: "Expenses (MTD)", value: o.ledger ? usd(o.ledger.expenses) : "—", tone: "text-red-500", id: "fo-expenses" },
-            { icon: Coins, label: "Net Profit (MTD)", value: o.ledger ? usd(o.ledger.net) : "—", tone: "text-gold-600", id: "fo-net" },
-          ].map((k) => (
-            <div key={k.label} className="flex items-center gap-3 rounded-xl border border-ivory-200 bg-white px-4 py-3" data-testid={k.id}>
-              <k.icon className={clsx("size-9 shrink-0", k.tone)} aria-hidden />
-              <div className="min-w-0">
-                <p className="text-sm text-navy-800">{k.label}</p>
-                <p className="truncate font-serif text-xl font-bold text-navy-900">{k.value}</p>
-                {k.sub && <p className="text-xs text-slate-600">{k.sub}</p>}
+        {(() => {
+          // Bank figures only for those who may see banking; book figures only for those who may use the ledger.
+          const b = banking ? fig.bank : { currentCents: null, availableCents: null, pendingCents: null, asOf: null, sandbox: false }, bk = o.ledger ? fig.books : null, mo = fig.rows.month;
+          const asOf = b.asOf ? new Date(b.asOf).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "America/Chicago" }) : null;
+          const draft = !fig.pnl.complete;
+          const tilesFo = [
+            { icon: Landmark, label: "Bank Balance (bank-reported)", value: b.currentCents != null ? usd(b.currentCents) : "—", tone: "text-gold-600", id: "fo-bank",
+              sub: b.currentCents != null ? `Posted balance per the bank feed${asOf ? ` as of ${asOf} CT` : ""}${b.availableCents != null ? ` · available ${usd(b.availableCents)}` : ""}${b.pendingCents ? ` · ${usd(Math.abs(b.pendingCents))} pending at the bank` : ""}${b.sandbox ? " · SANDBOX test data" : ""}` : "No bank-feed balance yet" },
+            { icon: Landmark, label: "Cash per the books (GL)", value: bk ? usd(bk.cents) : "—", tone: bk?.complete ? "text-gold-600" : "text-slate-400", id: "fo-books-cash", badge: bk && !bk.complete ? "Incomplete" : null,
+              sub: bk ? (bk.complete ? "Posted and reconciled" : `Posted entries only — ${bk.why.join("; ")}`) : "Books not set up" },
+            { icon: TrendingUp, label: draft ? "Income posted so far" : "Income (month)", value: o.ledger ? usd(o.ledger.income) : "—", tone: draft ? "text-slate-400" : "text-emerald-600", id: "fo-income", badge: draft ? "Incomplete" : null },
+            { icon: TrendingDown, label: draft ? "Expenses posted so far" : "Expenses (month)", value: o.ledger ? usd(o.ledger.expenses) : "—", tone: draft ? "text-slate-400" : "text-red-500", id: "fo-expenses", badge: draft ? "Incomplete" : null },
+            { icon: Coins, label: draft ? "Net (not a final result)" : "Net Profit (month)", value: o.ledger ? usd(o.ledger.net) : "—", tone: draft ? "text-slate-400" : "text-gold-600", id: "fo-net", badge: draft ? "Incomplete" : null },
+          ];
+          return (
+            <>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+                {tilesFo.map((k) => (
+                  <div key={k.id} className="flex items-center gap-3 rounded-xl border border-ivory-200 bg-white px-4 py-3" data-testid={k.id} data-incomplete={k.badge ? "true" : undefined}>
+                    <k.icon className={clsx("size-9 shrink-0", k.tone)} aria-hidden />
+                    <div className="min-w-0">
+                      <p className="text-sm text-navy-800">{k.label}{k.badge && <span className="ml-1.5 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900">{k.badge}</span>}</p>
+                      <p className="truncate font-serif text-xl font-bold text-navy-900">{k.value}</p>
+                      {k.sub && <p className="text-xs text-slate-600">{k.sub}</p>}
+                    </div>
+                  </div>
+                ))}
               </div>
-            </div>
-          ))}
-        </div>
+              {draft && <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="fo-pnl-incomplete"><strong>{monthLabel} figures are incomplete, not financial results:</strong> {fig.pnl.why.join("; ")}.</p>}
+              <p className="mt-2 text-sm text-navy-800" data-testid="fo-row-counts">
+                <strong>{monthLabel} bank transactions ({mo.total.toLocaleString("en-US")}):</strong> {mo.posted.toLocaleString("en-US")} posted · {mo.classified.toLocaleString("en-US")} categorized, waiting to post · {mo.unclassified.toLocaleString("en-US")} not categorized · {mo.held.toLocaleString("en-US")} held · {mo.flagged.toLocaleString("en-US")} flagged for review · {mo.excluded.toLocaleString("en-US")} excluded (duplicates or not the business&apos;s)
+                <span className="block text-xs text-slate-600">All periods: {fig.rows.all.total.toLocaleString("en-US")} · {fig.rows.all.posted.toLocaleString("en-US")} posted · {(fig.rows.all.classified + fig.rows.all.unclassified).toLocaleString("en-US")} waiting · {fig.rows.all.held.toLocaleString("en-US")} held · {fig.rows.all.flagged.toLocaleString("en-US")} flagged · {fig.rows.all.excluded.toLocaleString("en-US")} excluded. Each transaction is counted once.</span>
+              </p>
+            </>
+          );
+        })()}
       </section>
 
       <section className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.2fr)]">
