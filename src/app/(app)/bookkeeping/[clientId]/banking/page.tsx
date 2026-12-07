@@ -18,6 +18,9 @@ import { workMonth } from "@/lib/services/bookkeeping-clients";
 import { fmtDateTime } from "@/lib/format";
 import { monitorAccountAction, registerAccountAction, removeDuplicateAccountAction, sharedCardAction } from "@/app/actions/bk-workflow";
 import { canApproveCoethaWork } from "@/lib/auth/permissions";
+import { approveOwnershipAction } from "@/app/actions/account-ownership";
+import { OWNERSHIP_LABEL } from "@/lib/services/account-ownership";
+import { downloadToken } from "@/lib/services/documents";
 import { ManualBalancesSection } from "@/components/bk/manual-balances";
 import { manualAccountsForStaff } from "@/lib/services/manual-bank";
 import { bankFeed } from "@/lib/services/bank-feed";
@@ -48,6 +51,10 @@ export default async function BankingPage({ params }: { params: Promise<{ client
     manualAccountsForStaff(user, clientId), prisma.bankConnection.count({ where: { clientId, status: { not: "DISCONNECTED" } } }),
   ]);
   const owner = await canApproveCoethaWork(user);
+  // Evidence Tabitha can pick for an owner verification: this client's documents on file, newest first.
+  const evidenceDocs = owner && reg.rows.some((r) => r.ownershipStatus !== "VERIFIED")
+    ? await prisma.document.findMany({ where: { clientId, deletedAt: null }, orderBy: { createdAt: "desc" }, take: 150, select: { id: true, title: true, createdAt: true, bookkeepingAccountId: true } })
+    : [];
   // Two registry entries ending in the same digits (connected or not, with or without a GL) are flagged here,
   // so a duplicate left behind by an earlier "Connect a bank" can be removed from this page.
   const endingCount = new Map<string, number>();
@@ -164,6 +171,27 @@ export default async function BankingPage({ params }: { params: Promise<{ client
                           <span className="flex items-center gap-1.5 text-navy-800"><Dot light={light} />{monthName}: {rec ? REC_LABEL[rec.status] : "Not prepared"}</span>
                         </div>
                       </div>
+                      <p className="mt-1 text-xs text-navy-800" data-testid="ownership-status">Ownership: <strong>{OWNERSHIP_LABEL[r.ownershipStatus] ?? r.ownershipStatus}</strong>{r.ownershipNote ? ` — ${r.ownershipNote}` : ""}</p>
+                      {owner && r.ownershipStatus !== "VERIFIED" && (
+                        <details className="mt-2 rounded-lg border border-gold-300 bg-ivory-50 px-3 py-2 text-sm" data-testid="owner-verification">
+                          <summary className="cursor-pointer font-semibold text-navy-900">Owner verification — approve from evidence you reviewed</summary>
+                          {evidenceDocs.length === 0 ? <p className="mt-2 text-navy-800">Upload the evidence (bank account-details screen, letter or screenshot) to this client&apos;s documents first.</p> : (
+                            <ActionForm action={approveOwnershipAction.bind(null, clientId, r.id)} className="mt-2 space-y-2" confirm={`Verify ${r.nickname || r.institution}${r.last4 ? ` ••${r.last4}` : ""} as ${biz}'s own account? This is recorded in the audit log with the evidence, and Coetha starts processing its supported transactions now.`}>
+                              <label className="block text-xs">Evidence document
+                                <select className="input mt-0.5 py-1 text-sm" name="documentId" required defaultValue={(evidenceDocs.find((d) => d.bookkeepingAccountId === r.id) ?? evidenceDocs[0]).id}>
+                                  {evidenceDocs.map((d) => <option key={d.id} value={d.id}>{d.title} ({d.createdAt.toISOString().slice(0, 10)})</option>)}
+                                </select>
+                              </label>
+                              <p className="text-xs"><a className="font-semibold underline" target="_blank" rel="noopener" href={`/api/documents/${downloadToken((evidenceDocs.find((d) => d.bookkeepingAccountId === r.id) ?? evidenceDocs[0]).id, { staffId: user.id })}`}>Open the selected default document</a></p>
+                              <label className="block text-xs">Legal account owner shown on the evidence
+                                <input className="input mt-0.5 py-1 text-sm" name="legalOwner" required defaultValue={biz} />
+                              </label>
+                              <label className="flex items-start gap-2 text-xs"><input type="checkbox" name="reviewed" required className="mt-0.5" /> I reviewed this evidence: it shows this bank, the account ending {r.last4 ?? "—"} and the legal owner above. Other names on the account are authorized signers, not owners.</label>
+                              <button type="submit" className={navyBtn} data-testid="approve-ownership">Verify ownership</button>
+                            </ActionForm>
+                          )}
+                        </details>
+                      )}
                       {r.last4 && dupEndings.has(r.last4) && (
                         <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-900" data-testid="duplicate-account">
                           <span>Another account on this page also ends in ••{r.last4}. If it is the same bank account, keep one.</span>
