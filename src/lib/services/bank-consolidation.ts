@@ -188,12 +188,14 @@ export async function consolidateBankAccount(actor: Actor, clientId: string, inp
 export async function autoConsolidateMirrored(owner: Actor, clientId: string) {
   const out: { last4: string; consolidated: boolean; evidence: string }[] = [];
   const instKey = (x: string | null) => (x ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(the|of|na|n a|bank|inc|co)\b/g, " ").replace(/\s+/g, " ").trim();
+  // Same bank when either name contains the other ("Premier" / "Premier Bank of the South"); a blank name matches.
+  const sameBank = (a: string | null, b: string | null) => { const x = instKey(a), y = instKey(b); return !x || !y || x.includes(y) || y.includes(x); };
   const regs = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, last4: { not: null } }, select: { last4: true, institution: true, accountType: true, ledgerAccountId: true } });
   const feeds = await prisma.bankConnectionAccount.findMany({ where: { mask: { not: null }, connection: { clientId, status: { not: "DISCONNECTED" } } }, select: { mask: true, providerAccountId: true, ledgerAccountId: true } });
   const masks = new Set([...regs.map((r) => r.last4!.slice(-4)), ...feeds.map((f) => f.mask!)]);
   for (const m of masks) {
     const rs = regs.filter((r) => r.last4!.slice(-4) === m);
-    const twinRegs = rs.length > 1 && rs.every((r) => instKey(r.institution) === instKey(rs[0].institution) && r.accountType === rs[0].accountType);
+    const twinRegs = rs.length > 1 && rs.every((r) => sameBank(r.institution, rs[0].institution) && r.accountType === rs[0].accountType);
     const pids = feeds.filter((f) => f.mask === m).map((f) => f.providerAccountId);
     const gls = [...new Set([...rs.map((r) => r.ledgerAccountId), ...feeds.filter((f) => f.mask === m).map((f) => f.ledgerAccountId)].filter((x): x is string => !!x))];
     let evidence: string | null = twinRegs ? `the same account (${rs[0].institution} ••${m}) is registered ${rs.length} times` : null;

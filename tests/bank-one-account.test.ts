@@ -199,6 +199,39 @@ describe("found automatically, for every client", () => {
     expect((await prisma.auditLog.findFirstOrThrow({ where: { action: "banking.single_account_confirmed" } })).details).toMatchObject({ statement: expect.stringMatching(/^Found automatically: 3 of 3/) });
   });
 
+  it("an unconnected entry with no GL that duplicates a connected account is found and retired, with or without the daily check; the connected entry keeps its GL and nothing is deleted", async () => {
+    const { autoConsolidateMirrored } = await import("@/lib/services/bank-consolidation");
+    const w = await world();
+    history = [txn(1, "a", "2026-03-02", -900, "CUSTOMER DEPOSIT"), txn(1, "b", "2026-03-04", 18, "SOFTWARE")];
+    await syncConnection(w.conn.id, "MANUAL");
+    await prisma.bookkeepingAccount.update({ where: { id: w.chk.id }, data: { nickname: "Business Checking" } });
+    // The leftover entry: a shorter bank name, no GL, no bank feed.
+    const extra = await prisma.bookkeepingAccount.create({ data: { clientId: w.biz.id, institution: "Pretend", accountType: "CHECKING", last4: "5502", nickname: "CHECKING" } });
+    const before = await prisma.bankTransaction.count({ where: { clientId: w.biz.id } });
+    const r = await autoConsolidateMirrored(w.tabitha, w.biz.id);
+    expect(r).toEqual([{ last4: "5502", consolidated: true, evidence: expect.stringMatching(/registered 2 times/) }]);
+    const active = await prisma.bookkeepingAccount.findMany({ where: { clientId: w.biz.id, last4: "5502", active: true } });
+    expect(active.map((a) => [a.id, a.ledgerAccountId])).toEqual([[w.chk.id, w.gl]]);
+    expect(await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: extra.id } })).toMatchObject({ active: false, ledgerAccountId: null });
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id } })).toBe(before);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id, status: "EXCLUDED" } })).toBe(0);
+    expect((await prisma.bankConnection.findUniqueOrThrow({ where: { id: w.conn.id } })).status).not.toBe("DISCONNECTED");
+    expect((await prisma.bankConnectionAccount.findUniqueOrThrow({ where: { id: w.conn.accounts[0].id } })).ledgerAccountId).toBe(w.gl);
+
+    // The button on the Bank accounts page does the same directly.
+    const extra2 = await prisma.bookkeepingAccount.create({ data: { clientId: w.biz.id, institution: "Pretend Bank of the South", accountType: "CHECKING", last4: "5502", nickname: "CHECKING" } });
+    const b = await consolidateBankAccount(w.tabitha, w.biz.id, { last4: "5502" });
+    expect(b).toMatchObject({ registry: { kept: "Business Checking ••5502", deactivated: ["CHECKING ••5502 (was no GL)"] } });
+    expect((await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: extra2.id } })).active).toBe(false);
+    expect(await prisma.bookkeepingAccount.count({ where: { clientId: w.biz.id, last4: "5502" } })).toBe(3);
+    expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id } })).toBe(before);
+    // The Bank accounts page lists one ••5502; the retired entries are kept on record, listed apart.
+    const { bankingRegistry } = await import("@/lib/services/bank-accounts");
+    const reg = await bankingRegistry(w.tabitha, w.biz.id);
+    expect(reg.rows.filter((x) => x.last4 === "5502").map((x) => x.id)).toEqual([w.chk.id]);
+    expect(reg.retired.map((x) => x.id).sort()).toEqual([extra.id, extra2.id].sort());
+  });
+
   it("onboarding reuses the registered account: a new connection of an account already registered feeds its GL at once, and \"New account\" for it reuses it instead of a second GL", async () => {
     const { monitorConnectionAccount } = await import("@/lib/services/bank-accounts");
     const tabitha = await makeUser("ADMIN", "Tabitha");
