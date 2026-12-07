@@ -348,3 +348,35 @@ export async function runOwnershipEvidenceTool(actor: Actor, clientId: string) {
   }
   return { accounts: out, note: "Verified accounts' supported transactions post on Coetha's daily run under Tabitha's standing authorization; opening balances stay unposted until she approves them, and months without bank evidence stay open." };
 }
+
+/**
+ * Tabitha's owner verification from evidence she has reviewed (a bank account-details screen, a
+ * screenshot, a letter): for evidence the automatic check can't read. She picks the document on file
+ * and states the legal account owner it shows; that name must be the business's own name, so this
+ * never verifies an account in someone else's name. The account's live bank connection (same
+ * account ending) is recorded with the decision. Nothing else changes: no new account, no new
+ * connection. Other names on a bank account (authorized signers) are not taken as owners or partners.
+ */
+export async function approveOwnershipFromEvidence(actor: Actor, accountId: string, input: { documentId: string; legalOwner: string; reviewed: boolean }) {
+  const { isPrimaryOwner } = await import("@/lib/auth/permissions");
+  if (!(await isPrimaryOwner(actor.id))) throw new ValidationError("Only Tabitha approves whose account this is.");
+  if (!input.reviewed) throw new ValidationError("Confirm that you reviewed the evidence.");
+  const a = await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: accountId }, include: { ledgerAccount: { select: { code: true, name: true } } } });
+  if (!a.active) throw new ValidationError("This entry was retired as a duplicate; verify the account that is in use.");
+  const doc = await prisma.document.findFirst({ where: { id: input.documentId, clientId: a.clientId, deletedAt: null }, select: { id: true, title: true } });
+  if (!doc) throw new ValidationError("Choose the evidence document from this client's documents.");
+  const names = await namesOf(a.clientId);
+  const stated = norm(input.legalOwner ?? "");
+  if (!stated || !names.own.some((n) => n === stated)) {
+    throw new ValidationError(`The legal owner entered (“${(input.legalOwner ?? "").trim()}”) isn't the business's name on file. Enter the owner exactly as the evidence shows it; an account in another name isn't the business's.`);
+  }
+  const feed = a.ledgerAccountId && a.last4
+    ? await prisma.bankConnectionAccount.findFirst({ where: { ledgerAccountId: a.ledgerAccountId, mask: a.last4.slice(-4), connection: { clientId: a.clientId, status: { not: "DISCONNECTED" } } }, select: { name: true, mask: true, connection: { select: { institutionName: true, authorizedByName: true, lastSuccessAt: true } } } })
+    : null;
+  const plaid = feed ? `bank connection ${feed.connection.institutionName ?? "bank"} ${feed.name} ••${feed.mask} (authorized by ${feed.connection.authorizedByName})` : null;
+  const text = `${DECIDED}: the business's own account — evidence “${doc.title}” shows the legal account owner ${input.legalOwner.trim()}${plaid ? `; ${plaid}` : ""}. Other names on the account are authorized signers, not owners.`;
+  await prisma.bookkeepingAccount.update({ where: { id: a.id }, data: { ownershipStatus: "VERIFIED", ownershipNote: text.slice(0, 500), ownershipCheckedAt: new Date() } });
+  await prisma.document.update({ where: { id: doc.id }, data: { bookkeepingAccountId: a.id } });
+  await audit(prisma, { actorId: actor.id, action: "banking.account_ownership_approved", entityType: "BookkeepingAccount", entityId: a.id, clientId: a.clientId, details: { account: labelOf(a), gl: a.ledgerAccount ? `${a.ledgerAccount.code} ${a.ledgerAccount.name}` : null, previousStatus: a.ownershipStatus, evidenceDocumentId: doc.id, evidenceTitle: doc.title, legalOwner: input.legalOwner.trim(), bankConnection: plaid } });
+  return { status: "VERIFIED" as const, note: text, previousStatus: a.ownershipStatus };
+}

@@ -2,8 +2,8 @@
 
 import { revalidatePath } from "next/cache";
 import { requireUser } from "@/lib/auth/session";
-import { run, type ActionState } from "@/lib/action";
-import { checkAllAccounts, decideAccountOwnership } from "@/lib/services/account-ownership";
+import { run, str, type ActionState } from "@/lib/action";
+import { approveOwnershipFromEvidence, checkAllAccounts, decideAccountOwnership } from "@/lib/services/account-ownership";
 import { isPrimaryOwner } from "@/lib/auth/permissions";
 import { ValidationError } from "@/lib/services/clients";
 
@@ -39,5 +39,21 @@ export async function uploadBankingListAction(_prev: ActionState, fd: FormData):
     const flagged = r.applied.reduce((n, a) => n + a.inQuestion.length + a.flagged.length, 0);
     const verified = r.applied.reduce((n, a) => n + a.verified, 0);
     return `Read the list for ${r.matched} client${r.matched === 1 ? "" : "s"}: ${fixed} account${fixed === 1 ? "" : "s"} corrected or added; ${verified} verified from statements; ${flagged} flagged.${r.unmatched.length ? ` Not matched to a bookkeeping client: ${r.unmatched.join("; ")}.` : ""}`;
+  });
+}
+
+/** Owner verification from evidence Tabitha reviewed; then Coetha's bookkeeping runs for the client at once. */
+export async function approveOwnershipAction(clientId: string, accountId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    await approveOwnershipFromEvidence(actor, accountId, { documentId: str(fd, "documentId") ?? "", legalOwner: str(fd, "legalOwner") ?? "", reviewed: fd.get("reviewed") === "on" });
+    let posted = "";
+    try {
+      const { runDailyCoethaBookkeeping } = await import("@/lib/services/coetha-daily");
+      const d = await runDailyCoethaBookkeeping(new Date(), { clientIds: [clientId], force: true, budgetMs: 20_000 });
+      posted = "skipped" in d ? ` Coetha didn't run now (${d.skipped}).` : d.ran ? ` Coetha posted ${d.posted} supported transaction${d.posted === 1 ? "" : "s"} now; exceptions stay in Exceptions.` : " Coetha's next run processes its transactions.";
+    } catch { posted = " Coetha's next run processes its transactions."; }
+    for (const p of [`/bookkeeping/${clientId}/banking`, `/bookkeeping/${clientId}`, `/bookkeeping/${clientId}/coetha/ask`, "/owner/account-verification"]) revalidatePath(p);
+    return `Ownership verified and recorded.${posted}`;
   });
 }
