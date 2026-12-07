@@ -16,7 +16,8 @@ import { currentPlaidMode, PLAID_MODE_TEXT } from "@/lib/plaid";
 import { usd } from "@/lib/services/ledger";
 import { workMonth } from "@/lib/services/bookkeeping-clients";
 import { fmtDateTime } from "@/lib/format";
-import { monitorAccountAction, registerAccountAction, sharedCardAction } from "@/app/actions/bk-workflow";
+import { monitorAccountAction, registerAccountAction, removeDuplicateAccountAction, sharedCardAction } from "@/app/actions/bk-workflow";
+import { canApproveCoethaWork } from "@/lib/auth/permissions";
 import { ManualBalancesSection } from "@/components/bk/manual-balances";
 import { manualAccountsForStaff } from "@/lib/services/manual-bank";
 import { bankFeed } from "@/lib/services/bank-feed";
@@ -46,6 +47,12 @@ export default async function BankingPage({ params }: { params: Promise<{ client
     bankingRegistry(user, clientId), canManageBanking(user, clientId), currentPlaidMode(), prisma.ledgerBook.findUnique({ where: { clientId }, select: { clientId: true } }),
     manualAccountsForStaff(user, clientId), prisma.bankConnection.count({ where: { clientId, status: { not: "DISCONNECTED" } } }),
   ]);
+  const owner = await canApproveCoethaWork(user);
+  // Two registry entries ending in the same digits (connected or not, with or without a GL) are flagged here,
+  // so a duplicate left behind by an earlier "Connect a bank" can be removed from this page.
+  const endingCount = new Map<string, number>();
+  for (const r of reg.rows) if (r.last4) endingCount.set(r.last4, (endingCount.get(r.last4) ?? 0) + 1);
+  const dupEndings = new Set([...endingCount].filter(([, n]) => n > 1).map(([k]) => k));
   // Which of our figures the client's dashboard uses (each real account counted once).
   // (Empty while the owner's "Show office-entered bank balances to clients" switch is off.)
   const [clientFeed, clientVisible] = await Promise.all([bankFeed(clientId), clientBankBalancesVisible()]);
@@ -157,6 +164,16 @@ export default async function BankingPage({ params }: { params: Promise<{ client
                           <span className="flex items-center gap-1.5 text-navy-800"><Dot light={light} />{monthName}: {rec ? REC_LABEL[rec.status] : "Not prepared"}</span>
                         </div>
                       </div>
+                      {r.last4 && dupEndings.has(r.last4) && (
+                        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-900" data-testid="duplicate-account">
+                          <span>Another account on this page also ends in ••{r.last4}. If it is the same bank account, keep one.</span>
+                          {owner && (
+                            <ActionForm action={removeDuplicateAccountAction.bind(null, clientId, r.last4)} confirm={`Is ••${r.last4} ONE bank account? Client Connect keeps the account with the posted history and the live bank feed, retires the duplicate entry, sets aside duplicate transactions and removes any extra bank connection. No reconnect is needed. Nothing is deleted; every change is recorded.`}>
+                              <button type="submit" className={navyBtn} data-testid="remove-duplicate-account">Remove the duplicate ••{r.last4}</button>
+                            </ActionForm>
+                          )}
+                        </div>
+                      )}
                       {r.subCards.length > 0 && (
                         <ul className="mt-2 space-y-1 rounded-lg bg-ivory-50 px-3 py-2 text-xs text-navy-800" data-testid="sub-cards">
                           <li className="font-semibold">Employee cards on this account (one liability, not counted twice)</li>
@@ -171,6 +188,15 @@ export default async function BankingPage({ params }: { params: Promise<{ client
           </section>
         );
       })}
+
+      {reg.retired.length > 0 && (
+        <details className={clsx(card, "p-4 text-sm text-navy-800")} data-testid="retired-accounts">
+          <summary className="cursor-pointer font-semibold text-navy-900">Removed duplicate entries ({reg.retired.length}) — kept on record, not counted</summary>
+          <ul className="mt-2 space-y-1">
+            {reg.retired.map((r) => <li key={r.id}>{r.nickname || r.institution}{r.last4 ? ` ••${r.last4}` : ""} · {r.institution} · retired; its transactions and history are kept.</li>)}
+          </ul>
+        </details>
+      )}
 
       {/* Until a bank feed is live: balances our office looks up and enters (shown on the client's dashboard). */}
       <ManualBalancesSection clientId={clientId} rows={manual} canEdit={manage} plaidConnected={plaidConns > 0} shownToClient={shownToClient} clientVisible={clientVisible} ledgerChoices={reg.ledger.filter((l) => l.subtype === "BANK" || l.subtype === "CREDIT_CARD").map((l) => ({ id: l.id, label: `${l.code} ${l.name}`, linkedTo: manual.find((m) => m.ledgerAccountId === l.id)?.id ?? null }))} />

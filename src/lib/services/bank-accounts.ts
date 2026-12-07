@@ -415,12 +415,14 @@ export async function bankingRegistry(actor: Actor, clientId: string) {
     const status: ConnStatus = c.status === "NEEDS_REAUTH" ? "NEEDS_REAUTH" : c.status === "ERROR" ? "ERROR" : "CONNECTED";
     return { status, lastSync: fed.map((f) => f.connection.lastSuccessAt).filter((d): d is Date => !!d).sort((a, b) => b.getTime() - a.getTime())[0] ?? null, feeds: fed };
   };
-  const top = accounts.filter((a) => !a.parentAccountId);
-  const rows = top.map((a) => ({ ...a, ...statusOf(a), subCards: accounts.filter((s) => s.parentAccountId === a.id).map((s) => ({ ...s })) }));
+  // Retired entries (a duplicate removed by consolidation) stay on record but aren't listed as accounts.
+  const top = accounts.filter((a) => !a.parentAccountId && a.active);
+  const retired = accounts.filter((a) => !a.parentAccountId && !a.active);
+  const rows = top.map((a) => ({ ...a, ...statusOf(a), subCards: accounts.filter((s) => s.parentAccountId === a.id && s.active).map((s) => ({ ...s })) }));
   const sharedSuggestions = caRows.filter((ca) => ca.sharedWithId && ca.sharedStatus === "SUGGESTED").map((ca) => ({ ...ca, primary: caRows.find((p) => p.id === ca.sharedWithId) ?? null }));
   const unmonitored = caRows.filter((ca) => !ca.ledgerAccountId && ca.connection.status !== "DISCONNECTED" && ca.sharedStatus !== "SUGGESTED" && ca.sharedStatus !== "CONFIRMED");
   const institutions = new Set(conns.filter((c) => c.status !== "DISCONNECTED").map((c) => c.institutionName ?? c.id)).size;
-  return { rows, ledger, connections: conns.map(({ accessTokenEnc: _t, cursor: _c, ...c }) => c), sharedSuggestions, unmonitored, institutions, connected: rows.filter((r) => r.status === "CONNECTED").length, lastSync: rows.map((r) => r.lastSync).filter((d): d is Date => !!d).sort((a, b) => b.getTime() - a.getTime())[0] ?? null };
+  return { rows, retired, ledger, connections: conns.map(({ accessTokenEnc: _t, cursor: _c, ...c }) => c), sharedSuggestions, unmonitored, institutions, connected: rows.filter((r) => r.status === "CONNECTED").length, lastSync: rows.map((r) => r.lastSync).filter((d): d is Date => !!d).sort((a, b) => b.getTime() - a.getTime())[0] ?? null };
 }
 
 // --- Monthly reconciliation ----------------------------------------------------------------------
