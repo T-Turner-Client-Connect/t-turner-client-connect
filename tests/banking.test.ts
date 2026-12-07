@@ -227,6 +227,10 @@ describe("daily retrieval", () => {
     const conn = await connect(s);
     expect(await runDailyBankRetrieval()).toMatchObject({ ok: 1, failed: 0 });
     expect(await runDailyBankRetrieval()).toMatchObject({ ok: 0 }); // just retrieved: not due again yet
+    // Through the business day each connection is pulled hourly; overnight every 6 hours.
+    const { retrievalEveryMinutes } = await import("@/lib/services/banking");
+    expect(retrievalEveryMinutes(new Date("2026-12-07T18:00:00Z"))).toBe(55); // noon Central
+    expect(retrievalEveryMinutes(new Date("2026-12-07T08:00:00Z"))).toBe(360); // 2 am Central
     expect(await runDailyBankRetrieval(new Date(Date.now() + 21 * 3600_000))).toMatchObject({ ok: 1 });
     await prisma.jobLock.update({ where: { name: "bank-retrieval" }, data: { lockedUntil: new Date(Date.now() + 10 * 60_000 + 30 * 3600_000) } });
     expect(await runDailyBankRetrieval(new Date(Date.now() + 30 * 3600_000))).toMatchObject({ skipped: "another run is in progress" });

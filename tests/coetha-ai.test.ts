@@ -294,3 +294,29 @@ describe("drafts prepared from completed financial statements", () => {
     expect(await prisma.journalEntry.count({ where: { clientId: s.vessel.id } })).toBe(0);
   });
 });
+
+describe("continuous through the day", () => {
+  it("a client with new or uncategorized transactions is picked again after 15 minutes, not 20 hours; rows she couldn't categorize wait a few hours; nothing new, nothing sent", async () => {
+    const s = await setup();
+    const t0 = Date.now();
+    const at = (min: number) => new Date(t0 + min * 60_000);
+    const daily = (clientId: string) => prisma.coethaRun.count({ where: { clientId, trigger: "DAILY" } });
+    await runCoetha(s.daria, s.vessel.id, opts);
+    // Harbor's first run gets no categories (the model declines): no progress.
+    mode = "refusal";
+    expect(await runDailyCoetha(at(0))).toMatchObject({ ran: 0, failed: 1 });
+    expect(await daily(s.harbor.id)).toBe(1);
+    mode = "ok";
+    sent = [];
+    // 16 minutes later: Vessel has nothing uncategorized; Harbor made no progress, so it waits.
+    expect(await runDailyCoetha(at(16))).toMatchObject({ ran: 0, failed: 0 });
+    expect(sent).toHaveLength(0);
+    // A new bank transaction for Vessel: categorized on the next run, not tomorrow.
+    await importBankCsv(s.daria, s.vessel.id, s.checking, { fileName: "nov.csv", text: CSV(["11/02/2026,OFFICE DEPOT #1124,-12.40"]) });
+    expect(await runDailyCoetha(at(16))).toMatchObject({ ran: 1 });
+    expect(await daily(s.vessel.id)).toBe(1);
+    // Harbor's rows are tried again a few hours later.
+    expect(await runDailyCoetha(at(7 * 60))).toMatchObject({ ran: 1 });
+    expect(await daily(s.harbor.id)).toBe(2);
+  });
+});

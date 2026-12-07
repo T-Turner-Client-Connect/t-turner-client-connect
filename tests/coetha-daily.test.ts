@@ -61,7 +61,15 @@ describe("Coetha's daily bookkeeping (standing authorization)", () => {
     expect((await prisma.bankTransaction.findUniqueOrThrow({ where: { id: sure.t.id } })).status).toBe("POSTED");
     expect((await prisma.coethaProposal.findUniqueOrThrow({ where: { id: unsure.p.id } })).status).toBe("PROPOSED");
     expect((await prisma.bankTransaction.findUniqueOrThrow({ where: { id: dup.t.id } })).status).toBe("UNREVIEWED");
-    // Once a day per business.
+    // Nothing new since the last pass: nothing to do.
+    expect(await runDailyCoethaBookkeeping()).toMatchObject({ ran: 0 });
+    // Continuous: a new transaction Coetha categorizes posts on the next pass, the same day.
+    const later = await w.row("Fictional Printer Ink", -4200, 0.95);
+    expect(await runDailyCoethaBookkeeping()).toMatchObject({ ran: 1, posted: 1 });
+    expect((await prisma.bankTransaction.findUniqueOrThrow({ where: { id: later.t.id } })).status).toBe("POSTED");
+    // Held and uncertain rows stay as they were; nothing posts twice.
+    expect((await prisma.bankTransaction.findUniqueOrThrow({ where: { id: dup.t.id } })).status).toBe("UNREVIEWED");
+    expect(await prisma.journalEntry.count({ where: { clientId: w.biz.id, source: { not: "OPENING" } } as never })).toBe(2);
     expect(await runDailyCoethaBookkeeping()).toMatchObject({ ran: 0 });
   });
 
