@@ -69,6 +69,17 @@ export async function postingException(clientId: string, row: Row, target: Targe
   return null;
 }
 
+/** Whether anything that can let a transaction post arrived since `since`. */
+export async function newWorkSince(clientId: string, since: Date) {
+  const [props, owned, docs, rows] = await Promise.all([
+    prisma.coethaProposal.count({ where: { clientId, kind: "CATEGORY", status: "PROPOSED", createdAt: { gt: since } } }),
+    prisma.auditLog.count({ where: { clientId, action: { startsWith: "banking.account_ownership" }, createdAt: { gt: since } } }),
+    prisma.document.count({ where: { clientId, createdAt: { gt: since }, deletedAt: null } }),
+    prisma.bankTransaction.count({ where: { clientId, createdAt: { gt: since } } }),
+  ]);
+  return props + owned + docs + rows > 0;
+}
+
 export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number; clientIds?: string[]; force?: boolean } = {}) {
   const started = Date.now();
   const budget = opts.budgetMs ?? 20_000;
@@ -83,9 +94,15 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
   const ids = (opts.clientIds ?? (await officeBookClientIds())).filter((id) => !optedOut.has(id));
   const dayAgo = new Date(now.getTime() - 20 * 3600_000);
   const out: { clientId: string; posted: number; reconciled: string[] }[] = [];
+  // Continuous: the client served longest ago goes first, so no client waits behind another.
+  const lastRuns = new Map((await prisma.auditLog.groupBy({ by: ["clientId"], where: { clientId: { in: ids }, action: "coetha.daily_bookkeeping" }, _max: { createdAt: true } })).map((g) => [g.clientId, g._max.createdAt]));
+  ids.sort((a, b) => (lastRuns.get(a)?.getTime() ?? 0) - (lastRuns.get(b)?.getTime() ?? 0));
   for (const clientId of ids) {
     if (Date.now() - started > budget) break;
-    if (!opts.force && (await prisma.auditLog.count({ where: { clientId, action: "coetha.daily_bookkeeping", createdAt: { gt: dayAgo } } }))) continue;
+    // A full pass at least daily; in between, whenever there is new work since the last pass (new
+    // categories from Coetha, an account verified, a document such as a payroll report).
+    const last = lastRuns.get(clientId) ?? null;
+    if (!opts.force && last && last > dayAgo && !(await newWorkSince(clientId, last))) continue;
     if (!(await prisma.ledgerBook.count({ where: { clientId } }))) continue;
     // A bank account recorded twice (registered twice, or connected twice with mirrored transactions) is consolidated to one GL first.
     const { autoConsolidateMirrored } = await import("./bank-consolidation");

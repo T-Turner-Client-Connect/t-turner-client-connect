@@ -297,25 +297,54 @@ export async function runCoetha(actor: Actor | null, clientId: string, opts: { t
  * statement imports, or a bank connection if one is ever turned on), at most once a day and 2
  * businesses an hour (each run must finish within the hosting time limit). Plaid is not needed.
  */
-export async function runDailyCoetha(now = new Date()) {
+/** Minutes between Coetha's categorizing runs for one client (continuous through the day). */
+export const CATEGORIZE_EVERY_MINUTES = 15;
+/** Hours before rows Coetha couldn't categorize are tried again. */
+export const BACKLOG_RETRY_HOURS = 6;
+
+/**
+ * Coetha categorizes, continuously: every client whose bank transactions include any she hasn't
+ * categorized yet (new from the bank feed or a backlog), at most every CATEGORIZE_EVERY_MINUTES,
+ * the client waiting longest first, within the time budget. One run at a time office-wide.
+ */
+export async function runDailyCoetha(now = new Date(), opts: { budgetMs?: number; maxClients?: number } = {}) {
   const s = await coethaStatus();
   if (!s.ready) return { ran: 0, failed: 0, skipped: s.enabled ? "no API key" : "switched off" };
-  // Clients who prefer no Coetha are never picked.
-  const optedOut = await optedOutClientIds();
-  const books = await prisma.ledgerBook.findMany({ where: { clientId: { in: (await officeBookClientIds()).filter((id) => !optedOut.has(id)) } }, select: { clientId: true, coethaRuns: { orderBy: { startedAt: "desc" }, take: 1, select: { startedAt: true } } } });
-  const due: string[] = [];
-  for (const b of books) {
-    const last = b.coethaRuns[0]?.startedAt ?? null;
-    if (last && now.getTime() - last.getTime() < 20 * 3600_000) continue;
-    const fresh = await prisma.bankTransaction.count({ where: { clientId: b.clientId, status: "UNREVIEWED", ...(last ? { createdAt: { gt: last } } : {}) } });
-    if (fresh) due.push(b.clientId);
-    if (due.length >= 2) break;
+  const started = Date.now();
+  const budget = opts.budgetMs ?? 20_000;
+  const lock = "coetha-categorize";
+  const until = new Date(now.getTime() + 10 * 60_000);
+  const got = await prisma.jobLock.updateMany({ where: { name: lock, lockedUntil: { lt: now } }, data: { lockedUntil: until } });
+  if (!got.count) { try { await prisma.jobLock.create({ data: { name: lock, lockedUntil: until } }); } catch { return { ran: 0, failed: 0, skipped: "another run is in progress" }; } }
+  try {
+    // Clients who prefer no Coetha are never picked.
+    const optedOut = await optedOutClientIds();
+    const books = await prisma.ledgerBook.findMany({ where: { clientId: { in: (await officeBookClientIds()).filter((id) => !optedOut.has(id)) } }, select: { clientId: true, coethaRuns: { orderBy: { startedAt: "desc" }, take: 1, select: { id: true, startedAt: true } } } });
+    books.sort((a, b) => (a.coethaRuns[0]?.startedAt.getTime() ?? 0) - (b.coethaRuns[0]?.startedAt.getTime() ?? 0));
+    let ran = 0, failed = 0;
+    for (const b of books) {
+      if (Date.now() - started > budget || ran + failed >= (opts.maxClients ?? 3)) break;
+      const last = b.coethaRuns[0]?.startedAt ?? null;
+      if (last && now.getTime() - last.getTime() < CATEGORIZE_EVERY_MINUTES * 60_000) continue;
+      // Waiting transactions she hasn't categorized (no open category proposal).
+      const open = await prisma.bankTransaction.findMany({ where: { clientId: b.clientId, status: "UNREVIEWED" }, select: { id: true } });
+      if (!open.length) continue;
+      const drafted = await prisma.coethaProposal.findMany({ where: { clientId: b.clientId, kind: "CATEGORY", status: "PROPOSED", bankTransactionId: { in: open.map((o) => o.id) } }, distinct: ["bankTransactionId"], select: { bankTransactionId: true } });
+      if (drafted.length >= open.length) continue;
+      // A backlog keeps going every 15 minutes while her runs make progress; rows she couldn't
+      // categorize at all are tried again every few hours (not every 15 minutes), new rows at once.
+      if (last) {
+        const draftedIds = new Set(drafted.map((d) => d.bankTransactionId));
+        const fresh = await prisma.bankTransaction.count({ where: { id: { in: open.filter((o) => !draftedIds.has(o.id)).map((o) => o.id) }, createdAt: { gt: last } } });
+        const progressed = await prisma.coethaProposal.count({ where: { runId: b.coethaRuns[0].id, kind: "CATEGORY" } });
+        if (!fresh && !progressed && now.getTime() - last.getTime() < BACKLOG_RETRY_HOURS * 3600_000) continue;
+      }
+      try { await runCoetha(null, b.clientId, { trigger: "DAILY" }); ran++; } catch { failed++; }
+    }
+    return { ran, failed };
+  } finally {
+    await prisma.jobLock.updateMany({ where: { name: lock }, data: { lockedUntil: new Date(0) } }).catch(() => {});
   }
-  let ran = 0, failed = 0;
-  for (const clientId of due) {
-    try { await runCoetha(null, clientId, { trigger: "DAILY" }); ran++; } catch { failed++; }
-  }
-  return { ran, failed };
 }
 
 // --- Tabitha's decisions ------------------------------------------------------------------------

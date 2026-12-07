@@ -493,13 +493,22 @@ export async function retrieveNow(actor: Actor, clientId: string) {
   return total;
 }
 
+/** Minutes between bank retrievals for one connection: hourly through the business day (6 am to 9 pm Central), every 6 hours overnight. Plaid webhooks pull new transactions in between, as soon as the bank has them. */
+export function retrievalEveryMinutes(now = new Date()) {
+  const h = Number(now.toLocaleString("en-US", { timeZone: "America/Chicago", hour: "numeric", hour12: false })) % 24;
+  return h >= 6 && h < 21 ? 55 : 6 * 60;
+}
+
 /**
- * The scheduled run (from the hourly automations cron): every active (or last-failed)
- * connection of every Managed Business not retrieved successfully in the last 20 hours, so each
- * one is pulled at least once a day. Connections that need the client to sign in again are
- * skipped (they'd only fail) and stay flagged. Never overlaps with itself.
+ * The scheduled run (every 15 minutes, from Coetha's cron; also the hourly automations cron):
+ * every active connection of every business the office keeps books for that is due by
+ * retrievalEveryMinutes, and a connection whose last attempt failed again after 15 minutes.
+ * Connections that need the client to sign in again are skipped (they'd only fail) and stay
+ * flagged. Pending bank transactions are never stored or posted; they arrive once the bank posts
+ * them. Never overlaps with itself; within a time budget, oldest first.
  */
-export async function runDailyBankRetrieval(now = new Date()) {
+export async function runDailyBankRetrieval(now = new Date(), opts: { budgetMs?: number } = {}) {
+  const started = Date.now();
   const mode = await currentPlaidMode();
   const env = envOfMode(mode);
   if (!env) return { ok: 0, failed: 0, skipped: mode };
@@ -514,13 +523,14 @@ export async function runDailyBankRetrieval(now = new Date()) {
     // Every business the office keeps books for (Managed Business or active Bookkeeping Client).
     const managed = await officeBookClientIds();
     const due = await prisma.bankConnection.findMany({
-      where: { environment: env, status: { in: ["ACTIVE", "ERROR"] }, clientId: { in: managed }, OR: [{ lastSuccessAt: null }, { cursor: null }, { lastSuccessAt: { lt: new Date(now.getTime() - 20 * 3600_000) } }] },
+      where: { environment: env, status: { in: ["ACTIVE", "ERROR"] }, clientId: { in: managed }, OR: [{ lastSuccessAt: null }, { cursor: null }, { lastSuccessAt: { lt: new Date(now.getTime() - retrievalEveryMinutes(now) * 60_000) } }, { status: "ERROR", lastAttemptAt: { lt: new Date(now.getTime() - 15 * 60_000) } }] },
       orderBy: [{ lastSuccessAt: { sort: "asc", nulls: "first" } }],
       select: { id: true },
       take: 200,
     });
     let ok = 0, failed = 0;
     for (const c of due) {
+      if (opts.budgetMs && Date.now() - started > opts.budgetMs) break;
       try { await syncConnection(c.id, "DAILY"); ok++; } catch { failed++; }
     }
     return { ok, failed, environment: env };
