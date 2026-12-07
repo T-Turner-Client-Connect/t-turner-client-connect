@@ -84,7 +84,7 @@ async function books(o: Awaited<ReturnType<typeof office>>, names: string[]) {
 }
 
 describe("daily Coetha run works from CSV imports (no Plaid) and has no notice gate", () => {
-  it("picks CSV-only businesses with fresh rows; keeps 20-hour spacing, 2 per hour, opt-out, switch and key", async () => {
+  it("picks CSV-only businesses with uncategorized rows; 15-minute spacing, a few per run, opt-out, switch and key", async () => {
     const o = await office();
     const [a, b, c, d] = await books(o, ["Alder Pretend LLC", "Birch Pretend LLC", "Cedar Pretend LLC", "Dogwood Pretend LLC"]);
     expect(await prisma.bankTransaction.count({ where: { source: { not: "CSV" } } })).toBe(0);
@@ -97,17 +97,16 @@ describe("daily Coetha run works from CSV imports (no Plaid) and has no notice g
 
     await setCoethaOptOut(o.tabitha, d.id, { toldOn: "2026-11-03", via: "PHONE" });
     const first = await runDailyCoetha();
-    expect(first).toMatchObject({ ran: 2, failed: 0 }); // at most 2 an hour
-    const second = await runDailyCoetha();
-    expect(second).toMatchObject({ ran: 1, failed: 0 }); // the third; the opted-out client is never picked
-    expect(await runDailyCoetha()).toMatchObject({ ran: 0 }); // all ran within 20 hours
+    expect(first).toMatchObject({ ran: 3, failed: 0 }); // up to 3 a run; the opted-out client is never picked
+    expect(await runDailyCoetha()).toMatchObject({ ran: 0 }); // nothing left uncategorized
     const ran = new Set((await prisma.coethaRun.findMany({ select: { clientId: true } })).map((r) => r.clientId));
     expect(ran).toEqual(new Set([a.id, b.id, c.id]));
     expect(calls).toHaveLength(3);
 
-    // A new CSV import after the run, 21 hours later, is picked up again; no new rows, no run.
+    // A new CSV import is picked up on a run 15 minutes later (not the next day); the others have nothing new.
     await importBankCsv(o.tabitha, a.id, a.checking, { fileName: "nov.csv", text: CSV(["11/02/2026,PAPER PRETEND CO,-12.00"]) });
-    const later = new Date(Date.now() + 21 * 3600_000);
+    expect(await runDailyCoetha()).toMatchObject({ ran: 0 }); // ran under 15 minutes ago
+    const later = new Date(Date.now() + 16 * 60_000);
     expect(await runDailyCoetha(later)).toMatchObject({ ran: 1 });
     expect(await prisma.coethaRun.count({ where: { clientId: a.id } })).toBe(2);
     // Manual runs need no letter either; the opt-out still wins.
