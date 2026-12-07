@@ -503,5 +503,10 @@ export async function runBankRecordsTool(clientId: string) {
       stillNecessary: e.remaining,
     });
   }
-  return { asOf: centralDay(new Date()), accounts: out, rule: "Three separate problems: missing ownership evidence blocks only automatic posting for that account; an unconfirmed opening balance blocks only the opening entry; missing month-end evidence blocks only marking that month reconciled. Everything else that is supported is done." };
+  // The same figures the client's dashboard shows (bank-reported balance, books cash, the month's
+  // transaction counts and completeness), so Coetha and the dashboard always agree.
+  const { dashboardFigures } = await import("./dashboard-figures");
+  const now = centralDay(new Date()).slice(0, 7);
+  const dashboard = await dashboardFigures(clientId, now).catch(() => null);
+  return { asOf: centralDay(new Date()), dashboard, accounts: out, rule: "Three separate problems: missing ownership evidence blocks only automatic posting for that account; an unconfirmed opening balance blocks only the opening entry; missing month-end evidence blocks only marking that month reconciled. Everything else that is supported is done." };
 }
