@@ -9,6 +9,7 @@ import { readPackageTable } from "@/lib/statement-package";
 import { compareWithReference, familyPostingsToUndo, judgmentDraftIds, judgmentGroups, matchingDraftIds, matchVendors, prepareFromRecords, routineSummary, saveReferenceStatements, undoFamilyPostings, vendorKey } from "@/lib/services/coetha-records";
 import { decideCoethaProposals, runDiagnostic } from "@/lib/services/coetha";
 import { ForbiddenError } from "@/lib/auth/actor";
+import { staffUploadDocument } from "@/lib/services/documents";
 
 // A fictional business and its fictional completed statements (January–March).
 const PACKAGE = [
@@ -81,6 +82,15 @@ describe("Coetha prepares the books from a business's completed financial statem
     return { tabitha, staff, biz };
   }
 
+  // What payroll needs before it posts, even on Tabitha's own approval: the tax classification and
+  // each month's payroll report on file (fictional registers).
+  async function payrollRecordsOnFile(w: Awaited<ReturnType<typeof world>>) {
+    await prisma.bookkeepingProfile.update({ where: { clientId: w.biz.id }, data: { taxClassification: "FORM_1120S" } });
+    for (const m of [1, 2, 3, 4]) {
+      await staffUploadDocument(w.tabitha, { clientId: w.biz.id, category: "BOOKKEEPING", title: `Payroll register 2026-0${m} (fictional)`, year: 2026, month: m, visibility: "STAFF_ONLY", docType: "PAYROLL_REPORT", bytes: await pdf(["Payroll register (fictional)", `Pay period 2026-0${m}`]), originalName: `payroll-2026-0${m}.pdf`, notify: false });
+    }
+  }
+
   it("reads the monthly P&L lines exactly as printed (totals and net skipped)", () => {
     const t = readPackageTable(PACKAGE)!;
     expect(t.months).toEqual(["2026-01", "2026-02", "2026-03"]);
@@ -128,7 +138,13 @@ describe("Coetha prepares the books from a business's completed financial statem
     expect(ids).toHaveLength(16);
     await expect(decideCoethaProposals(w.staff, w.biz.id, "APPROVE", ids.map((id) => ({ id })))).rejects.toBeInstanceOf(ForbiddenError);
     const res = await decideCoethaProposals(w.tabitha, w.biz.id, "APPROVE", ids.map((id) => ({ id })));
-    expect(res.filter((x) => x.result === "APPROVED")).toHaveLength(16);
+    // Payroll waits for the tax classification and the month's payroll report, even on Tabitha's approval.
+    const waiting = res.filter((x) => x.result !== "APPROVED");
+    expect(waiting).toHaveLength(7);
+    expect(waiting.every((x) => /tax classification isn't set/.test(x.message ?? ""))).toBe(true);
+    await payrollRecordsOnFile(w);
+    const res2 = await decideCoethaProposals(w.tabitha, w.biz.id, "APPROVE", waiting.map((x) => ({ id: x.id })));
+    expect([...res, ...res2].filter((x) => x.result === "APPROVED")).toHaveLength(16);
     expect(await prisma.bankTransaction.count({ where: { clientId: w.biz.id, status: "UNREVIEWED" } })).toBe(4);
 
     // Compared with the statements: every matched line agrees; only the owner-transfer line waits.
@@ -231,6 +247,7 @@ describe("Coetha prepares the books from a business's completed financial statem
     expect(sum.find((r) => r.account === "Catering Sales — Example Events")).toMatchObject({ count: 3, inCents: 1550000, outCents: 0 });
     const res = await decideCoethaProposals(w.tabitha, w.biz.id, "APPROVE", ids.map((id) => ({ id })));
     expect(res.every((r) => r.result === "APPROVED")).toBe(true);
+    await payrollRecordsOnFile(w);
     await decideCoethaProposals(w.tabitha, w.biz.id, "APPROVE", (await matchingDraftIds(w.biz.id)).map((id) => ({ id })));
     const cmp = (await compareWithReference(w.tabitha, w.biz.id))!;
     expect(cmp.months.map((m) => m.agrees)).toEqual([true, true, true]);
