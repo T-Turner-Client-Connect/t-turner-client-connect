@@ -8,7 +8,7 @@ import { Badge, Button, Card, Notice, PageHeader } from "@/components/ui";
 import { SelectAll } from "@/components/bk/select-all";
 import { downloadToken } from "@/lib/services/documents";
 import { reviewQueue, vendorText, type ReviewRow } from "@/lib/services/exception-review";
-import { approveOneAction, bulkExceptionsAction, notDuplicateAction, saveRuleAction } from "@/app/actions/exception-review";
+import { approveOneAction, bulkExceptionsAction, notDuplicateAction, resolvePayrollReportAction, saveRuleAction } from "@/app/actions/exception-review";
 
 export const metadata = { title: "Exceptions Review" };
 
@@ -117,6 +117,30 @@ export default async function ExceptionsReviewPage({ params }: { params: Promise
         {renderSection("Needs your judgment", q.decisions, "decisions", true, "Coetha's proposal and confidence are shown; choose or correct the category and approve.")}
         {renderSection("Missing supporting records", q.records, "records", false, "Coetha posts these as soon as the record arrives (the month's payroll report, or the account's ownership evidence on Account verification). Select rows to ask the client.")}
         {renderSection("Held", q.held, "held", false, "Explicitly held. They stay held until the hold is released on the Books page.")}
+        {q.payroll.length > 0 && (
+          <Card title={`Payroll — needs your judgment (${q.payroll.length})`}>
+            <p className="text-sm text-slate-700">Coetha imports the payroll reports on file, posts each pay run the report supports, and clears the bank&apos;s matching payroll withdrawals. These are the ones she can&apos;t resolve from the records.</p>
+            <ul className="mt-2 divide-y divide-ivory-200" data-testid="payroll-exceptions">
+              {q.payroll.map((p) => (
+                <li key={`${p.kind}:${p.id}`} className="py-2 text-sm">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <Badge tone={p.kind === "RUN" ? "amber" : "gray"}>{p.kind === "RUN" ? "Pay run" : "Payroll report"}</Badge>
+                    <span className="font-medium text-navy-900">{p.title}</span>
+                    {p.amountCents !== null && <span className="text-slate-600">gross {usd(p.amountCents)}</span>}
+                    {p.kind === "RUN" ? <Link className="ml-auto underline" href={`${base}/payroll/${p.id}`}>Open pay run</Link> : <Link className="ml-auto underline" href={`${base}/payroll`}>Payroll page</Link>}
+                  </div>
+                  <p className="mt-1 text-slate-700">{p.reason}</p>
+                  {p.kind === "REPORT" && q.canApprove && (
+                    <ActionForm action={resolvePayrollReportAction.bind(null, clientId, p.id)} className="mt-1 flex flex-wrap gap-2">
+                      <input name="note" className="input w-72 py-1 text-sm" placeholder="What you did (e.g. discarded the wrong run)" aria-label="Resolution note" required />
+                      <Button type="submit" variant="secondary">Mark resolved</Button>
+                    </ActionForm>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </Card>
+        )}
         <details className="rounded-2xl bg-white p-4 ring-1 ring-ivory-200">
           <summary className="cursor-pointer font-semibold text-navy-900">With Coetha — not categorized yet ({q.awaiting.length})</summary>
           <p className="mt-1 text-sm text-slate-700">Coetha is working through these (continuously, all clients). You may categorize one yourself.</p>

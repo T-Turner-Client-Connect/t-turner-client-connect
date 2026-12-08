@@ -59,14 +59,84 @@ export async function setTaxClassification(actor: Actor, clientId: string, input
   });
 }
 
-export async function taxProfile(clientId: string) {
-  const [p, c, book] = await Promise.all([
+/**
+ * The tax profile as of a date (default: today, Central time). `classification` is the one in
+ * force on that date: the profile's own classification, unless a dated election (TaxElection)
+ * took effect on or before it. `recorded` is the profile's classification itself; `elections`
+ * are the dated elections, planned or in effect (cancelled ones left out).
+ */
+export async function taxProfile(clientId: string, asOf?: Date | string) {
+  const [p, c, book, elections] = await Promise.all([
     prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true, taxClassificationAt: true, accountingBasis: true, workingYear: true } }),
     prisma.client.findUnique({ where: { id: clientId }, select: { fiscalYearEnd: true, entityType: true } }),
     prisma.ledgerBook.findUnique({ where: { clientId }, select: { basis: true } }),
+    activeElections(clientId),
   ]);
-  const classification = isTaxClassification(p?.taxClassification) ? p!.taxClassification as TaxClassification : null;
-  return { classification, label: classification ? TAX_CLASSIFICATIONS[classification].label : null, setAt: p?.taxClassificationAt ?? null, basis: p?.accountingBasis ?? book?.basis ?? null, fiscalYearEnd: c?.fiscalYearEnd ?? 12, taxYear: p?.workingYear ?? null, entityType: c?.entityType ?? null };
+  const recorded = isTaxClassification(p?.taxClassification) ? p!.taxClassification as TaxClassification : null;
+  const on = ymdOf(asOf ?? todayYmd());
+  const classification = classificationAt(recorded, elections, on);
+  return {
+    classification, recorded, asOf: on,
+    label: classification ? TAX_CLASSIFICATIONS[classification].label : null, setAt: p?.taxClassificationAt ?? null, basis: p?.accountingBasis ?? book?.basis ?? null, fiscalYearEnd: c?.fiscalYearEnd ?? 12, taxYear: p?.workingYear ?? null, entityType: c?.entityType ?? null,
+    elections: elections.map((e) => ({ id: e.id, classification: e.classification as TaxClassification, label: TAX_CLASSIFICATIONS[e.classification as TaxClassification]?.label ?? e.classification, effectiveDate: ymdOf(e.effectiveDate), inEffect: ymdOf(e.effectiveDate) <= on, note: e.note, priorClassification: e.priorClassification })),
+  };
+}
+
+// --- Dated elections ------------------------------------------------------------------------
+
+const todayYmd = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
+const ymdOf = (d: Date | string) => (typeof d === "string" ? d.slice(0, 10) : d.toISOString().slice(0, 10));
+
+async function activeElections(clientId: string) {
+  return prisma.taxElection.findMany({ where: { clientId, cancelledAt: null }, orderBy: { effectiveDate: "asc" } });
+}
+
+function classificationAt(recorded: TaxClassification | null, elections: { classification: string; effectiveDate: Date }[], ymd: string): TaxClassification | null {
+  let cls = recorded;
+  for (const e of elections) if (ymdOf(e.effectiveDate) <= ymd && isTaxClassification(e.classification)) cls = e.classification;
+  return cls;
+}
+
+/**
+ * The classification in force on any date, for posting checks over many rows: the profile's
+ * classification before the earliest election, each election from its effective date on.
+ * Never retroactive: an election changes nothing dated before it.
+ */
+export async function classificationTimeline(clientId: string) {
+  const [p, elections] = await Promise.all([prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } }), activeElections(clientId)]);
+  const recorded = isTaxClassification(p?.taxClassification) ? (p!.taxClassification as TaxClassification) : null;
+  return (d: Date | string) => classificationAt(recorded, elections, ymdOf(d));
+}
+
+/**
+ * Records a dated election (Tabitha only), e.g. S-corporation treatment effective 2027-01-01. The
+ * profile's classification is left as is (it stays in force before the effective date) and
+ * nothing already posted is reclassified.
+ */
+export async function recordTaxElection(actor: Actor, clientId: string, input: { classification: string; effectiveDate: string; note?: string | null }) {
+  await assertTabithaApproves(actor, "or record a business's tax election");
+  if (!isTaxClassification(input.classification) || input.classification === "OTHER_REVIEW") throw new ValidationError("Choose the classification elected.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.effectiveDate) || Number.isNaN(Date.parse(`${input.effectiveDate}T00:00:00Z`))) throw new ValidationError("Enter the effective date.");
+  const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });
+  if (!profile) throw new ValidationError("Add this business as a Bookkeeping Client first.");
+  if (await prisma.taxElection.count({ where: { clientId, cancelledAt: null, effectiveDate: new Date(`${input.effectiveDate}T00:00:00Z`) } })) throw new ValidationError(`An election effective ${input.effectiveDate} is already recorded. Cancel it first to change it.`);
+  return prisma.$transaction(async (tx) => {
+    const e = await tx.taxElection.create({ data: { clientId, classification: input.classification, effectiveDate: new Date(`${input.effectiveDate}T00:00:00Z`), priorClassification: profile.taxClassification, note: input.note?.trim().slice(0, 300) || null, createdById: actor.id } });
+    await audit(tx, { actorId: actor.id, action: "business.tax_election_recorded", entityType: "TaxElection", entityId: e.id, clientId, details: { classification: input.classification, effectiveDate: input.effectiveDate, classificationBefore: profile.taxClassification, note: e.note } });
+    return e;
+  });
+}
+
+/** Cancels a recorded election (kept, with the reason). Tabitha only. */
+export async function cancelTaxElection(actor: Actor, clientId: string, electionId: string, reason: string) {
+  await assertTabithaApproves(actor, "or cancel a business's tax election");
+  if (!reason.trim()) throw new ValidationError("Say why the election is cancelled.");
+  const e = await prisma.taxElection.findFirst({ where: { id: electionId, clientId, cancelledAt: null } });
+  if (!e) throw new ValidationError("Election not found.");
+  await prisma.$transaction(async (tx) => {
+    await tx.taxElection.update({ where: { id: e.id }, data: { cancelledAt: new Date(), cancelledById: actor.id, cancelReason: reason.trim().slice(0, 300) } });
+    await audit(tx, { actorId: actor.id, action: "business.tax_election_cancelled", entityType: "TaxElection", entityId: e.id, clientId, details: { classification: e.classification, effectiveDate: ymdOf(e.effectiveDate), reason: reason.trim().slice(0, 300) } });
+  });
 }
 
 /** The classification the recorded entity type implies (used by Coetha's consistency check). */

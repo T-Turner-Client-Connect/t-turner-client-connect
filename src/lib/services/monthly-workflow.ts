@@ -171,7 +171,8 @@ async function buildRecommendations(clientId: string, y: number, m: number): Pro
   const out: Rec[] = [];
   const book = await prisma.ledgerBook.findUnique({ where: { clientId } });
   if (!book) return out;
-  const tp = await taxProfile(clientId);
+  // The classification in force for this month (a dated election applies from its effective date only).
+  const tp = await taxProfile(clientId, monthEnd(y, m));
   const accounts = await prisma.ledgerAccount.findMany({ where: { clientId, active: true } });
   const acct = (id: string) => accounts.find((a) => a.id === id);
   const ref = (a: { id: string; code: string; name: string } | undefined) => (a ? [{ id: a.id, code: a.code, name: a.name }] : []);
@@ -256,11 +257,11 @@ async function buildRecommendations(clientId: string, y: number, m: number): Pro
 async function classificationRecommendation(clientId: string) {
   const tp = await taxProfile(clientId);
   const implied = classificationForEntity(tp.entityType);
-  if (!implied || implied === tp.classification) return null;
+  if (!implied || implied === tp.recorded) return null;
   return {
-    key: `classification:${tp.classification ?? "none"}->${implied}`,
-    current: tp.classification, recommended: implied,
-    found: tp.classification ? `The business is classified as ${TAX_CLASSIFICATIONS[tp.classification].label}, but its recorded entity type is ${tp.entityType}.` : `No tax classification is set; the recorded entity type is ${tp.entityType}.`,
+    key: `classification:${tp.recorded ?? "none"}->${implied}`,
+    current: tp.recorded, recommended: implied,
+    found: tp.recorded ? `The business is classified as ${TAX_CLASSIFICATIONS[tp.recorded].label}, but its recorded entity type is ${tp.entityType}.` : `No tax classification is set; the recorded entity type is ${tp.entityType}.`,
     why: "Coetha applies different equity and compensation rules for each classification (owner draws, shareholder distributions, partner draws, guaranteed payments, payroll).",
     correction: `Set the classification to ${TAX_CLASSIFICATIONS[implied].label} if that is how the business files.`,
     impact: "No change to the numbers; equity and compensation are reviewed under the right rules.",

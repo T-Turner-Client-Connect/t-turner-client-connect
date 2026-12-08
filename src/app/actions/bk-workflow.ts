@@ -276,3 +276,24 @@ export async function removeDuplicateAccountAction(clientId: string, last4: stri
     return parts.filter(Boolean).join(" ");
   });
 }
+
+/** Records a dated tax election (e.g. S corporation effective 2027-01-01). Tabitha only; nothing earlier changes. */
+export async function recordTaxElectionAction(clientId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { recordTaxElection } = await import("@/lib/services/tax-classification");
+    await recordTaxElection(actor, clientId, { classification: str(fd, "classification"), effectiveDate: str(fd, "effectiveDate"), note: str(fd, "note") || null });
+    refresh(clientId);
+    return "Election recorded. It applies from its effective date only; earlier activity keeps the current classification.";
+  });
+}
+
+export async function cancelTaxElectionAction(clientId: string, electionId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { cancelTaxElection } = await import("@/lib/services/tax-classification");
+    await cancelTaxElection(actor, clientId, electionId, str(fd, "reason"));
+    refresh(clientId);
+    return "Election cancelled (kept on record with your reason).";
+  });
+}
