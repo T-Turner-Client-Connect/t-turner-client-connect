@@ -6,6 +6,8 @@ import { runDailyCoethaBookkeeping } from "@/lib/services/coetha-daily";
 import { runYearEndStatements } from "@/lib/services/coetha-year-end";
 import { runDailyBankRetrieval } from "@/lib/services/banking";
 import { kickBackgroundCategorizing, runDailyCoetha } from "@/lib/services/coetha";
+import { runBriefings } from "@/lib/services/coetha-briefing";
+import { recordTechnicalProblem } from "@/lib/services/technical-reports";
 
 // Every 15 minutes (netlify/functions/coetha-daily-cron.mts): Coetha's monthly monitor (statements, drafted
 // questions, recommendations) for every month of the year not reconciled yet, then her daily
@@ -30,21 +32,28 @@ export async function POST(req: Request) {
     try { await prisma.jobLock.create({ data: { name: "coetha-daily", lockedUntil: until, runId } }); } catch { return Response.json({ skipped: "another run is in progress" }); }
   }
   try {
-    const fail = (e: unknown) => ({ error: e instanceof Error ? e.message : "failed" });
+    // A part that fails is recorded for IT; the other parts still run.
+    const failIn = (area: string) => async (e: unknown) => {
+      await recordTechnicalProblem({ area: `Scheduled work: ${area}`, what: "This part of Coetha's scheduled work failed; it runs again on the next tick.", error: e }).catch(() => {});
+      return { error: e instanceof Error ? e.message : "failed" };
+    };
+    const fail = failIn("Coetha's scheduled work");
     // Continuous through the day: this runs every 15 minutes. The first run of each hour does the
     // monthly work (the prior year's December statement, which verifies accounts and gives the
     // opening balance, and the month-end monitor); the others pull bank updates and categorize.
     const hourly = now.getUTCMinutes() < 15;
-    const yearEnd = hourly ? await runYearEndStatements(new Date(), { budgetMs: 6_000 }).catch(fail) : null;
-    const monitor = hourly ? await runDailyWorkflowMonitor(new Date(), { budgetMs: 8_000 }).catch(fail) : null;
-    const retrieval = hourly ? null : await runDailyBankRetrieval(new Date(), { budgetMs: 6_000 }).catch(fail);
+    const yearEnd = hourly ? await runYearEndStatements(new Date(), { budgetMs: 6_000 }).catch(failIn("year-end statements")) : null;
+    const monitor = hourly ? await runDailyWorkflowMonitor(new Date(), { budgetMs: 8_000 }).catch(failIn("monthly monitor")) : null;
+    const retrieval = hourly ? null : await runDailyBankRetrieval(new Date(), { budgetMs: 6_000 }).catch(failIn("bank retrieval"));
     // Posting: every client with new work since its last pass (and every client at least daily).
-    const bookkeeping = await runDailyCoethaBookkeeping(new Date(), { budgetMs: 8_000 }).catch(fail);
+    const bookkeeping = await runDailyCoethaBookkeeping(new Date(), { budgetMs: 8_000 }).catch(failIn("daily bookkeeping"));
     // Every tick (hourly ones too) starts the background worker, which categorizes and posts client
     // after client until all are caught up; where it can't be started, one client is done here.
     const categorized = (await kickBackgroundCategorizing()) ? { background: "started" } : hourly ? null : await runDailyCoetha(new Date(), { budgetMs: 1_000, maxClients: 1 }).catch(fail);
-    await heartbeat("coetha:daily", { yearEnd, monitor, retrieval, bookkeeping, categorized } as Record<string, unknown>).catch(() => {});
-    return Response.json({ yearEnd, monitor, retrieval, bookkeeping, categorized });
+    // Coetha's updates to Tabitha, in each business's chat (hourly; only when something changed).
+    const updates = hourly ? await runBriefings(new Date(), { budgetMs: 4_000 }).catch(failIn("Coetha's updates")) : null;
+    await heartbeat("coetha:daily", { yearEnd, monitor, retrieval, bookkeeping, categorized, updates } as Record<string, unknown>).catch(() => {});
+    return Response.json({ yearEnd, monitor, retrieval, bookkeeping, categorized, updates });
   } finally {
     await prisma.jobLock.updateMany({ where: { name: "coetha-daily", runId }, data: { lockedUntil: new Date(0) } }).catch(() => {});
   }

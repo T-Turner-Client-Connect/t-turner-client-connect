@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { audit } from "@/lib/audit";
 import { optedOutClientIds } from "./coetha-opt-out";
 import { officeBookClientIds } from "./ledger";
+import { noteFailure } from "./technical-reports";
 
 /**
  * Coetha's daily bookkeeping, on her own, under Tabitha's standing authorization (Owner's Office →
@@ -54,7 +55,11 @@ export async function postingException(clientId: string, row: Row, target: Targe
   // A payroll provider's processing fee is an ordinary expense: it pays no one, so it needs neither
   // the payroll report nor the tax classification (owner compensation isn't involved).
   const processingFee = /\b(fees?|service\s*charge)\b/i.test(row.description) && !/wage|salar|officer|employer\s*tax|payroll\s*tax/i.test(target.name);
-  if ((PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) && !processingFee) {
+  // A combined "Payroll & Contract Labor" account also takes payments to contractors (a Zelle, a
+  // check), which no payroll report covers: posted there, a row is payroll only when the bank's
+  // description says so. A wage-only account is payroll whatever the description.
+  const wageAccount = PAYROLL_GL.test(target.name) && !/contract\s*labou?r|contractor/i.test(target.name);
+  if ((PAYROLL_DESC.test(row.description) || wageAccount) && !processingFee) {
     // The classification in force on the row's date: a dated election (e.g. S corporation from
     // 2027-01-01) never applies to earlier activity.
     const cls = ctx.classificationOn ? ctx.classificationOn(row.date) : ctx.classification ?? null;
@@ -173,7 +178,10 @@ export async function newWorkSince(clientId: string, since: Date) {
     prisma.document.count({ where: { clientId, createdAt: { gt: since }, deletedAt: null } }),
     prisma.bankTransaction.count({ where: { clientId, createdAt: { gt: since } } }),
   ]);
-  return props + owned + docs + rows > 0;
+  // Tabitha's answers in her conversation with Coetha (a classification, an owner, a release): the work picks up on its own.
+  const { DECISION_ACTIONS } = await import("./coetha-briefing");
+  const decided = await prisma.auditLog.count({ where: { clientId, action: { in: DECISION_ACTIONS }, createdAt: { gt: since } } });
+  return props + owned + docs + rows + decided > 0;
 }
 
 export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budgetMs?: number; clientIds?: string[]; force?: boolean } = {}) {
@@ -195,6 +203,8 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
   ids.sort((a, b) => (lastRuns.get(a)?.getTime() ?? 0) - (lastRuns.get(b)?.getTime() ?? 0));
   for (const clientId of ids) {
     if (Date.now() - started > budget) break;
+    // One business's failure is recorded for IT and never stops the others.
+    try {
     // A full pass at least daily; in between, whenever there is new work since the last pass (new
     // categories from Coetha, an account verified, a document such as a payroll report).
     const last = lastRuns.get(clientId) ?? null;
@@ -202,16 +212,16 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     if (!(await prisma.ledgerBook.count({ where: { clientId } }))) continue;
     // A bank account recorded twice (registered twice, or connected twice with mirrored transactions) is consolidated to one GL first.
     const { autoConsolidateMirrored } = await import("./bank-consolidation");
-    await autoConsolidateMirrored(owner, clientId).catch(() => null);
+    await autoConsolidateMirrored(owner, clientId).catch(noteFailure(clientId, "daily bookkeeping: consolidate mirrored accounts"));
     // Line each bank account's registry record up with the GL its Plaid feed uses, when the records prove it safe.
     const { alignRegistryWithFeeds } = await import("./bank-gl-alignment");
-    await alignRegistryWithFeeds(owner, clientId).catch(() => null);
+    await alignRegistryWithFeeds(owner, clientId).catch(noteFailure(clientId, "daily bookkeeping: align bank registry"));
     // Accounts not verified yet with a live bank feed are checked again first (a statement, an
     // export or other evidence may have arrived; for a bank without statements, its bank records).
     const pending = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, parentAccountId: null, ownershipStatus: "NOT_CHECKED", last4: { not: null } }, select: { id: true } });
     if (pending.length) {
       const { verifyAccount } = await import("./account-ownership");
-      for (const p of pending) await verifyAccount(null, p.id).catch(() => null);
+      for (const p of pending) await verifyAccount(null, p.id).catch(noteFailure(clientId, "daily bookkeeping: verify account"));
     }
     const verified = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "VERIFIED", ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!);
     // 0. Payroll: import the reports on file, post supported pay runs from them, and clear the bank's
@@ -221,7 +231,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     const held: Record<string, number> = {};
     if (Date.now() - started < budget) {
       const { runPayrollForClient } = await import("./payroll-auto");
-      const p = await runPayrollForClient(owner, clientId, { now }).catch(() => null);
+      const p = await runPayrollForClient(owner, clientId, { now }).catch(noteFailure(clientId, "daily bookkeeping: payroll"));
       if (p) { posted += p.rowsCleared; if (p.runsHeld || p.reportIssues) held.Payroll = (held.Payroll ?? 0) + p.runsHeld + p.reportIssues; }
     }
     // 1. Her own high-confidence categories, verified accounts only.
@@ -265,7 +275,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
     // 1b. Tabitha's verified vendor rules (saved in Exceptions Review), through the same safeguards.
     if (verified.length && Date.now() - started < budget) {
       const { applyVerifiedRules } = await import("./exception-review");
-      const r = await applyVerifiedRules(owner, clientId, { now }).catch(() => null);
+      const r = await applyVerifiedRules(owner, clientId, { now }).catch(noteFailure(clientId, "daily bookkeeping: verified vendor rules"));
       if (r) { posted += r.posted; if (r.refused.length) held.Rule = (held.Rule ?? 0) + r.refused.length; }
     }
     // 2. Ended months of the year not reconciled yet, oldest first (completes only on a matching statement).
@@ -278,13 +288,20 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
         const ym = `${y}-${String(month).padStart(2, "0")}`;
         const open = await prisma.accountReconciliation.count({ where: { clientId, year: y, month, status: { not: "APPROVED" } } });
         const any = await prisma.accountReconciliation.count({ where: { clientId, year: y, month } });
+        // Coetha's own requests the records now answer are closed first (audited), so the month
+        // never waits on something already on file.
+        const { closeSatisfiedRequests } = await import("./monthly-workflow");
+        await closeSatisfiedRequests(clientId, y, month).catch(() => null);
         if (any && !open) continue;
-        const r = await reconcileAccounts(owner, clientId, { month: ym }).catch(() => null);
+        const r = await reconcileAccounts(owner, clientId, { month: ym }).catch(noteFailure(clientId, "daily bookkeeping: reconcile"));
         if (r?.accounts.some((a) => a.completed?.startsWith("Reconciled"))) reconciled.push(ym);
       }
     }
     await audit(prisma, { actorId: owner.id, action: "coetha.daily_bookkeeping", entityType: "LedgerBook", entityId: clientId, clientId, details: { posted, held, reconciled, verifiedAccounts: verified.length } });
     out.push({ clientId, posted, reconciled });
+    } catch (err) {
+      await noteFailure(clientId, "daily bookkeeping")(err);
+    }
   }
   return { ran: out.length, posted: out.reduce((n, o) => n + o.posted, 0), reconciled: out.flatMap((o) => o.reconciled.map((m) => `${o.clientId}:${m}`)) };
 }

@@ -36,13 +36,19 @@ const STARTERS = [
 /** The chat's newest messages shown under the question box (the latest question and Coetha's answer), newest first. */
 const SHORT = 2;
 
-/** Coetha writes **bold** for headings and key figures; show it bold instead of the asterisks. */
+/**
+ * Coetha writes **bold** for headings and key figures, and [label](/path) for a link to the exact
+ * place in Client Connect. Only the app's own paths become links; anything else stays as text.
+ */
 function CoethaText({ text }: { text: string }) {
   return (
     <>
-      {text.split(/(\*\*[^*\n]+\*\*)/g).map((part, i) =>
-        /^\*\*[^*\n]+\*\*$/.test(part) ? <strong key={i} className="font-semibold">{part.slice(2, -2)}</strong> : <span key={i}>{part}</span>,
-      )}
+      {text.split(/(\*\*[^*\n]+\*\*|\[[^\]\n]{1,80}\]\(\/[^)\s]{0,300}\))/g).map((part, i) => {
+        if (/^\*\*[^*\n]+\*\*$/.test(part)) return <strong key={i} className="font-semibold">{part.slice(2, -2)}</strong>;
+        const link = /^\[([^\]]+)\]\((\/[^)\s]*)\)$/.exec(part);
+        if (link && !link[2].startsWith("//")) return <Link key={i} className="font-semibold underline" href={link[2]} data-testid="coetha-link">{link[1]}</Link>;
+        return <span key={i}>{part}</span>;
+      })}
     </>
   );
 }

@@ -86,6 +86,8 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     // Coetha & bank feeds: Tabitha's own on/off switches (owner only, not grantable).
     // Coetha Accounting Review: internal findings, requests and approvals across bookkeeping clients.
     // Exceptions: only what Coetha couldn't resolve, why, and what she checked (owner only).
+    // Coetha: Tabitha's inbox of Coetha's updates and questions for every bookkeeping client.
+    { href: "/owner/coetha", label: "Coetha", show: access.isOwner },
     { href: "/owner/exceptions", label: "Exceptions", show: access.isOwner },
     // Statements approval: each reconciled month's P&L and Balance Sheet; one Approve publishes them.
     { href: "/owner/statement-approvals", label: "Statements approval", show: access.isOwner },
@@ -94,6 +96,8 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     { href: "/owner/coetha-review", label: "Coetha Accounting Review", show: access.isOwner || c("coetha", "view") },
     { href: "/owner/automation", label: "Coetha & bank feeds", show: access.isOwner },
     { href: "/owner/bank-diagnostics", label: "Bank diagnostics", show: access.isOwner },
+    // Technical problems: software failures Coetha ran into, for IT support (owner only).
+    { href: "/owner/technical-problems", label: "Technical problems", show: access.isOwner },
     // Bank records: for banks that supply no statement, the evidence for each account's December 31
     // balance and Tabitha's one-time approval of the opening balance. Owner only.
     { href: "/owner/bank-records", label: "Bank records & opening", show: access.isOwner },
