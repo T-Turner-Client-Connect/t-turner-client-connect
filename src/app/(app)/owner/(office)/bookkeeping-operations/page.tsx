@@ -61,7 +61,7 @@ export default async function BookkeepingOperationsPage({ searchParams }: { sear
               <tr key={c.clientId} className="border-t border-ivory-200 align-top" data-testid="ops-client-row">
                 <td className="p-2">
                   <Link className="font-semibold text-navy-900 underline" href={`/owner/bookkeeping-operations?client=${c.clientId}`}>{c.name}</Link>
-                  {!c.hasBooks ? <div className="text-xs text-slate-500">No books set up</div> : null}
+                  {c.hasBooks ? <div className="text-xs"><Link className="underline" href={`/bookkeeping/${c.clientId}/exceptions`} data-testid="ops-review-link">Review exceptions</Link></div> : <div className="text-xs text-slate-500">No books set up</div>}
                   {c.optedOut ? <div className="text-xs text-slate-500">Prefers no Coetha</div> : null}
                 </td>
                 <td className="p-2">{c.waiting}</td>
@@ -93,6 +93,7 @@ export default async function BookkeepingOperationsPage({ searchParams }: { sear
       {pick && breakdown && (
         <div className="mt-6 space-y-4" data-testid="ops-breakdown">
           <h2 className="text-lg font-semibold text-navy-900">{pick.name}: why {breakdown.total} transaction{breakdown.total === 1 ? " is" : "s are"} waiting</h2>
+          <p><Link className="rounded-full bg-navy-900 px-4 py-2 text-sm font-semibold text-white" href={`/bookkeeping/${pick.clientId}/exceptions`}>Open Exceptions Review — select, correct and approve</Link></p>
           <p className="text-sm text-slate-700">Each waiting transaction is counted once, using the same checks as the posting pass. Ready rows post on the next pass (right after categorizing, and at least every 15 minutes when there is new work).</p>
           {BUCKETS.map((k) => {
             const b = breakdown.buckets[k];

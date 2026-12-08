@@ -446,6 +446,14 @@ export async function approveCoethaProposal(actor: Actor, clientId: string, prop
   }
   const recommended = p.kind === "CATEGORY" ? String(pl(p).accountId) : null;
   const chosen = p.kind === "CATEGORY" ? opts.accountId || recommended : null;
+  // Every category approval (one or in bulk, by Tabitha or under her standing authorization) goes
+  // through the same safeguards: holds, possible duplicates, the same transaction stored twice,
+  // payroll exceptions and the opening-balance period.
+  if (p.kind === "CATEGORY") {
+    const { postingGate } = await import("./coetha-daily");
+    const blocked = (await postingGate(clientId, [{ rowId: p.bankTransactionId!, accountId: chosen }])).get(p.bankTransactionId!);
+    if (blocked) throw new ValidationError(blocked);
+  }
   const out = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"coetha-proposal:" + p.id}))`;
     const claimed = await tx.coethaProposal.updateMany({ where: { id: p.id, clientId, status: "PROPOSED" }, data: { status: "APPROVED", decidedById: actor.id, decidedAt: new Date(), decisionNote: note, approvedAccountId: chosen } });

@@ -45,6 +45,7 @@ import {
   Banknote,
   FileSignature,
   MailQuestionMark,
+  ListChecks,
 } from "lucide-react";
 
 const LINKS = [
@@ -112,6 +113,7 @@ function WorkspaceLinks({ id, onNavigate }: { id: string; onNavigate?: () => voi
     { href: base, label: "Client Overview", icon: LayoutGrid, active: pathname === base },
     { href: `/clients/${id}?tab=overview`, label: "Client Profile", icon: Users, active: false },
     { href: `${base}/coetha`, label: "Coetha AI", icon: Sparkles, active: pathname === `${base}/coetha` },
+    { href: `${base}/exceptions`, label: "Exceptions Review", icon: ListChecks, active: pathname === `${base}/exceptions` },
     { href: `${base}/ask-client`, label: "Ask Client & Audit File", icon: MailQuestionMark, active: pathname === `${base}/ask-client` || pathname === `${base}/audit-file` },
     { href: base, label: "Bookkeeping Management", icon: ClipboardList, active: false },
     { href: `${base}/banking`, label: "Banking & Reconciliation", icon: Building2, active: pathname.startsWith(`${base}/banking`) || (pathname === `${base}/books` && tab === "bank") },
