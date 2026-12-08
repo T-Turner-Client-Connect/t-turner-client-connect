@@ -51,7 +51,10 @@ export async function postingException(clientId: string, row: Row, target: Targe
   if (!target) return { reason: "Uncertain classification: no GL account proposed.", checked };
   // Payroll: the owner's compensation is recorded by the business's tax classification (wages for an
   // S corporation, a draw otherwise), so payroll waits only while that classification isn't set.
-  if (PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) {
+  // A payroll provider's processing fee is an ordinary expense: it pays no one, so it needs neither
+  // the payroll report nor the tax classification (owner compensation isn't involved).
+  const processingFee = /\b(fees?|service\s*charge)\b/i.test(row.description) && !/wage|salar|officer|employer\s*tax|payroll\s*tax/i.test(target.name);
+  if ((PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) && !processingFee) {
     checked.push(ctx.classified ? "The business's tax classification is set." : "The business's tax classification (entity type) isn't set.");
     if (!ctx.classified) return { reason: "Payroll: the business's tax classification isn't set, so the owner's pay can't be recorded as wages or a draw yet.", checked };
     // The actual payroll report (ADP register/journal) for the month must be on file to verify what the withdrawal paid.
