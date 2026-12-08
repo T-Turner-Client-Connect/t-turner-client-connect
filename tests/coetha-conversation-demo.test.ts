@@ -70,7 +70,7 @@ async function world() {
   await prisma.ownerAccess.create({ data: { userId: tabitha.id, isPrimary: true, scope: "FULL" } });
   const biz = await createClient(tabitha, { businessName: "Pretend Insurance Agency LLC (fictional)", clientType: "BUSINESS", status: "ACTIVE" });
   await managed(biz.id);
-  await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY" });
+  await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY", payroll: false });
   await setupLedger(tabitha, biz.id, { basis: "CASH" });
   await prisma.bookkeepingProfile.update({ where: { clientId: biz.id }, data: { taxClassification: "SCHEDULE_C" } });
   const bank = await prisma.ledgerAccount.findFirstOrThrow({ where: { clientId: biz.id, code: "1000" } });

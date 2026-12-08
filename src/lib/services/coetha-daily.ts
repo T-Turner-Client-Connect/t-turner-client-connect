@@ -55,7 +55,11 @@ export async function postingException(clientId: string, row: Row, target: Targe
   // A payroll provider's processing fee is an ordinary expense: it pays no one, so it needs neither
   // the payroll report nor the tax classification (owner compensation isn't involved).
   const processingFee = /\b(fees?|service\s*charge)\b/i.test(row.description) && !/wage|salar|officer|employer\s*tax|payroll\s*tax/i.test(target.name);
-  if ((PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) && !processingFee) {
+  // A combined "Payroll & Contract Labor" account also takes payments to contractors (a Zelle, a
+  // check), which no payroll report covers: posted there, a row is payroll only when the bank's
+  // description says so. A wage-only account is payroll whatever the description.
+  const wageAccount = PAYROLL_GL.test(target.name) && !/contract\s*labou?r|contractor/i.test(target.name);
+  if ((PAYROLL_DESC.test(row.description) || wageAccount) && !processingFee) {
     // The classification in force on the row's date: a dated election (e.g. S corporation from
     // 2027-01-01) never applies to earlier activity.
     const cls = ctx.classificationOn ? ctx.classificationOn(row.date) : ctx.classification ?? null;

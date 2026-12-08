@@ -20,7 +20,7 @@ async function world() {
   const staff = await makeUser("STAFF", "Daria");
   const biz = await createClient(tabitha, { businessName: "Pretend Insurance Agency LLC (fictional)", clientType: "BUSINESS", status: "ACTIVE" });
   await managed(biz.id);
-  await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY" });
+  await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY", payroll: false });
   await setupLedger(tabitha, biz.id, { basis: "CASH" });
   return { tabitha, staff, biz };
 }
@@ -129,5 +129,17 @@ describe("technical problems go to IT, not to Tabitha", () => {
     await resolveTechnicalProblem(w.tabitha, list[0].id, "Fixed in the next deploy.");
     expect((await technicalProblems(w.tabitha)).filter((p) => !p.resolvedAt)).toHaveLength(2);
     await expect(technicalProblems(w.staff)).rejects.toThrow();
+  });
+});
+
+describe("contract labor on a combined Payroll & Contract Labor account", () => {
+  it("a contractor payment isn't held for a payroll report; actual payroll to the same account still is", async () => {
+    const { postingException } = await import("@/lib/services/coetha-daily");
+    const target = { id: "a", code: "7000", name: "Payroll & Contract Labor", type: "EXPENSE", subtype: null };
+    const ctx = { twins: new Map(), classified: true, classification: "SCHEDULE_C", payrollReport: async () => false };
+    const row = (description: string) => ({ id: "r", date: new Date("2026-11-14T00:00:00Z"), amountCents: -35000, description, providerId: null, accountId: "b" });
+    expect(await postingException("c", row("ZELLE TO J SMITH"), target, ctx)).toBeNull();
+    expect((await postingException("c", row("ADP WAGE PAY"), target, ctx))?.reason).toMatch(/no payroll report/);
+    expect((await postingException("c", row("ZELLE TO J SMITH"), { ...target, name: "Wages" }, ctx))?.reason).toMatch(/no payroll report/);
   });
 });

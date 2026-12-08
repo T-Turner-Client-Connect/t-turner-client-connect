@@ -139,9 +139,13 @@ async function autoPost(clientId: string, proposalId: string, basis: string): Pr
     await prisma.coethaProposal.update({ where: { id: proposalId }, data: { payload: { ...(p.payload as object), autoPosted: { basis, at: new Date().toISOString(), reopenedClosedMonth: !!locked && !!date && date <= locked } } } });
     await audit(prisma, { actorId: owner.id, action: "coetha.auto_posted", entityType: "CoethaProposal", entityId: proposalId, clientId, details: { basis, journalEntryId: r.journalEntryId, date, reopenedClosedMonth: !!locked && !!date && date <= locked } });
     return { posted: true };
-  } catch {
-    // Anything the ledger refuses (already posted, ...) stays on the card for Tabitha.
-    return { posted: false };
+  } catch (err) {
+    // Anything the ledger or the posting safeguards refuse stays on the card for Tabitha, with the
+    // reason, so Coetha can tell her exactly what's needed. A software failure goes to IT as well.
+    if (err instanceof ValidationError || (err instanceof Error && err.name === "ForbiddenError")) return { posted: false, held: err.message.replace(/\.$/, "") };
+    const { recordTechnicalProblem } = await import("./technical-reports");
+    await recordTechnicalProblem({ clientId, area: "Coetha: posting a supported entry", what: "Posting an entry Coetha prepared failed in the software; it stays on Tabitha's card.", error: err }).catch(() => {});
+    return { posted: false, held: "the software failed while posting it; IT has been notified" };
   }
 }
 
