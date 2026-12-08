@@ -41,7 +41,7 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; payrollBooked?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean> }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; payrollBooked?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean>; classificationOn?: (d: Date) => string | null }): Promise<PostingException | null> {
   const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
@@ -55,8 +55,12 @@ export async function postingException(clientId: string, row: Row, target: Targe
   // the payroll report nor the tax classification (owner compensation isn't involved).
   const processingFee = /\b(fees?|service\s*charge)\b/i.test(row.description) && !/wage|salar|officer|employer\s*tax|payroll\s*tax/i.test(target.name);
   if ((PAYROLL_DESC.test(row.description) || PAYROLL_GL.test(target.name)) && !processingFee) {
-    checked.push(ctx.classified ? "The business's tax classification is set." : "The business's tax classification (entity type) isn't set.");
-    if (!ctx.classified) return { reason: "Payroll: the business's tax classification isn't set, so the owner's pay can't be recorded as wages or a draw yet.", checked };
+    // The classification in force on the row's date: a dated election (e.g. S corporation from
+    // 2027-01-01) never applies to earlier activity.
+    const cls = ctx.classificationOn ? ctx.classificationOn(row.date) : ctx.classification ?? null;
+    const classified = ctx.classificationOn ? !!cls && cls !== "OTHER_REVIEW" : ctx.classified;
+    checked.push(classified ? `The business's tax classification on ${row.date.toISOString().slice(0, 10)} is ${cls}.` : "The business's tax classification (entity type) isn't set.");
+    if (!classified) return { reason: "Payroll: the business's tax classification isn't set, so the owner's pay can't be recorded as wages or a draw yet.", checked };
     // The actual payroll report (ADP register/journal) for the month must be on file to verify what the withdrawal paid.
     const ym = row.date.toISOString().slice(0, 7);
     const report = ctx.payrollReport ? await ctx.payrollReport(ym) : true;
@@ -71,9 +75,9 @@ export async function postingException(clientId: string, row: Row, target: Targe
     }
     // The owner is never assumed to be on W-2 payroll: only an S corporation pays its owner wages.
     // For a sole proprietor, single-member LLC or partnership, owner pay is a draw (or a guaranteed payment).
-    if (OWNER_WAGE_GL.test(target.name) && ctx.classification && ctx.classification !== "FORM_1120S") {
-      checked.push(`The business's tax classification is ${ctx.classification}, whose owners are not paid W-2 wages.`);
-      return { reason: `Payroll: Coetha proposed ${target.code} ${target.name}, but under ${ctx.classification === "SCHEDULE_C" ? "Schedule C (sole proprietor / single-member LLC)" : "Form 1065 (partnership)"} the owner isn't paid W-2 wages; the owner's pay is ${ctx.classification === "SCHEDULE_C" ? "an owner draw" : "a partner draw or guaranteed payment"}. Check the payroll report for who was paid.`, checked };
+    if (OWNER_WAGE_GL.test(target.name) && cls && cls !== "FORM_1120S") {
+      checked.push(`The business's tax classification on that date is ${cls}, whose owners are not paid W-2 wages.`);
+      return { reason: `Payroll: Coetha proposed ${target.code} ${target.name}, but under ${cls === "SCHEDULE_C" ? "Schedule C (sole proprietor / single-member LLC)" : "Form 1065 (partnership)"} the owner isn't paid W-2 wages; the owner's pay is ${cls === "SCHEDULE_C" ? "an owner draw" : "a partner draw or guaranteed payment"}. Check the payroll report for who was paid.`, checked };
     }
   }
   return null;
@@ -91,6 +95,8 @@ export async function postingContext(clientId: string, rows: Row[]) {
   for (const t of copies) twins.set(t.providerId!, (twins.get(t.providerId!) ?? new Set()).add(t.accountId));
   const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });
   const classified = !!profile?.taxClassification && profile.taxClassification !== "OTHER_REVIEW";
+  const { classificationTimeline } = await import("./tax-classification");
+  const classificationOn = await classificationTimeline(clientId);
   const reports = new Map<string, boolean>();
   const payrollReport = async (ym: string) => {
     if (!reports.has(ym)) {
@@ -122,7 +128,7 @@ export async function postingContext(clientId: string, rows: Row[]) {
     const same = await prisma.bankTransaction.findMany({ where: { clientId, providerAccountId: { in: others }, date: row.date, amountCents: row.amountCents, status: { not: "EXCLUDED" } }, select: { description: true } });
     return same.some((x) => normDesc(x.description) === normDesc(row.description));
   };
-  return { twins, classified, classification: profile?.taxClassification ?? null, payrollReport, payrollBooked, connectedTwice };
+  return { twins, classified, classification: profile?.taxClassification ?? null, classificationOn, payrollReport, payrollBooked, connectedTwice };
 }
 
 /**
@@ -231,7 +237,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
       const yearStart = new Date(`${now.toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4)}-01-01T00:00:00Z`);
       const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified }, ...(book?.openingDate ? {} : { date: { gte: yearStart } }) }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, accountId: true } });
-      const { twins, classified, classification, payrollReport, payrollBooked, connectedTwice } = await postingContext(clientId, rows);
+      const ctx = await postingContext(clientId, rows);
       const full = await prisma.coethaProposal.findMany({ where: { id: { in: props.map((p) => p.id) } }, select: { id: true, payload: true } });
       const targetId = new Map(full.map((p) => [p.id, (p.payload as { accountId?: string }).accountId ?? null]));
       const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
@@ -240,7 +246,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of props) {
         const r = byRow.get(p.bankTransactionId!);
         if (!r) continue;
-        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, classification, payrollReport, payrollBooked, connectedTwice });
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, ctx);
         if (!ex) { ok.add(r.id); continue; }
         const kind = ex.reason.split(":")[0];
         held[kind] = (held[kind] ?? 0) + 1;

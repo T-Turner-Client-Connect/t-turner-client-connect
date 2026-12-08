@@ -184,6 +184,24 @@ export const PAYROLL_CHART = [
 /** Net pay owed until the bank's net-pay withdrawal clears it (used when the bank account has a live feed). */
 export const NET_PAY_CLEARING = { code: "2205", name: "Net Pay Clearing", type: "LIABILITY" } as const;
 
+/** Shareholder-employees' gross pay under an S corporation, posted as officer compensation. */
+export const OFFICER_COMP = { code: "7005", name: "Officer Compensation", type: "EXPENSE" } as const;
+
+/**
+ * Gross pay on this version to the business's recorded owners, when the business is an S
+ * corporation on the check date (from its profile or a dated election in effect by then).
+ * Zero otherwise: before the election, nothing is treated as shareholder wages.
+ */
+export async function officerGrossCents(clientId: string, versionId: string, checkDate: string | Date) {
+  const { classificationTimeline } = await import("./tax-classification");
+  if ((await classificationTimeline(clientId))(checkDate) !== "FORM_1120S") return 0;
+  const owners = await prisma.businessOwner.findMany({ where: { clientId, archivedAt: null }, select: { contact: { select: { name: true } } } });
+  if (!owners.length) return 0;
+  const { sameName } = await import("./payroll-auto");
+  const lines = await prisma.payrollRunLine.findMany({ where: { versionId }, select: { employeeName: true, grossCents: true } });
+  return lines.filter((l) => owners.some((o) => sameName(l.employeeName, o.contact.name))).reduce((n, l) => n + l.grossCents, 0);
+}
+
 /** Payroll is posted through Net Pay Clearing when the bank account it's paid from has bank-feed rows. */
 export async function usesNetPayClearing(clientId: string, cashAccountId: string | null | undefined, db: Tx | typeof prisma = prisma) {
   if (!cashAccountId) return false;
@@ -433,6 +451,11 @@ export async function draftEntry(clientId: string, runId: string) {
     deductionsLiability: byCode("2210") ? `${byCode("2210")!.code} ${byCode("2210")!.name}` : "2210 Payroll Deductions Payable (added when posted)",
     cash: cash ? `${cash.code} ${cash.name}` : "Bank account (choose when posting)",
   };
+  const officer = await officerGrossCents(clientId, version.id, version.checkDate);
+  if (officer > 0) {
+    const o = await prisma.ledgerAccount.findFirst({ where: { clientId, code: OFFICER_COMP.code } });
+    names.officerComp = { accountId: o ? `${o.code} ${o.name}` : `${OFFICER_COMP.code} ${OFFICER_COMP.name} (added when posted)`, grossCents: officer };
+  }
   if (await usesNetPayClearing(clientId, cash?.id)) {
     const c = accounts.find((a) => a.code === NET_PAY_CLEARING.code) ?? (await prisma.ledgerAccount.findFirst({ where: { clientId, code: NET_PAY_CLEARING.code } }));
     names.netPayClearing = c ? `${c.code} ${c.name}` : `${NET_PAY_CLEARING.code} ${NET_PAY_CLEARING.name} (added when posted)`;
@@ -461,6 +484,16 @@ export async function postPayrollRun(actor: Actor, clientId: string, runId: stri
       const twice = await wagesFromBankRows(tx, clientId, accounts.cash, checkDate);
       if (twice.length) throw new ValidationError(`Not posted: ${twice.length} bank withdrawal${twice.length === 1 ? " near this check date was" : "s near this check date were"} already posted to wage or payroll-tax expense (${twice.map((t) => `${ymdOf(t.date)} ${usd(Math.abs(t.amountCents))}`).join(", ")}). Posting the report too would count the payroll twice. Recategorize ${twice.length === 1 ? "that withdrawal" : "those withdrawals"} to ${NET_PAY_CLEARING.code} ${NET_PAY_CLEARING.name} / 2200 Payroll Taxes Payable first.`);
       accounts.netPayClearing = await ensureClearing(tx, actor, clientId);
+    }
+    const officer = await officerGrossCents(clientId, version.id, checkDate);
+    if (officer > 0) {
+      let acct = await tx.ledgerAccount.findFirst({ where: { clientId, code: OFFICER_COMP.code } });
+      if (acct && acct.type !== "EXPENSE") throw new ValidationError(`Account ${OFFICER_COMP.code} (${acct.name}) isn't an expense account. Rename it or free up ${OFFICER_COMP.code} for ${OFFICER_COMP.name}.`);
+      if (!acct) {
+        acct = await tx.ledgerAccount.create({ data: { clientId, code: OFFICER_COMP.code, name: OFFICER_COMP.name, type: OFFICER_COMP.type } });
+        await audit(tx, { actorId: actor.id, action: "ledger.account_added", entityType: "LedgerAccount", entityId: acct.id, clientId, details: { code: OFFICER_COMP.code, name: OFFICER_COMP.name, type: OFFICER_COMP.type, reason: "S corporation shareholder-employee wages" } });
+      }
+      accounts.officerComp = { accountId: acct.id, grossCents: officer };
     }
     const lines = payrollEntryLines(version, accounts);
     const e = await postEntryTx(tx, actor, clientId, {

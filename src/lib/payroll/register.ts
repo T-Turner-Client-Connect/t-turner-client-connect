@@ -303,7 +303,7 @@ export function readRegister(grid: string[][], opts: { preset?: PayrollPreset; m
  * liability instead of cash. The bank's own net-pay withdrawal then clears it, so the payroll is
  * recorded once (from the report) and the cash once (from the bank), never twice.
  */
-export type PayrollAccounts = { wages: string; employerTax: string; taxLiability: string; deductionsLiability: string; cash: string; netPayClearing?: string | null };
+export type PayrollAccounts = { wages: string; employerTax: string; taxLiability: string; deductionsLiability: string; cash: string; netPayClearing?: string | null; officerComp?: { accountId: string; grossCents: number } | null };
 export type DraftLine = { accountId: string; debitCents: number; creditCents: number; description: string };
 
 /**
@@ -314,7 +314,9 @@ export type DraftLine = { accountId: string; debitCents: number; creditCents: nu
  */
 export function payrollEntryLines(a: Amounts, acct: PayrollAccounts): DraftLine[] {
   const lines: DraftLine[] = [
-    { accountId: acct.wages, debitCents: a.grossCents, creditCents: 0, description: "Gross wages" },
+    // An S corporation's shareholder-employees: their gross pay is officer compensation (Form 1120-S line 7).
+    ...(acct.officerComp && acct.officerComp.grossCents > 0 ? [{ accountId: acct.officerComp.accountId, debitCents: acct.officerComp.grossCents, creditCents: 0, description: "Officer compensation (shareholder-employee wages)" }] : []),
+    { accountId: acct.wages, debitCents: a.grossCents - (acct.officerComp?.grossCents ?? 0), creditCents: 0, description: "Gross wages" },
     { accountId: acct.employerTax, debitCents: a.employerTaxCents, creditCents: 0, description: "Employer payroll taxes" },
     { accountId: acct.netPayClearing ?? acct.cash, debitCents: 0, creditCents: a.netPayCents, description: acct.netPayClearing ? "Net pay (cleared by the bank's net-pay withdrawal)" : "Net pay" },
     { accountId: acct.taxLiability, debitCents: 0, creditCents: a.federalWhCents, description: "Federal income tax withheld" },

@@ -104,13 +104,14 @@ export function sameName(employee: string, owner: string) {
 
 /** Why a processed pay run can't be posted from the report without Tabitha (null: supported). */
 export async function payrollPostingIssue(clientId: string, runId: string): Promise<Issue | null> {
-  const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { taxClassification: true } });
-  const cls = profile?.taxClassification;
+  const run = await prisma.payrollRun.findUniqueOrThrow({ where: { id: runId }, select: { currentVersionId: true, checkDate: true } });
+  // The classification in force on the check date (a dated election never reaches back).
+  const { classificationTimeline } = await import("./tax-classification");
+  const cls = (await classificationTimeline(clientId))(run.checkDate);
   if (!cls || cls === "OTHER_REVIEW") return { reason: "The business's tax classification isn't set, so whether an owner on this register is paid W-2 wages or a draw can't be decided." };
-  if (cls === "FORM_1120S") return null; // An S corporation pays its owners W-2 wages.
+  if (cls === "FORM_1120S") return null; // An S corporation pays its shareholder-employees W-2 wages (posted as officer compensation).
   const owners = await prisma.businessOwner.findMany({ where: { clientId, archivedAt: null }, select: { contact: { select: { name: true } } } });
   if (!owners.length) return { reason: `The business's owners aren't recorded, so Coetha can't confirm that no one on this register is an owner (under ${cls === "SCHEDULE_C" ? "Schedule C" : cls === "FORM_1065" ? "Form 1065" : cls} an owner isn't paid W-2 wages). Record the owners in Owner's Office → Business access.` };
-  const run = await prisma.payrollRun.findUniqueOrThrow({ where: { id: runId }, select: { currentVersionId: true } });
   const lines = await prisma.payrollRunLine.findMany({ where: { versionId: run.currentVersionId ?? "-" }, select: { employeeName: true } });
   const hit = lines.find((l) => owners.some((o) => sameName(l.employeeName, o.contact.name)));
   if (hit) return { reason: `${hit.employeeName} on this register matches a recorded owner. Under ${cls === "SCHEDULE_C" ? "Schedule C" : "Form 1065"} an owner isn't paid W-2 wages, so whether this is wages or a draw needs your judgment.` };
