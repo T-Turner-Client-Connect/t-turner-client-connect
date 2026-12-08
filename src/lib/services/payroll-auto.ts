@@ -109,7 +109,7 @@ export async function payrollPostingIssue(clientId: string, runId: string): Prom
   if (!cls || cls === "OTHER_REVIEW") return { reason: "The business's tax classification isn't set, so whether an owner on this register is paid W-2 wages or a draw can't be decided." };
   if (cls === "FORM_1120S") return null; // An S corporation pays its owners W-2 wages.
   const owners = await prisma.businessOwner.findMany({ where: { clientId, archivedAt: null }, select: { contact: { select: { name: true } } } });
-  if (!owners.length) return { reason: `The business's owners aren't recorded, so Coetha can't confirm that no one on this register is an owner (under ${cls === "SCHEDULE_C" ? "Schedule C" : cls === "FORM_1065" ? "Form 1065" : cls} an owner isn't paid W-2 wages). Record the owners on the client's Owners tab.` };
+  if (!owners.length) return { reason: `The business's owners aren't recorded, so Coetha can't confirm that no one on this register is an owner (under ${cls === "SCHEDULE_C" ? "Schedule C" : cls === "FORM_1065" ? "Form 1065" : cls} an owner isn't paid W-2 wages). Record the owners in Owner's Office → Business access.` };
   const run = await prisma.payrollRun.findUniqueOrThrow({ where: { id: runId }, select: { currentVersionId: true } });
   const lines = await prisma.payrollRunLine.findMany({ where: { versionId: run.currentVersionId ?? "-" }, select: { employeeName: true } });
   const hit = lines.find((l) => owners.some((o) => sameName(l.employeeName, o.contact.name)));
