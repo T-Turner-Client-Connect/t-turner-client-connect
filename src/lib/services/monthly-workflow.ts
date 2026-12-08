@@ -28,7 +28,7 @@ import { retentionDate, storeDocumentFile } from "./documents";
  */
 
 export type ItemState = "DONE" | "MISSING" | "IN_PROGRESS" | "NOT_DUE" | "NA";
-export type WorkflowItem = { key: string; label: string; state: ItemState; detail: string; href?: string; /** Short status for a pill, e.g. "8 of 8 accounts". */ pill?: string };
+export type WorkflowItem = { key: string; label: string; state: ItemState; detail: string; href?: string; /** Short status for a pill, e.g. "8 of 8 accounts". */ pill?: string; /** Share of this line's work done (0–1), for lines made of many pieces (transactions, accounts); DONE is 1. */ progress?: number };
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const monthEnd = (y: number, m: number) => `${y}-${pad(m)}-${pad(new Date(Date.UTC(y, m, 0)).getUTCDate())}`;
@@ -90,14 +90,15 @@ export async function monthlyChecklist(clientId: string, year: number, month: nu
   items.push(await syncLine("CARD_SYNC", "Credit card transactions synchronized", accounts.filter((a) => CARD_TYPES.includes(a.accountType)), "NA", "cards"));
 
   // Receipts / supporting documents: outstanding requests for the month, and amounts parked in Ask My Accountant.
-  const receiptReqs = await prisma.documentRequest.count({ where: { clientId, kind: { in: ["SUPPORTING", "MONTHLY", "GENERAL"] }, status: { in: ["DRAFT", "OPEN"] }, OR: [{ periodId: period?.id ?? "-" }, { periodStart: { gte: from, lte: to } }] } });
+  const receiptList = await prisma.documentRequest.findMany({ where: { clientId, kind: { in: ["SUPPORTING", "MONTHLY", "GENERAL"] }, status: { in: ["DRAFT", "OPEN"] }, OR: [{ periodId: period?.id ?? "-" }, { periodStart: { gte: from, lte: to } }] }, select: { title: true, status: true }, orderBy: { createdAt: "asc" } });
+  const receiptReqs = receiptList.length;
   const parked = await prisma.journalLine.aggregate({ where: { entry: { clientId, date: { gte: from, lte: to } }, account: { subtype: "SUSPENSE" } }, _sum: { debitCents: true, creditCents: true } });
   const parkedCents = (parked._sum.debitCents ?? 0) - (parked._sum.creditCents ?? 0);
   items.push({
     key: "RECEIPTS", label: "Missing receipts or supporting documents",
     pill: receiptReqs ? `${receiptReqs} outstanding` : parkedCents ? "Support needed" : "None outstanding",
     state: receiptReqs || parkedCents ? "MISSING" : due ? "DONE" : "NOT_DUE",
-    detail: receiptReqs ? `${receiptReqs} request${receiptReqs === 1 ? "" : "s"} outstanding` : parkedCents ? `${usd(parkedCents)} in Ask My Accountant needs support` : "Nothing outstanding",
+    detail: receiptReqs ? `${receiptReqs} request${receiptReqs === 1 ? "" : "s"} outstanding: ${receiptList.map((r) => `${r.title} (${r.status === "DRAFT" ? "draft, not sent" : "sent, waiting on the client"})`).join("; ")}` : parkedCents ? `${usd(parkedCents)} in Ask My Accountant needs support` : "Nothing outstanding",
   });
 
   if (profile?.payroll) {
@@ -110,19 +111,35 @@ export async function monthlyChecklist(clientId: string, year: number, month: nu
       prisma.journalLine.count({ where: { entry: { clientId, date: { gte: from, lte: to }, reversedBy: null, reversalOfId: null }, account: { type: "EXPENSE", name: { contains: "payroll", mode: "insensitive" } } } }).then(async (n) => n || prisma.journalLine.count({ where: { entry: { clientId, date: { gte: from, lte: to }, reversedBy: null, reversalOfId: null }, account: { type: "EXPENSE", name: { contains: "wages", mode: "insensitive" } } } })),
     ]);
     const inBooks = runs > 0 || posted > 0;
-    items.push({ key: "PAYROLL", label: `Payroll data received${profile.payrollProvider ? ` (${profile.payrollProvider})` : ""}`, state: pr || inBooks ? "DONE" : due ? "MISSING" : "NOT_DUE", pill: pr ? `Received ${prDocs[0].createdAt.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/Chicago" })}` : inBooks ? "Entered" : due ? "Not received" : "Not due", detail: pr ? `${pr} payroll report${pr === 1 ? "" : "s"} received` : runs ? `${runs} pay run${runs === 1 ? "" : "s"} in the books` : posted ? "Payroll is posted in the books for the month" : "Payroll reports not received" });
+    // Received isn't enough: the report has to be used. Its pay runs imported and posted (or, before
+    // pay runs, the month's payroll posted in the books).
+    const monthRuns = pr ? await prisma.payrollRun.findMany({ where: { clientId, checkDate: { gte: from, lte: to }, status: { not: "DISCARDED" } }, select: { journalEntryId: true, status: true } }) : [];
+    const unposted = monthRuns.filter((r) => !r.journalEntryId).length;
+    const postedLines = pr && !monthRuns.length ? await prisma.journalLine.count({ where: { entry: { clientId, date: { gte: from, lte: to }, reversedBy: null, reversalOfId: null }, account: { type: "EXPENSE", OR: [{ name: { contains: "payroll", mode: "insensitive" } }, { name: { contains: "wages", mode: "insensitive" } }, { name: { contains: "officer", mode: "insensitive" } }] } } }) : 0;
+    const used = pr ? (monthRuns.length ? unposted === 0 : postedLines > 0) : inBooks;
+    const recvd = pr ? `Received ${prDocs[0].createdAt.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/Chicago" })}` : "";
+    items.push({
+      key: "PAYROLL", label: `Payroll recorded from the reports${profile.payrollProvider ? ` (${profile.payrollProvider})` : ""}`,
+      state: used ? "DONE" : pr ? "IN_PROGRESS" : due ? "MISSING" : "NOT_DUE",
+      pill: used ? (pr ? "Recorded" : "Entered") : pr ? recvd : due ? "Not received" : "Not due",
+      progress: used ? 1 : pr && monthRuns.length ? (monthRuns.length - unposted) / monthRuns.length : 0,
+      detail: used
+        ? (pr ? `${pr} payroll report${pr === 1 ? "" : "s"} on file; ${monthRuns.length ? `${monthRuns.length} pay run${monthRuns.length === 1 ? "" : "s"} posted from ${pr === 1 ? "it" : "them"}` : "payroll posted in the books"}` : runs ? `${runs} pay run${runs === 1 ? "" : "s"} in the books` : "Payroll is posted in the books for the month")
+        : pr ? (monthRuns.length ? `${pr} report${pr === 1 ? "" : "s"} on file; ${unposted} of ${monthRuns.length} pay run${monthRuns.length === 1 ? "" : "s"} not posted yet (see Exceptions Review for why)` : `${pr} report${pr === 1 ? "" : "s"} on file but not used yet: no pay runs imported from ${pr === 1 ? "it" : "them"} and no payroll posted for the month`)
+        : "Payroll reports not received",
+    });
   }
 
   const [rows, open] = await Promise.all([
     prisma.bankTransaction.count({ where: { clientId, date: { gte: from, lte: to }, status: { not: "EXCLUDED" } } }),
     prisma.bankTransaction.count({ where: { clientId, date: { gte: from, lte: to }, status: "UNREVIEWED" } }),
   ]);
-  items.push({ key: "CATEGORIZED", label: "Transactions categorized", state: !rows ? (due ? "MISSING" : "NOT_DUE") : open ? "IN_PROGRESS" : "DONE", pill: open ? `${open.toLocaleString("en-US")} to categorize` : `${rows.toLocaleString("en-US")} transactions`, detail: !rows ? "No transactions for the month yet" : open ? `${open} of ${rows} still to categorize` : `All ${rows} categorized` });
+  items.push({ key: "CATEGORIZED", label: "Transactions categorized", progress: rows ? (rows - open) / rows : 0, state: !rows ? (due ? "MISSING" : "NOT_DUE") : open ? "IN_PROGRESS" : "DONE", pill: open ? `${open.toLocaleString("en-US")} to categorize` : `${rows.toLocaleString("en-US")} transactions`, detail: !rows ? "No transactions for the month yet" : open ? `${open} of ${rows} still to categorize` : `All ${rows} categorized` });
 
   const recon = await monthlyAccountProgress({ id: "system:workflow", role: "ADMIN", name: "Coetha", email: "" }, clientId, year, month, { today });
   const reds = recon.rows.filter((r) => r.light === "RED").length;
   items.push({
-    key: "RECONCILED", label: "Accounts reconciled",
+    key: "RECONCILED", label: "Accounts reconciled", progress: recon.total ? recon.reconciled / recon.total : 0,
     pill: `${recon.reconciled} of ${recon.total} complete`,
     state: !recon.total ? (due ? "MISSING" : "NOT_DUE") : !due ? "NOT_DUE" : recon.reconciled === recon.total ? "DONE" : reds ? "MISSING" : "IN_PROGRESS",
     detail: recon.total ? `${recon.reconciled} of ${recon.total} accounts reconciled and approved${recon.awaitingApproval ? ` · ${recon.awaitingApproval} balanced, awaiting Tabitha` : ""}${reds ? ` · ${reds} with an issue or missing statement` : ""}` : "No accounts to reconcile",
@@ -149,7 +166,12 @@ export async function monthlyChecklist(clientId: string, year: number, month: nu
   if (period?.status === "COMPLETE") for (const i of items) if (i.state !== "NA" && i.state !== "DONE") { i.state = "DONE"; i.pill = "Done"; i.detail = period.staffNote || "Completed before Client Connect"; }
   const shown = items.filter((i) => i.state !== "NA");
   const done = shown.filter((i) => i.state === "DONE").length;
-  return { year, month, items: shown, done, total: shown.length, percent: shown.length ? Math.round((done / shown.length) * 100) : 0, missing: shown.filter((i) => i.state === "MISSING").length, recon };
+  // Each line counts for what is actually done in it: a month with 95% of its transactions posted
+  // isn't scored the same as one with none. A finished line counts in full; a line that is waiting
+  // (not due, missing) counts nothing.
+  const share = (i: WorkflowItem) => (i.state === "DONE" ? 1 : i.state === "IN_PROGRESS" || i.state === "MISSING" ? Math.min(1, Math.max(0, i.progress ?? 0)) : 0);
+  const percent = shown.length ? Math.floor((shown.reduce((n, i) => n + share(i), 0) / shown.length) * 100) : 0;
+  return { year, month, items: shown, done, total: shown.length, percent, missing: shown.filter((i) => i.state === "MISSING").length, recon };
 }
 
 // --- Coetha's monitor ---------------------------------------------------------------------------
@@ -268,6 +290,53 @@ async function classificationRecommendation(clientId: string) {
   };
 }
 
+/** The month's waiting rows that would need the client's help: large purchases, deposits and transfers not explained by the books. */
+async function monthTriggers(clientId: string, from: Date, to: Date) {
+  const rows = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", date: { gte: from, lte: to } }, include: { account: true } });
+  const own = new Set(rows.map((r) => r.accountId));
+  const isPair = (r: (typeof rows)[number]) => rows.some((o) => o.id !== r.id && o.accountId !== r.accountId && own.has(o.accountId) && o.amountCents === -r.amountCents && Math.abs(o.date.getTime() - r.date.getTime()) <= 5 * 86_400_000);
+  const cards = await cardRefs(clientId);
+  return {
+    big: rows.filter((r) => r.amountCents <= -50_000 && !isPair(r) && !cardPaymentTarget(r.description, r.amountCents, cards) && !TRANSFER_WORDS.test(normDesc(r.description))),
+    deposits: rows.filter((r) => r.amountCents >= 50_000 && r.account.subtype === "BANK" && !isPair(r) && !PROCESSORS.test(normDesc(r.description))),
+    transfers: rows.filter((r) => r.amountCents < 0 && TRANSFER_WORDS.test(normDesc(r.description)) && !isPair(r)),
+  };
+}
+
+/**
+ * Closes Coetha's own requests for a month once the records answer them, so a month is never
+ * shown waiting on something already on file: the payroll report (or merchant statement) is on
+ * file → received; none of the purchases, deposits or transfers a request asked about is still
+ * waiting (each was posted from the records) → no longer needed. Only Coetha's keyed requests,
+ * still a draft or still open; each closing is audited with its reason. Requests staff wrote,
+ * and anything the client already answered, are left as they are.
+ */
+export async function closeSatisfiedRequests(clientId: string, year: number, month: number) {
+  const ym = `${year}-${pad(month)}`;
+  const from = toDate(`${ym}-01`), to = toDate(monthEnd(year, month));
+  const keys = ["payroll", "merchant", "receipts", "deposits", "transfers"].map((k) => `${k}:${ym}`);
+  const open = await prisma.documentRequest.findMany({ where: { clientId, source: "COETHA", draftKey: { in: keys }, status: { in: ["DRAFT", "OPEN"] } }, select: { id: true, draftKey: true, title: true, status: true } });
+  if (!open.length) return [] as { id: string; title: string; outcome: string; reason: string }[];
+  const onFile = (docType: string) => prisma.document.count({ where: { clientId, deletedAt: null, docType, OR: [{ year, month }, { periodStart: { lte: to }, periodEnd: { gte: from } }] } });
+  const t = await monthTriggers(clientId, from, to);
+  const closed: { id: string; title: string; outcome: string; reason: string }[] = [];
+  for (const r of open) {
+    const kind = r.draftKey!.split(":")[0];
+    let outcome: "ACCEPTED" | "CANCELLED" | null = null, reason = "";
+    if (kind === "payroll" && (await onFile("PAYROLL_REPORT"))) { outcome = "ACCEPTED"; reason = `The ${ym} payroll report is on file.`; }
+    else if (kind === "merchant" && (await onFile("MERCHANT_STATEMENT"))) { outcome = "ACCEPTED"; reason = `The ${ym} merchant statement is on file.`; }
+    else if (kind === "receipts" && !t.big.length) { outcome = "CANCELLED"; reason = "None of the purchases it asked about is still waiting: each was posted from the records."; }
+    else if (kind === "deposits" && !t.deposits.length) { outcome = "CANCELLED"; reason = "None of the deposits it asked about is still waiting: each was posted from the records."; }
+    else if (kind === "transfers" && !t.transfers.length) { outcome = "CANCELLED"; reason = "None of the transfers it asked about is still waiting: each was posted from the records."; }
+    if (!outcome) continue;
+    const done = await prisma.documentRequest.updateMany({ where: { id: r.id, status: { in: ["DRAFT", "OPEN"] } }, data: { status: outcome } });
+    if (!done.count) continue;
+    await audit(prisma, { actorId: null, action: "coetha.request_closed_from_records", entityType: "DocumentRequest", entityId: r.id, clientId, details: { month: ym, title: r.title, was: r.status, outcome, reason } });
+    closed.push({ id: r.id, title: r.title, outcome, reason });
+  }
+  return closed;
+}
+
 /**
  * Coetha's monthly monitor for ONE business. Safe to run repeatedly (everything is keyed):
  * 1. prepares every account's reconciliation;
@@ -326,6 +395,7 @@ export async function runWorkflowMonitor(actor: Actor | null, clientId: string, 
     if (await officeStatementTask(clientId, `Retrieve ${isCard ? "credit card" : "bank"} statement — ${registryLabel(a)} — ${ml}`, `Needed to reconcile ${registryLabel(a)} for ${ml}: ${feed ? "the bank feed has the transactions, but not the statement's ending balance" : "this account isn't connected, so the statement is the only record"}. File it for the account and month (Banking & Reconciliation → upload statement).`)) officeTasks++;
   }
   if (ended) {
+    await closeSatisfiedRequests(clientId, year, month);
     const from = toDate(`${ym}-01`), to = toDate(monthEnd(year, month));
     const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId } });
     // Payroll reports.
@@ -333,16 +403,10 @@ export async function runWorkflowMonitor(actor: Actor | null, clientId: string, 
       const pr = await prisma.document.count({ where: { clientId, deletedAt: null, docType: "PAYROLL_REPORT", OR: [{ year, month }, { periodStart: { lte: to }, periodEnd: { gte: from } }] } });
       if (!pr) await draft({ kind: "MONTHLY", docType: "PAYROLL_REPORT", start: `${ym}-01`, end: monthEnd(year, month), draftKey: `payroll:${ym}`, title: `Payroll reports${profile.payrollProvider ? ` (${profile.payrollProvider})` : ""} — ${ml}`, reason: `Needed to record ${ml} payroll: the payroll register and tax liability reports for each pay date.` });
     }
-    const rows = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", date: { gte: from, lte: to } }, include: { account: true } });
-    const own = new Set(rows.map((r) => r.accountId));
-    const isPair = (r: (typeof rows)[number]) => rows.some((o) => o.id !== r.id && o.accountId !== r.accountId && own.has(o.accountId) && o.amountCents === -r.amountCents && Math.abs(o.date.getTime() - r.date.getTime()) <= 5 * 86_400_000);
-    const cards = await cardRefs(clientId);
-    const list = (xs: typeof rows) => xs.slice(0, 10).map((x) => `${ymdOf(x.date)} ${usd(x.amountCents)} “${x.description}” (${x.account.name})`).join("; ");
-    const big = rows.filter((r) => r.amountCents <= -50_000 && !isPair(r) && !cardPaymentTarget(r.description, r.amountCents, cards) && !TRANSFER_WORDS.test(normDesc(r.description)));
+    const { big, deposits, transfers } = await monthTriggers(clientId, from, to);
+    const list = (xs: typeof big) => xs.slice(0, 10).map((x) => `${ymdOf(x.date)} ${usd(x.amountCents)} “${x.description}” (${x.account.name})`).join("; ");
     if (big.length) await draft({ kind: "SUPPORTING", docType: "RECEIPTS", routingHints: { evidence: big.map((d) => d.description).join(" ") }, start: `${ym}-01`, end: monthEnd(year, month), draftKey: `receipts:${ym}`, title: `Receipts for ${big.length} purchase${big.length === 1 ? "" : "s"} — ${ml}`, reason: `We need a receipt or invoice for these to categorize them correctly: ${list(big)}.` });
-    const deposits = rows.filter((r) => r.amountCents >= 50_000 && r.account.subtype === "BANK" && !isPair(r) && !PROCESSORS.test(normDesc(r.description)));
     if (deposits.length) await draft({ kind: "SUPPORTING", docType: "BK_OTHER", routingHints: { topic: "DEPOSITS", amountCents: deposits.reduce((n, d) => n + d.amountCents, 0), evidence: deposits.map((d) => d.description).join(" ") }, start: `${ym}-01`, end: monthEnd(year, month), draftKey: `deposits:${ym}`, title: `Explain ${deposits.length} deposit${deposits.length === 1 ? "" : "s"} — ${ml}`, reason: `Please tell us what these deposits were (sale, loan, owner money, refund…) and send any supporting document: ${list(deposits)}.` });
-    const transfers = rows.filter((r) => r.amountCents < 0 && TRANSFER_WORDS.test(normDesc(r.description)) && !isPair(r));
     if (transfers.length) await draft({ kind: "SUPPORTING", docType: "BK_OTHER", routingHints: { topic: "TRANSFERS", evidence: transfers.map((d) => d.description).join(" ") }, start: `${ym}-01`, end: monthEnd(year, month), draftKey: `transfers:${ym}`, title: `Identify ${transfers.length} transfer${transfers.length === 1 ? "" : "s"} — ${ml}`, reason: `These went to an account we don't have on file. Tell us where they went (another business account, a loan, the owner…): ${list(transfers)}.` });
     const proc = await prisma.bankTransaction.count({ where: { clientId, date: { gte: from, lte: to }, amountCents: { gt: 0 }, OR: ["STRIPE", "SQUARE", "PAYPAL", "SHOPIFY", "CLOVER", "TOAST"].map((w) => ({ description: { contains: w, mode: "insensitive" as const } })) } });
     if (proc) await draft({ kind: "SUPPORTING", docType: "MERCHANT_STATEMENT", start: `${ym}-01`, end: monthEnd(year, month), draftKey: `merchant:${ym}`, title: `Merchant processing statement — ${ml}`, reason: `${proc} card-processor payout${proc === 1 ? "" : "s"} arrived in ${ml}. The processor's monthly statement shows gross sales, fees and refunds, so sales are recorded at the full amount.` });

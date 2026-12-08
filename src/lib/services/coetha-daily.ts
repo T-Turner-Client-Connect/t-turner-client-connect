@@ -278,6 +278,10 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
         const ym = `${y}-${String(month).padStart(2, "0")}`;
         const open = await prisma.accountReconciliation.count({ where: { clientId, year: y, month, status: { not: "APPROVED" } } });
         const any = await prisma.accountReconciliation.count({ where: { clientId, year: y, month } });
+        // Coetha's own requests the records now answer are closed first (audited), so the month
+        // never waits on something already on file.
+        const { closeSatisfiedRequests } = await import("./monthly-workflow");
+        await closeSatisfiedRequests(clientId, y, month).catch(() => null);
         if (any && !open) continue;
         const r = await reconcileAccounts(owner, clientId, { month: ym }).catch(() => null);
         if (r?.accounts.some((a) => a.completed?.startsWith("Reconciled"))) reconciled.push(ym);
