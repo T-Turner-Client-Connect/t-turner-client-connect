@@ -143,3 +143,25 @@ describe("contract labor on a combined Payroll & Contract Labor account", () => 
     expect((await postingException("c", row("ZELLE TO J SMITH"), { ...target, name: "Wages" }, ctx))?.reason).toMatch(/no payroll report/);
   });
 });
+
+describe("requests the records already answer are closed", () => {
+  it("closes a drafted payroll request once the month's report is on file, and a receipts request once nothing it asked about is waiting", async () => {
+    const w = await world();
+    const { closeSatisfiedRequests, monthlyChecklist } = await import("@/lib/services/monthly-workflow");
+    const mk = (draftKey: string, title: string) => prisma.documentRequest.create({ data: { clientId: w.biz.id, title, createdById: w.tabitha.id, source: "COETHA", draftKey, status: "DRAFT", kind: "SUPPORTING" } });
+    const pay = await mk("payroll:2026-11", "November payroll report (fictional)");
+    const rec = await mk("receipts:2026-11", "Receipts for large November purchases (fictional)");
+    const other = await mk("payroll:2026-10", "October payroll report (fictional)");
+    const file = await prisma.storedFile.create({ data: { kind: "CLIENT_DOCUMENT", storageKey: "test/nov-payroll.pdf", originalName: "nov.pdf", title: "Payroll", mimeType: "application/pdf", sizeBytes: 10 } });
+    await prisma.document.create({ data: { clientId: w.biz.id, category: "CLIENT_UPLOADS", title: "November payroll", year: 2026, month: 11, docType: "PAYROLL_REPORT", fileId: file.id } });
+    const closed = await closeSatisfiedRequests(w.biz.id, 2026, 11);
+    expect(closed.map((c) => [c.id, c.outcome]).sort()).toEqual([[pay.id, "ACCEPTED"], [rec.id, "CANCELLED"]].sort());
+    expect((await prisma.documentRequest.findUniqueOrThrow({ where: { id: other.id } })).status).toBe("DRAFT");
+    expect(await prisma.auditLog.count({ where: { action: "coetha.request_closed_from_records" } })).toBe(2);
+    expect(await closeSatisfiedRequests(w.biz.id, 2026, 11)).toEqual([]);
+    // The month's progress counts partial work instead of a fixed checklist score.
+    const c = await monthlyChecklist(w.biz.id, 2026, 11, { today: "2026-12-08" });
+    expect(c.percent).toBeGreaterThanOrEqual(0);
+    expect(c.percent).toBeLessThan(100);
+  });
+});

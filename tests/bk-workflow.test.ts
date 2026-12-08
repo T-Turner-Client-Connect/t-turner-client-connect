@@ -106,10 +106,11 @@ describe("monthly checklist (derived automatically)", () => {
     const w = await world({ payroll: true });
     await registerAccount(w.daria, w.biz.id, { institution: "Pretend National Bank", accountType: "CHECKING", last4: "0042" });
     const before = await monthlyChecklist(w.biz.id, 2026, 10, { today: TODAY });
-    expect(before.items.find((i) => i.key === "PAYROLL")).toMatchObject({ state: "MISSING", label: "Payroll data received (ADP)" });
+    expect(before.items.find((i) => i.key === "PAYROLL")).toMatchObject({ state: "MISSING", label: "Payroll recorded from the reports (ADP)" });
     const file = await prisma.storedFile.create({ data: { kind: "CLIENT_DOCUMENT", storageKey: "test/payroll.pdf", originalName: "payroll.pdf", title: "Payroll", mimeType: "application/pdf", sizeBytes: 10 } });
     await prisma.document.create({ data: { clientId: w.biz.id, category: "CLIENT_UPLOADS", title: "October payroll", year: 2026, month: 10, docType: "PAYROLL_REPORT", fileId: file.id } });
-    expect((await monthlyChecklist(w.biz.id, 2026, 10, { today: TODAY })).items.find((i) => i.key === "PAYROLL")!.state).toBe("DONE");
+    // On file isn't done: the line clears once Coetha has recorded the payroll from the report.
+    expect((await monthlyChecklist(w.biz.id, 2026, 10, { today: TODAY })).items.find((i) => i.key === "PAYROLL")).toMatchObject({ state: "IN_PROGRESS", detail: expect.stringMatching(/on file but not used yet/) });
     await prisma.bookkeepingProfile.update({ where: { clientId: w.other.id }, data: { payroll: false } });
     const w2 = await monthlyChecklist(w.other.id, 2026, 10, { today: TODAY });
     expect(w2.items.some((i) => i.key === "PAYROLL")).toBe(false);

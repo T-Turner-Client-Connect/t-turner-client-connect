@@ -81,7 +81,8 @@ describe("Coetha and the Monthly Progress checklist", () => {
       "Filed as the 2026-10 payroll report and shared on the client's Payroll page: Sent to Coetha — payroll-register.pdf",
     ]);
     expect((await line(s.biz.id, "RECEIPTS")).state).toBe("DONE");
-    expect((await line(s.biz.id, "PAYROLL")).state).toBe("DONE");
+    // Filed as the month's report; the line clears once Coetha records the payroll from it.
+    expect((await line(s.biz.id, "PAYROLL")).state).toBe("IN_PROGRESS");
     expect(await prisma.document.findUniqueOrThrow({ where: { id: register.id } })).toMatchObject({ docType: "PAYROLL_REPORT", visibility: "PUBLISHED", year: 2026, month: 10 });
     expect(await prisma.document.findUniqueOrThrow({ where: { id: receipt.id } })).toMatchObject({ requestId: a.id });
     expect(await prisma.auditLog.count({ where: { action: { startsWith: "coetha.checklist_" } } })).toBe(3);
