@@ -59,6 +59,8 @@ export async function reviewQueue(actor: Actor, clientId: string, now = new Date
     awaiting: current.filter((r) => r.bucket === "AWAITING").map(enrich),
     ready: current.filter((r) => r.bucket === "READY").length,
     historical: { count: historical.length, cents: historical.reduce((n, r) => n + r.amountCents, 0), first: historical[0] ? ymdOf(historical[0].date) : null, last: historical.length ? ymdOf(historical[historical.length - 1].date) : null },
+    // Payroll reports Coetha couldn't import cleanly and pay runs held from posting (one item each).
+    payroll: await (await import("./payroll-auto")).payrollExceptions(clientId),
     accounts,
     canApprove: await canApproveCoethaWork(actor),
   };

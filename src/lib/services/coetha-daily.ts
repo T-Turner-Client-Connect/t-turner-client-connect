@@ -41,7 +41,7 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean> }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; payrollBooked?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean> }): Promise<PostingException | null> {
   const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
@@ -62,6 +62,13 @@ export async function postingException(clientId: string, row: Row, target: Targe
     const report = ctx.payrollReport ? await ctx.payrollReport(ym) : true;
     checked.push(report ? `A payroll report for ${ym} is on file.` : `No payroll report for ${ym} is on file.`);
     if (!report) return { reason: `Payroll: no payroll report (ADP register or journal) for ${ym} is on file to verify the wages, taxes and owner compensation in this withdrawal.`, checked };
+    // The report already recorded this month's wages and taxes (net pay through Net Pay Clearing):
+    // expensing the withdrawal too would count the payroll twice.
+    const { WAGE_EXPENSE } = await import("./payroll");
+    if (WAGE_EXPENSE(target) && ctx.payrollBooked && (await ctx.payrollBooked(ym))) {
+      checked.push(`The payroll report for ${ym} is already posted (wages and taxes recorded from the report).`);
+      return { reason: `Payroll: the ${ym} payroll report is already posted, so expensing this withdrawal to ${target.code} ${target.name} would count the payroll twice. It should clear 2205 Net Pay Clearing or 2200 Payroll Taxes Payable; its amount doesn't match the report exactly.`, checked };
+    }
     // The owner is never assumed to be on W-2 payroll: only an S corporation pays its owner wages.
     // For a sole proprietor, single-member LLC or partnership, owner pay is a draw (or a guaranteed payment).
     if (OWNER_WAGE_GL.test(target.name) && ctx.classification && ctx.classification !== "FORM_1120S") {
@@ -94,6 +101,15 @@ export async function postingContext(clientId: string, rows: Row[]) {
     }
     return reports.get(ym)!;
   };
+  const booked = new Map<string, boolean>();
+  const payrollBooked = async (ym: string) => {
+    if (!booked.has(ym)) {
+      const from = new Date(`${ym}-01T00:00:00Z`), to = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1));
+      const n = await prisma.journalLine.count({ where: { account: { clientId, code: "2205" }, creditCents: { gt: 0 }, entry: { source: "PAYROLL", date: { gte: from, lt: to } } } });
+      booked.set(ym, n > 0);
+    }
+    return booked.get(ym)!;
+  };
   // Each bank account connected through more than one connection (same last 4 and type).
   const feedAccts = await prisma.bankConnectionAccount.findMany({ where: { connection: { clientId }, mask: { not: null } }, select: { providerAccountId: true, mask: true, type: true, connectionId: true } });
   const otherConnections = (pid: string | null) => {
@@ -106,7 +122,7 @@ export async function postingContext(clientId: string, rows: Row[]) {
     const same = await prisma.bankTransaction.findMany({ where: { clientId, providerAccountId: { in: others }, date: row.date, amountCents: row.amountCents, status: { not: "EXCLUDED" } }, select: { description: true } });
     return same.some((x) => normDesc(x.description) === normDesc(row.description));
   };
-  return { twins, classified, classification: profile?.taxClassification ?? null, payrollReport, connectedTwice };
+  return { twins, classified, classification: profile?.taxClassification ?? null, payrollReport, payrollBooked, connectedTwice };
 }
 
 /**
@@ -192,9 +208,17 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of pending) await verifyAccount(null, p.id).catch(() => null);
     }
     const verified = (await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ownershipStatus: "VERIFIED", ledgerAccountId: { not: null } }, select: { ledgerAccountId: true } })).map((a) => a.ledgerAccountId!);
-    // 1. Her own high-confidence categories, verified accounts only.
+    // 0. Payroll: import the reports on file, post supported pay runs from them, and clear the bank's
+    // matching payroll withdrawals — before step 1, so a net-pay withdrawal clears the report's
+    // liability instead of being expensed a second time.
     let posted = 0;
     const held: Record<string, number> = {};
+    if (Date.now() - started < budget) {
+      const { runPayrollForClient } = await import("./payroll-auto");
+      const p = await runPayrollForClient(owner, clientId, { now }).catch(() => null);
+      if (p) { posted += p.rowsCleared; if (p.runsHeld || p.reportIssues) held.Payroll = (held.Payroll ?? 0) + p.runsHeld + p.reportIssues; }
+    }
+    // 1. Her own high-confidence categories, verified accounts only.
     if (verified.length) {
       const props = await prisma.coethaProposal.findMany({
         where: { clientId, status: "PROPOSED", kind: "CATEGORY", confidence: { gte: DAILY_CONFIDENCE }, bankTransactionId: { not: null } },
@@ -207,7 +231,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
       const yearStart = new Date(`${now.toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4)}-01-01T00:00:00Z`);
       const rows = await prisma.bankTransaction.findMany({ where: { id: { in: props.map((p) => p.bankTransactionId!) }, status: "UNREVIEWED", flag: null, accountId: { in: verified }, ...(book?.openingDate ? {} : { date: { gte: yearStart } }) }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, accountId: true } });
-      const { twins, classified, classification, payrollReport, connectedTwice } = await postingContext(clientId, rows);
+      const { twins, classified, classification, payrollReport, payrollBooked, connectedTwice } = await postingContext(clientId, rows);
       const full = await prisma.coethaProposal.findMany({ where: { id: { in: props.map((p) => p.id) } }, select: { id: true, payload: true } });
       const targetId = new Map(full.map((p) => [p.id, (p.payload as { accountId?: string }).accountId ?? null]));
       const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
@@ -216,7 +240,7 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
       for (const p of props) {
         const r = byRow.get(p.bankTransactionId!);
         if (!r) continue;
-        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, classification, payrollReport, connectedTwice });
+        const ex = await postingException(clientId, r, accts.get(targetId.get(p.id) ?? "") ?? null, { twins, classified, classification, payrollReport, payrollBooked, connectedTwice });
         if (!ex) { ok.add(r.id); continue; }
         const kind = ex.reason.split(":")[0];
         held[kind] = (held[kind] ?? 0) + 1;

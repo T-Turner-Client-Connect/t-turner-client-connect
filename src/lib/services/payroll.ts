@@ -181,6 +181,24 @@ export const PAYROLL_CHART = [
   { key: "taxLiability", code: "2200", name: "Payroll Taxes Payable", type: "LIABILITY" },
   { key: "deductionsLiability", code: "2210", name: "Payroll Deductions Payable", type: "LIABILITY" },
 ] as const;
+/** Net pay owed until the bank's net-pay withdrawal clears it (used when the bank account has a live feed). */
+export const NET_PAY_CLEARING = { code: "2205", name: "Net Pay Clearing", type: "LIABILITY" } as const;
+
+/** Payroll is posted through Net Pay Clearing when the bank account it's paid from has bank-feed rows. */
+export async function usesNetPayClearing(clientId: string, cashAccountId: string | null | undefined, db: Tx | typeof prisma = prisma) {
+  if (!cashAccountId) return false;
+  return (await db.bankTransaction.count({ where: { clientId, accountId: cashAccountId } })) > 0;
+}
+
+async function ensureClearing(tx: Tx, actor: Actor, clientId: string) {
+  let acct = await tx.ledgerAccount.findFirst({ where: { clientId, code: NET_PAY_CLEARING.code } });
+  if (acct && acct.type !== NET_PAY_CLEARING.type) throw new ValidationError(`Account ${NET_PAY_CLEARING.code} (${acct.name}) isn't a liability account. Rename it or free up ${NET_PAY_CLEARING.code} for ${NET_PAY_CLEARING.name}.`);
+  if (!acct) {
+    acct = await tx.ledgerAccount.create({ data: { clientId, code: NET_PAY_CLEARING.code, name: NET_PAY_CLEARING.name, type: NET_PAY_CLEARING.type } });
+    await audit(tx, { actorId: actor.id, action: "ledger.account_added", entityType: "LedgerAccount", entityId: acct.id, clientId, details: { code: NET_PAY_CLEARING.code, name: NET_PAY_CLEARING.name, type: NET_PAY_CLEARING.type, reason: "net pay clearing (payroll recorded from the report, cash from the bank feed)" } });
+  }
+  return acct.id;
+}
 
 export async function ensurePayrollAccounts(tx: Tx, actor: Actor, clientId: string, cashAccountId?: string | null): Promise<PayrollAccounts> {
   await bookOf(clientId, tx);
@@ -231,9 +249,11 @@ async function createVersion(tx: Tx, runId: string, number: number, v: VersionIn
  * DRAFT pay runs. Duplicates (same provider + check date + totals) are skipped. Pay dates that
  * don't tie out are reported and not created.
  */
-export async function createRunsFromPayDates(tx: Tx, actor: Actor, clientId: string, input: { provider: string; origin: "IMPORT" | "API" | "COETHA" | "MANUAL"; payDates: PayDateTotals[]; importId?: string | null; cashAccountId?: string | null; alreadyProcessed?: boolean; document?: VersionDocument | null; employeesOverride?: number; reason?: string | null }) {
+export async function createRunsFromPayDates(tx: Tx, actor: Actor, clientId: string, input: { provider: string; origin: "IMPORT" | "API" | "COETHA" | "MANUAL"; payDates: PayDateTotals[]; importId?: string | null; cashAccountId?: string | null; alreadyProcessed?: boolean; document?: VersionDocument | null; employeesOverride?: number; reason?: string | null; skipSameDate?: boolean }) {
   const created: string[] = [];
   const duplicates: string[] = [];
+  // Another report already gave different figures for the same check date: neither is assumed right.
+  const conflicts: string[] = [];
   const unbalanced: { checkDate: string; differenceCents: number }[] = [];
   for (const p of input.payDates) {
     if (p.differenceCents !== 0) {
@@ -245,6 +265,10 @@ export async function createRunsFromPayDates(tx: Tx, actor: Actor, clientId: str
       duplicates.push(p.checkDate);
       continue;
     }
+    if (input.skipSameDate && (await tx.payrollRun.count({ where: { clientId, checkDate: d(p.checkDate)!, status: { not: "DISCARDED" } } }))) {
+      conflicts.push(p.checkDate);
+      continue;
+    }
     const run = await tx.payrollRun.create({
       data: { clientId, provider: input.provider, origin: input.origin, importId: input.importId ?? null, dedupeKey, checkDate: d(p.checkDate)!, cashAccountId: input.cashAccountId ?? null, createdById: actor.id, ...(input.alreadyProcessed ? { status: "PROCESSED", submittedAt: new Date(), submittedById: actor.id, submissionMethod: "PROCESSED_AT_PROVIDER" } : {}) },
     });
@@ -254,10 +278,10 @@ export async function createRunsFromPayDates(tx: Tx, actor: Actor, clientId: str
     if (input.alreadyProcessed) await event(tx, run.id, "PROCESSED", { userId: actor.id, name: actor.name }, { versionNumber: 1, note: "Already processed and paid by the payroll provider (imported after the fact)" });
     created.push(run.id);
   }
-  return { created, duplicates, unbalanced };
+  return { created, duplicates, unbalanced, conflicts };
 }
 
-export type ImportInput = PreviewInput & { cashAccountId?: string | null; alreadyProcessed?: boolean };
+export type ImportInput = PreviewInput & { cashAccountId?: string | null; alreadyProcessed?: boolean; skipSameDate?: boolean };
 
 /**
  * Imports a payroll register: keeps the file in the client's documents (PAYROLL_REPORT), creates
@@ -286,7 +310,7 @@ export async function importPayrollRegister(actor: Actor, clientId: string, inpu
   const result = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"payroll:" + clientId}))`;
     const imp = await tx.payrollImport.create({ data: { clientId, provider, fileName: input.fileName.slice(0, 200), fileSha256: sha, documentId: doc.id, rows: r.rows, payDates: r.payDates.length, created: 0, duplicates: 0, mapping: r.mapping as Prisma.InputJsonValue, createdById: actor.id } });
-    const res = await createRunsFromPayDates(tx, actor, clientId, { provider, origin: "IMPORT", payDates: r.payDates, importId: imp.id, cashAccountId: input.cashAccountId, alreadyProcessed: input.alreadyProcessed });
+    const res = await createRunsFromPayDates(tx, actor, clientId, { provider, origin: "IMPORT", payDates: r.payDates, importId: imp.id, cashAccountId: input.cashAccountId, alreadyProcessed: input.alreadyProcessed, skipSameDate: input.skipSameDate });
     await tx.payrollImport.update({ where: { id: imp.id }, data: { created: res.created.length, duplicates: res.duplicates.length } });
     await audit(tx, { actorId: actor.id, action: "payroll.register_imported", entityType: "PayrollImport", entityId: imp.id, clientId, details: { provider, rows: r.rows, payDates: r.payDates.length, created: res.created.length, duplicates: res.duplicates.length, unbalanced: res.unbalanced.length, documentId: doc.id } });
     return { importId: imp.id, ...res };
@@ -409,6 +433,10 @@ export async function draftEntry(clientId: string, runId: string) {
     deductionsLiability: byCode("2210") ? `${byCode("2210")!.code} ${byCode("2210")!.name}` : "2210 Payroll Deductions Payable (added when posted)",
     cash: cash ? `${cash.code} ${cash.name}` : "Bank account (choose when posting)",
   };
+  if (await usesNetPayClearing(clientId, cash?.id)) {
+    const c = accounts.find((a) => a.code === NET_PAY_CLEARING.code) ?? (await prisma.ledgerAccount.findFirst({ where: { clientId, code: NET_PAY_CLEARING.code } }));
+    names.netPayClearing = c ? `${c.code} ${c.name}` : `${NET_PAY_CLEARING.code} ${NET_PAY_CLEARING.name} (added when posted)`;
+  }
   const lines = payrollEntryLines(version, names).map((l) => ({ account: l.accountId, debitCents: l.debitCents, creditCents: l.creditCents, description: l.description }));
   return { lines, debits: lines.reduce((n, l) => n + l.debitCents, 0), credits: lines.reduce((n, l) => n + l.creditCents, 0) };
 }
@@ -428,6 +456,12 @@ export async function postPayrollRun(actor: Actor, clientId: string, runId: stri
   const checkDate = ymdOf(version.checkDate);
   const entry = await prisma.$transaction(async (tx) => {
     const accounts = await ensurePayrollAccounts(tx, actor, clientId, input.cashAccountId ?? run.cashAccountId);
+    if (await usesNetPayClearing(clientId, accounts.cash, tx)) {
+      // Wages already expensed straight from the bank for this pay date would be counted twice.
+      const twice = await wagesFromBankRows(tx, clientId, accounts.cash, checkDate);
+      if (twice.length) throw new ValidationError(`Not posted: ${twice.length} bank withdrawal${twice.length === 1 ? " near this check date was" : "s near this check date were"} already posted to wage or payroll-tax expense (${twice.map((t) => `${ymdOf(t.date)} ${usd(Math.abs(t.amountCents))}`).join(", ")}). Posting the report too would count the payroll twice. Recategorize ${twice.length === 1 ? "that withdrawal" : "those withdrawals"} to ${NET_PAY_CLEARING.code} ${NET_PAY_CLEARING.name} / 2200 Payroll Taxes Payable first.`);
+      accounts.netPayClearing = await ensureClearing(tx, actor, clientId);
+    }
     const lines = payrollEntryLines(version, accounts);
     const e = await postEntryTx(tx, actor, clientId, {
       date: checkDate,
@@ -448,6 +482,19 @@ export async function postPayrollRun(actor: Actor, clientId: string, runId: stri
   if (!open) await markChecklist(actor, clientId, month, "PAYROLL_ENTRIES");
   return entry;
 }
+
+/** Bank withdrawals within a week of the check date already posted to wage / payroll-tax expense. */
+export async function wagesFromBankRows(db: Tx | typeof prisma, clientId: string, cashAccountId: string, checkDate: string) {
+  const at = new Date(`${checkDate}T00:00:00Z`).getTime();
+  const rows = await db.bankTransaction.findMany({ where: { clientId, accountId: cashAccountId, status: "POSTED", amountCents: { lt: 0 }, date: { gte: new Date(at - 7 * 86400_000), lte: new Date(at + 4 * 86400_000) }, journalEntryId: { not: null } }, select: { id: true, date: true, amountCents: true, description: true, journalEntryId: true } });
+  if (!rows.length) return [];
+  const lines = await db.journalLine.findMany({ where: { entryId: { in: rows.map((r) => r.journalEntryId!) }, debitCents: { gt: 0 }, account: { type: "EXPENSE" } }, select: { entryId: true, account: { select: { code: true, name: true } } } });
+  const wage = new Set(lines.filter((l) => WAGE_EXPENSE(l.account)).map((l) => l.entryId));
+  return rows.filter((r) => wage.has(r.journalEntryId!));
+}
+
+/** A wage or employer payroll-tax expense account (not a processing fee). */
+export const WAGE_EXPENSE = (a: { code: string; name: string; type?: string | null }) => (a.type == null || a.type === "EXPENSE") && (a.code === "7010" || a.code === "7020" || (/wage|salar|officer\s*comp|payroll\s*tax|employer\s*tax/i.test(a.name) && !/fee|service/i.test(a.name)));
 
 // --- Reads --------------------------------------------------------------------------------
 

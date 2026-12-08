@@ -298,7 +298,12 @@ export function readRegister(grid: string[][], opts: { preset?: PayrollPreset; m
 
 // --- Journal entry -----------------------------------------------------------------------
 
-export type PayrollAccounts = { wages: string; employerTax: string; taxLiability: string; deductionsLiability: string; cash: string };
+/**
+ * `netPayClearing`: when the bank account has a live feed, net pay is credited to a clearing
+ * liability instead of cash. The bank's own net-pay withdrawal then clears it, so the payroll is
+ * recorded once (from the report) and the cash once (from the bank), never twice.
+ */
+export type PayrollAccounts = { wages: string; employerTax: string; taxLiability: string; deductionsLiability: string; cash: string; netPayClearing?: string | null };
 export type DraftLine = { accountId: string; debitCents: number; creditCents: number; description: string };
 
 /**
@@ -311,7 +316,7 @@ export function payrollEntryLines(a: Amounts, acct: PayrollAccounts): DraftLine[
   const lines: DraftLine[] = [
     { accountId: acct.wages, debitCents: a.grossCents, creditCents: 0, description: "Gross wages" },
     { accountId: acct.employerTax, debitCents: a.employerTaxCents, creditCents: 0, description: "Employer payroll taxes" },
-    { accountId: acct.cash, debitCents: 0, creditCents: a.netPayCents, description: "Net pay" },
+    { accountId: acct.netPayClearing ?? acct.cash, debitCents: 0, creditCents: a.netPayCents, description: acct.netPayClearing ? "Net pay (cleared by the bank's net-pay withdrawal)" : "Net pay" },
     { accountId: acct.taxLiability, debitCents: 0, creditCents: a.federalWhCents, description: "Federal income tax withheld" },
     { accountId: acct.taxLiability, debitCents: 0, creditCents: a.ssEeCents, description: "Social Security withheld (employee)" },
     { accountId: acct.taxLiability, debitCents: 0, creditCents: a.medicareEeCents, description: "Medicare withheld (employee)" },

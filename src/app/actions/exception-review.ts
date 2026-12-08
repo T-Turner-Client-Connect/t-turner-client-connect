@@ -66,3 +66,14 @@ export async function notDuplicateAction(clientId: string, txnId: string, _prev:
     return "Marked as not a duplicate (your note is recorded). It can now be approved.";
   });
 }
+
+/** Tabitha resolved a payroll report issue herself: it leaves the exceptions list (audited). */
+export async function resolvePayrollReportAction(clientId: string, documentId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { resolveReportIssue } = await import("@/lib/services/payroll-auto");
+    await resolveReportIssue(actor, clientId, documentId, str(fd, "note"));
+    refresh(clientId);
+    return "Marked resolved (your note is recorded).";
+  });
+}
