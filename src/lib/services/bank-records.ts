@@ -403,9 +403,10 @@ export async function approveOpeningFromBankRecords(actor: Actor, clientId: stri
   }
   const { postOpeningBalances } = await import("./ledger");
   const date = `${year + 1}-01-01`;
-  const entry = await postOpeningBalances(actor, clientId, { date, balances });
-  // The transactions before the opening date are in the opening balance: set aside, kept.
-  const set = await prisma.bankTransaction.updateMany({ where: { clientId, accountId: { in: balances.map((b) => b.accountId) }, status: "UNREVIEWED", journalEntryId: null, date: { lt: toDate(date) } }, data: { status: "EXCLUDED", excludedReason: "Before the opening balances date (already included in the opening balance)" } });
+  // The transactions before the opening date are in the opening balance: set aside (kept), in the same transaction.
+  const before = await prisma.bankTransaction.count({ where: { clientId, accountId: { in: balances.map((x) => x.accountId) }, status: "UNREVIEWED", journalEntryId: null, date: { lt: toDate(date) } } });
+  const entry = await postOpeningBalances(actor, clientId, { date, balances }, { priorBankRows: "setAside" });
+  const set = { count: before };
   await audit(prisma, { actorId: actor.id, action: "ledger.opening_from_bank_records", entityType: "JournalEntry", entityId: entry.id, clientId, details: { date, year, accounts: snapshot, priorRowsSetAside: set.count } });
   return { date, entryId: entry.id, accounts: snapshot.length, priorRowsSetAside: set.count };
 }

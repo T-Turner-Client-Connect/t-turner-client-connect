@@ -139,7 +139,8 @@ export async function postYearEndOpening(actor: Actor, clientId: string, registr
   if (!bal) throw new ValidationError(`No December ${year} statement balance has been read for this account yet.`);
   const { postOpeningBalances } = await import("./ledger");
   const date = `${year + 1}-01-01`;
-  const e = await postOpeningBalances(actor, clientId, { date, balances: [{ accountId: a.ledgerAccountId, amount: (bal.endingCents / 100).toFixed(2) }] });
+  // The December 31 balance includes every earlier transaction: those are set aside (kept), not posted again.
+  const e = await postOpeningBalances(actor, clientId, { date, balances: [{ accountId: a.ledgerAccountId, amount: (bal.endingCents / 100).toFixed(2) }] }, { priorBankRows: "setAside" });
   await audit(prisma, { actorId: actor.id, action: "ledger.opening_from_year_end_statement", entityType: "JournalEntry", entityId: e.id, clientId, details: { registryId, year, cents: bal.endingCents, documentId: bal.documentId } });
   return { date, cents: bal.endingCents };
 }

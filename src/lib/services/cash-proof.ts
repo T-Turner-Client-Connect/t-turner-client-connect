@@ -34,8 +34,27 @@ export async function cashProof(actor: Actor, clientId: string) {
     const first = await prisma.accountReconciliation.findFirst({ where: { bookkeepingAccountId: r.id, beginningBalanceCents: { not: null } }, orderBy: [{ year: "asc" }, { month: "asc" }] });
     const asOf = last.statementClosingDate!;
     const dateTo = { lte: asOf };
+    // Which opening the proof starts from — the balance at the START of this account's activity:
+    //  1. the opening posted in the books (from its date);
+    //  2. the beginning balance of the first statement month on file, only when no bank activity
+    //     comes before that month (a later month's beginning balance is NOT an opening balance);
+    //  3. otherwise Coetha's proposed December 31 balance (bank records), awaiting Tabitha's approval:
+    //     provisional, never posted from here.
+    const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+    const earliestRow = await prisma.bankTransaction.findFirst({ where: { clientId, accountId: acct.id, status: { not: "EXCLUDED" } }, orderBy: { date: "asc" }, select: { date: true } });
+    const firstStart = first ? new Date(Date.UTC(first.year, first.month - 1, 1)) : null;
+    const statementIsOpening = !!firstStart && (!earliestRow || earliestRow.date >= firstStart);
+    let proposed: { cents: number; date: string; source: string } | null = null;
+    if (!book?.openingDate && !statementIsOpening && earliestRow) {
+      const year = earliestRow.date.getUTCFullYear() - 1;
+      const { bankRecordsEvidence } = await import("./bank-records");
+      const e = await bankRecordsEvidence(clientId, r.id, year).catch(() => null);
+      if (e?.yearEnd.proposal) proposed = { cents: e.yearEnd.proposal.cents, date: `${year}-12-31`, source: e.yearEnd.proposal.source };
+    }
+    const from = book?.openingDate ?? (statementIsOpening ? firstStart : proposed ? new Date(`${Number(proposed.date.slice(0, 4)) + 1}-01-01T00:00:00Z`) : null);
+    const rowDates = from ? { gte: from, lte: asOf } : dateTo;
 
-    const sumRows = async (status: string) => (await prisma.bankTransaction.aggregate({ where: { clientId, accountId: acct.id, status, date: dateTo }, _sum: { amountCents: true }, _count: true }));
+    const sumRows = async (status: string) => (await prisma.bankTransaction.aggregate({ where: { clientId, accountId: acct.id, status, date: rowDates }, _sum: { amountCents: true }, _count: true }));
     const [waiting, excluded, postedRows] = await Promise.all([sumRows("UNREVIEWED"), sumRows("EXCLUDED"), sumRows("POSTED")]);
     const lines = await prisma.journalLine.findMany({ where: { accountId: acct.id, entry: { clientId, date: dateTo } }, select: { debitCents: true, creditCents: true, entry: { select: { id: true, source: true, sourceKey: true } } } });
     const ledger = lines.reduce((t, l) => t + l.debitCents - l.creditCents, 0);
@@ -45,7 +64,12 @@ export async function cashProof(actor: Actor, clientId: string) {
     const rowEntryIds = new Set((await prisma.bankTransaction.findMany({ where: { clientId, accountId: acct.id, journalEntryId: { not: null } }, select: { journalEntryId: true } })).map((t) => t.journalEntryId!));
     const fromRows = lines.filter((l) => rowEntryIds.has(l.entry.id)).reduce((t, l) => t + l.debitCents - l.creditCents, 0);
     const other = ledger - openingPosted - fromRows;
-    const openingNeeded = first?.beginningBalanceCents ?? null;
+    const openingPostedAny = !!book?.openingDate || openingPosted !== 0;
+    const openingSource: "posted" | "statement" | "proposed" | null = openingPostedAny ? "posted" : statementIsOpening && first?.beginningBalanceCents != null ? "statement" : proposed ? "proposed" : null;
+    const openingNeeded = openingSource === "posted" ? (statementIsOpening ? first?.beginningBalanceCents ?? openingPosted : openingPosted) : openingSource === "statement" ? first!.beginningBalanceCents! : openingSource === "proposed" ? proposed!.cents : null;
+    const openingBlocked = !openingPostedAny && !statementIsOpening && first && earliestRow
+      ? `The ${first.year}-${String(first.month).padStart(2, "0")} beginning balance on file isn't an opening balance: bank activity on this account starts ${ymdOf(earliestRow.date)}, earlier. The opening is the balance before the first transaction${proposed ? ` — Coetha's proposed ${proposed.date} balance, awaiting Tabitha's approval` : " (the December 31 balance)"}.`
+      : null;
     const statement = last.endingBalanceCents!;
     const allRows = (waiting._sum.amountCents ?? 0) + (excluded._sum.amountCents ?? 0) + (postedRows._sum.amountCents ?? 0);
     // Statements on file should run from the first beginning balance to the last ending balance.
@@ -68,8 +92,14 @@ export async function cashProof(actor: Actor, clientId: string) {
       excluded: { cents: excluded._sum.amountCents ?? 0, count: excluded._count },
       openingNeeded,
       openingPosted,
-      openingMissing: openingNeeded != null && openingPosted === 0 && !openingOnFile,
+      // Offered only when the first statement month's beginning balance really is the opening.
+      openingMissing: openingSource === "statement" && openingPosted === 0 && !openingOnFile && !book?.openingDate,
       openingMonth: first ? `${first.year}-${String(first.month).padStart(2, "0")}` : null,
+      openingSource,
+      openingProposed: proposed,
+      openingBlocked,
+      // A proof is reliable only from an opening in the books or a statement that is the opening.
+      reliable: openingSource === "posted" || openingSource === "statement",
       other,
       expected,
       ledger,
@@ -78,7 +108,7 @@ export async function cashProof(actor: Actor, clientId: string) {
       duplicateRows,
       postedRows: { cents: postedRows._sum.amountCents ?? 0, count: postedRows._count },
       openingOnFile,
-      openingElsewhere: !!openingOnFile && openingPosted === 0,
+      openingElsewhere: !!openingOnFile && openingPosted === 0 && statementIsOpening,
     });
   }
   return out;
@@ -99,7 +129,10 @@ export async function postOpeningFromStatement(actor: Actor, clientId: string, l
     if (!(await isReportApprover(actor))) throw new ValidationError("Only Tabitha or an Admin posts opening balances.");
   }
   const proof = (await cashProof(actor, clientId)).find((p) => p.ledgerAccountId === ledgerAccountId);
+  // Never an opening from a month that isn't the start of the account's activity, nor from a proposal.
+  if (proof?.openingBlocked) throw new ValidationError(proof.openingBlocked);
   if (!proof || proof.openingNeeded == null || !proof.openingMonth) throw new ValidationError("No beginning balance is on file for this account's first statement month.");
+  if (proof.openingSource !== "statement" && !proof.openingElsewhere) throw new ValidationError("The opening balance is already on the bank account. Correct it with an adjusting entry if needed.");
   const date = `${proof.openingMonth}-01`;
   if (proof.openingMissing) {
     const e = await postOpeningBalances(actor, clientId, { date, balances: [{ accountId: ledgerAccountId, amount: (proof.openingNeeded / 100).toFixed(2) }] });

@@ -321,12 +321,31 @@ export async function reverseEntry(actor: Actor, clientId: string, entryId: stri
  * Opening balances, posted once: each balance-sheet account's balance on the opening date
  * (as the client's statements show it). The difference goes to Opening Balance Equity.
  */
-export async function postOpeningBalances(actor: Actor, clientId: string, input: { date: string; balances: { accountId: string; amount: string }[] }) {
+/**
+ * Posts the books' one opening entry. An opening balance is the balance at the START of the books:
+ * it is refused when anything is already posted before its date, and when bank transactions on its
+ * bank or card accounts are dated before it (an opening dated after real activity would count that
+ * activity twice or leave it out). `priorBankRows: "setAside"` is only for an opening whose balance
+ * already includes those transactions (the December 31 balance from the bank's statement or bank
+ * records): they are set aside as included in the opening, in the same transaction (kept, never deleted).
+ */
+export async function postOpeningBalances(actor: Actor, clientId: string, input: { date: string; balances: { accountId: string; amount: string }[] }, opts: { priorBankRows?: "refuse" | "setAside" } = {}) {
   await assertLedgerWrite(actor, clientId);
   return prisma.$transaction(async (tx) => {
     const book = await bookOf(clientId, tx);
-    if (book.openingDate || (await tx.journalEntry.count({ where: { clientId, sourceKey: "opening" } }))) throw new ValidationError("Opening balances were already posted. Correct them with an adjusting entry.");
+    if (book.openingDate || (await tx.journalEntry.count({ where: { clientId, OR: [{ sourceKey: "opening" }, { source: "OPENING" }] } }))) throw new ValidationError("Opening balances were already posted. Correct them with an adjusting entry.");
     if (await tx.journalEntry.count({ where: { clientId, date: { lt: toDate(input.date) } } })) throw new ValidationError("There are entries before that date. Choose an opening date on or before the first entry.");
+    const openingIds = input.balances.filter((b) => b.amount.trim()).map((b) => b.accountId);
+    const prior = { clientId, accountId: { in: openingIds }, status: { not: "EXCLUDED" }, date: { lt: toDate(input.date) } };
+    const earliest = await tx.bankTransaction.findFirst({ where: prior, orderBy: { date: "asc" }, select: { date: true } });
+    if (earliest) {
+      if (opts.priorBankRows !== "setAside") {
+        const n = await tx.bankTransaction.count({ where: prior });
+        throw new ValidationError(`${n} bank transaction${n === 1 ? " is" : "s are"} dated before ${input.date} (from ${ymdOf(earliest.date)}). An opening balance is the balance before the first transaction in the books, so it must be dated on or before ${ymdOf(earliest.date)} — for this year's books, the December 31 balance.`);
+      }
+      if (await tx.bankTransaction.count({ where: { ...prior, status: "POSTED" } })) throw new ValidationError("Bank transactions before that date are already posted. Choose an opening date on or before the first posted transaction.");
+      await tx.bankTransaction.updateMany({ where: { ...prior, status: "UNREVIEWED", journalEntryId: null }, data: { status: "EXCLUDED", excludedReason: "Before the opening balances date (already included in the opening balance)" } });
+    }
     const ids = input.balances.filter((b) => b.amount.trim()).map((b) => b.accountId);
     const accounts = await tx.ledgerAccount.findMany({ where: { id: { in: ids }, clientId } });
     if (accounts.length !== new Set(ids).size) throw new ValidationError("Every balance must be for one of this client's own accounts.");

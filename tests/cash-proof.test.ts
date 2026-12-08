@@ -149,3 +149,56 @@ describe("Cash proof: from the bank statement balance to the balance in the book
     await expect(postOpeningFromStatement(w.tabitha, w.biz.id, w.gl)).rejects.toThrow(/already on the bank account/);
   });
 });
+
+describe("the opening balance uses the right period and is never posted twice or after real activity", () => {
+  beforeEach(resetDb);
+
+  it("a later month's beginning balance isn't offered as the opening when earlier bank activity exists; the opening must precede it", async () => {
+    const tabitha = await makeUser("ADMIN", "Tabitha");
+    await prisma.ownerAccess.create({ data: { userId: tabitha.id, isPrimary: true } });
+    const biz = await createClient(tabitha, { businessName: "Cedar Example Agency LLC (fictional)", clientType: "BUSINESS", status: "ACTIVE" });
+    await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY", payroll: false, payrollFrequency: null, payrollProvider: null });
+    await setupLedger(tabitha, biz.id, { basis: "CASH" });
+    const chk = await registerAccount(tabitha, biz.id, { institution: "Example Community Bank", accountType: "CHECKING", last4: "3456" });
+    const gl = (await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: chk.id } })).ledgerAccountId!;
+    // Bank activity since March, waiting; the only statement on file is October's (begins $1,000.00).
+    await prisma.bankTransaction.create({ data: { clientId: biz.id, accountId: gl, date: new Date("2026-03-04T00:00:00Z"), amountCents: -2500, description: "Fictional March Supplies", fingerprint: "mar-1" } });
+    const doc = await staffUploadStatement(tabitha, biz.id, { accountId: chk.id, month: "2026-10", bytes: await statementPdf(LINES), originalName: "october.pdf" });
+    await readStatementTransactions(tabitha, biz.id, doc.id);
+
+    let [p] = await cashProof(tabitha, biz.id);
+    expect(p).toMatchObject({ openingMissing: false, reliable: false, openingSource: null, openingNeeded: null });
+    expect(p.openingBlocked).toMatch(/2026-10 beginning balance on file isn't an opening balance: bank activity on this account starts 2026-03-04/);
+
+    // Refused from the reconciliation page and at the ledger itself: nothing is posted.
+    await expect(postOpeningFromStatement(tabitha, biz.id, gl)).rejects.toThrow(/isn't an opening balance/);
+    const { postOpeningBalances } = await import("@/lib/services/ledger");
+    await expect(postOpeningBalances(tabitha, biz.id, { date: "2026-10-01", balances: [{ accountId: gl, amount: "1000.00" }] })).rejects.toThrow(/1 bank transaction is dated before 2026-10-01 \(from 2026-03-04\)/);
+    expect(await prisma.journalEntry.count({ where: { clientId: biz.id } })).toBe(0);
+    expect(await prisma.ledgerBook.findUniqueOrThrow({ where: { clientId: biz.id } })).toMatchObject({ openingDate: null });
+
+    // An opening at the start of the activity (the December 31 balance) is accepted, once.
+    await postOpeningBalances(tabitha, biz.id, { date: "2026-01-01", balances: [{ accountId: gl, amount: "1025.00" }] });
+    await expect(postOpeningBalances(tabitha, biz.id, { date: "2026-01-01", balances: [{ accountId: gl, amount: "1025.00" }] })).rejects.toThrow(/already posted/);
+    [p] = await cashProof(tabitha, biz.id);
+    expect(p).toMatchObject({ openingSource: "posted", reliable: true, openingBlocked: null, openingMissing: false, openingPosted: 102500 });
+    expect(await prisma.journalEntry.count({ where: { clientId: biz.id, source: "OPENING" } })).toBe(1);
+    // Nothing was deleted or excluded.
+    expect(await prisma.bankTransaction.count({ where: { clientId: biz.id, status: "EXCLUDED" } })).toBe(0);
+  });
+
+  it("an opening whose balance already includes the earlier rows sets them aside (kept) in the same step; posted rows are never set aside", async () => {
+    const tabitha = await makeUser("ADMIN", "Tabitha");
+    const biz = await createClient(tabitha, { businessName: "Elm Example Shop LLC (fictional)", clientType: "BUSINESS", status: "ACTIVE" });
+    await saveProfile(tabitha, biz.id, { active: true, frequency: "MONTHLY", payroll: false, payrollFrequency: null, payrollProvider: null });
+    await setupLedger(tabitha, biz.id, { basis: "CASH" });
+    const chk = await registerAccount(tabitha, biz.id, { institution: "Example Community Bank", accountType: "CHECKING", last4: "7788" });
+    const gl = (await prisma.bookkeepingAccount.findUniqueOrThrow({ where: { id: chk.id } })).ledgerAccountId!;
+    await prisma.bankTransaction.create({ data: { clientId: biz.id, accountId: gl, date: new Date("2025-12-15T00:00:00Z"), amountCents: -1200, description: "Fictional December Fee", fingerprint: "dec-1" } });
+    const { postOpeningBalances } = await import("@/lib/services/ledger");
+    await expect(postOpeningBalances(tabitha, biz.id, { date: "2026-01-01", balances: [{ accountId: gl, amount: "500.00" }] })).rejects.toThrow(/dated before 2026-01-01/);
+    await postOpeningBalances(tabitha, biz.id, { date: "2026-01-01", balances: [{ accountId: gl, amount: "500.00" }] }, { priorBankRows: "setAside" });
+    const row = await prisma.bankTransaction.findFirstOrThrow({ where: { clientId: biz.id } });
+    expect(row).toMatchObject({ status: "EXCLUDED", excludedReason: "Before the opening balances date (already included in the opening balance)" });
+  });
+});
