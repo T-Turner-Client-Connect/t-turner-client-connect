@@ -106,6 +106,40 @@ export async function postingContext(clientId: string, rows: Row[]) {
   return { twins, classified, classification: profile?.taxClassification ?? null, payrollReport, connectedTwice };
 }
 
+/**
+ * The safeguards every posting of a bank row to a category goes through — Coetha's own posting,
+ * Tabitha's approval of a proposal (one or in bulk) and the Exceptions Review workspace alike —
+ * so no path (bulk included) bypasses them. Returns, per row id, the reason it can't be posted
+ * now (null: it may be posted). Held rows, flagged possible duplicates, the same bank transaction
+ * under two GLs or connected twice, payroll exceptions, and prior-year rows before the opening
+ * balance exists are refused here; the ledger itself still refuses held rows, accounts in question,
+ * closed periods and double posting.
+ */
+export async function postingGate(clientId: string, items: { rowId: string; accountId: string | null }[], now = new Date()) {
+  const out = new Map<string, string | null>();
+  if (!items.length) return out;
+  const rows = await prisma.bankTransaction.findMany({ where: { clientId, id: { in: items.map((i) => i.rowId) } }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, accountId: true, flag: true, flagNote: true, status: true } });
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const ctx = await postingContext(clientId, rows);
+  const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
+  const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+  const year = now.toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4);
+  const yearStart = new Date(`${year}-01-01T00:00:00Z`);
+  for (const it of items) {
+    const r = byId.get(it.rowId);
+    if (!r) { out.set(it.rowId, "Transaction not found."); continue; }
+    if (r.status !== "UNREVIEWED") { out.set(it.rowId, r.status === "POSTED" ? "Already posted." : "Excluded."); continue; }
+    if (r.flag === "HELD") { out.set(it.rowId, `Held${r.flagNote ? `: ${r.flagNote}` : ""}. Release the hold first.`); continue; }
+    if (r.flag) { out.set(it.rowId, r.flag === "POSSIBLE_DUPLICATE" ? "Possible duplicate: confirm it isn't already in the books (Not a duplicate) before posting it." : `Flagged (${r.flag}): review it first.`); continue; }
+    if (!book?.openingDate && r.date < yearStart) { out.set(it.rowId, `Dated before ${year}: waits for the opening-balance decision.`); continue; }
+    const target = it.accountId ? accts.get(it.accountId) ?? null : null;
+    if (!target) { out.set(it.rowId, "Choose a category."); continue; }
+    const ex = await postingException(clientId, r, target, ctx);
+    out.set(it.rowId, ex ? ex.reason : null);
+  }
+  return out;
+}
+
 /** Whether anything that can let a transaction post arrived since `since`. */
 export async function newWorkSince(clientId: string, since: Date) {
   const [props, owned, docs, rows] = await Promise.all([
@@ -194,6 +228,12 @@ export async function runDailyCoethaBookkeeping(now = new Date(), opts: { budget
           posted += res.filter((r) => r.result === "APPROVED").length;
         }
       }
+    }
+    // 1b. Tabitha's verified vendor rules (saved in Exceptions Review), through the same safeguards.
+    if (verified.length && Date.now() - started < budget) {
+      const { applyVerifiedRules } = await import("./exception-review");
+      const r = await applyVerifiedRules(owner, clientId, { now }).catch(() => null);
+      if (r) { posted += r.posted; if (r.refused.length) held.Rule = (held.Rule ?? 0) + r.refused.length; }
     }
     // 2. Ended months of the year not reconciled yet, oldest first (completes only on a matching statement).
     const reconciled: string[] = [];

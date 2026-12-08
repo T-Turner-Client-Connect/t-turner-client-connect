@@ -39,21 +39,26 @@ const FLAG_REASON: Record<string, string> = {
   REMOVED_AFTER_POSTING: "The bank removed this transaction after it was posted",
 };
 
-/** The five-bucket breakdown of one client's waiting bank transactions, with reasons and samples. */
-export async function waitingBreakdown(clientId: string, now = new Date(), samplesPer = 8): Promise<Breakdown> {
+export type ClassifiedRow = {
+  id: string; date: Date; amountCents: number; description: string; accountId: string; flag: string | null;
+  bucket: Bucket; reason: string;
+  /** HISTORICAL: dated before this year while the books have no opening balance (part of the opening-balance decision, not a categorization exception). */
+  period: "CURRENT" | "HISTORICAL";
+  proposal: { id: string; accountId: string | null; accountCode: string | null; accountName: string | null; confidence: number; reason: string } | null;
+};
+
+/** Every waiting row of one client, each in exactly one bucket with its reason (the posting pass's own checks). */
+export async function classifyWaiting(clientId: string, now = new Date()): Promise<ClassifiedRow[]> {
   const rows = await prisma.bankTransaction.findMany({
     where: { clientId, status: "UNREVIEWED" },
     select: { id: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, accountId: true, flag: true, flagNote: true },
     orderBy: [{ date: "asc" }, { id: "asc" }],
   });
-  const empty = (): Breakdown["buckets"][Bucket] => ({ count: 0, reasons: [], samples: [] });
-  const out: Breakdown = { total: rows.length, buckets: { READY: empty(), AWAITING: empty(), RECORDS: empty(), DECISION: empty(), HELD: empty() } };
-  if (!rows.length) return out;
-
+  if (!rows.length) return [];
   // Coetha's open category draft per row (the newest when there is more than one).
   const props = await prisma.coethaProposal.findMany({
     where: { clientId, kind: "CATEGORY", status: "PROPOSED", bankTransactionId: { in: rows.map((r) => r.id) } },
-    select: { id: true, bankTransactionId: true, confidence: true, payload: true },
+    select: { id: true, bankTransactionId: true, confidence: true, payload: true, reason: true },
     orderBy: { createdAt: "asc" },
   });
   const draft = new Map(props.map((p) => [p.bankTransactionId!, p]));
@@ -63,33 +68,43 @@ export async function waitingBreakdown(clientId: string, now = new Date(), sampl
   const yearStart = new Date(`${year}-01-01T00:00:00Z`);
   const accts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
   const ctx = await postingContext(clientId, rows);
+  const out: ClassifiedRow[] = [];
+  for (const r of rows) {
+    const p = draft.get(r.id) ?? null;
+    const pay = (p?.payload ?? {}) as { accountId?: string; accountCode?: string; accountName?: string };
+    const proposal = p ? { id: p.id, accountId: pay.accountId ?? null, accountCode: pay.accountCode ?? null, accountName: pay.accountName ?? null, confidence: p.confidence ?? 0, reason: p.reason } : null;
+    const period: ClassifiedRow["period"] = !book?.openingDate && r.date < yearStart ? "HISTORICAL" : "CURRENT";
+    const put = (bucket: Bucket, reason: string) => out.push({ id: r.id, date: r.date, amountCents: r.amountCents, description: r.description, accountId: r.accountId, flag: r.flag, bucket, reason, period, proposal });
+    if (r.flag === "HELD") { put("HELD", r.flagNote?.trim() ? `Held: ${r.flagNote.trim()}` : "Held"); continue; }
+    if (r.flag) { put("DECISION", FLAG_REASON[r.flag] ?? `Flagged (${r.flag})`); continue; }
+    if (!verified.has(r.accountId)) { put("RECORDS", `The bank account (${accts.get(r.accountId)?.code ?? "?"} ${accts.get(r.accountId)?.name ?? ""}) isn't verified as the business's yet`.replace(/\s+\)/, ")")); continue; }
+    if (period === "HISTORICAL") { put("DECISION", `Dated before ${year}: waits for the opening-balance decision (the books are never started from zero)`); continue; }
+    if (!p) { put("AWAITING", "No category drafted yet"); continue; }
+    if ((p.confidence ?? 0) < DAILY_CONFIDENCE) {
+      put("DECISION", `Coetha isn't sure of the category (${Math.round((p.confidence ?? 0) * 100)}% for ${pay.accountCode ?? "?"} ${pay.accountName ?? ""}; ${Math.round(DAILY_CONFIDENCE * 100)}% needed)`.replace(/ \)/, ")"));
+      continue;
+    }
+    const target = accts.get(pay.accountId ?? "") ?? null;
+    const ex = await postingException(clientId, r, target, ctx);
+    if (!ex) { put("READY", `Category ${target?.code ?? ""} ${target?.name ?? ""}`.trim()); continue; }
+    put(/^Payroll: no payroll report/.test(ex.reason) ? "RECORDS" : "DECISION", ex.reason);
+  }
+  return out;
+}
 
-  const put = (bucket: Bucket, r: (typeof rows)[number], reason: string) => {
-    const b = out.buckets[bucket];
+/** The five-bucket breakdown of one client's waiting bank transactions, with reasons and samples. */
+export async function waitingBreakdown(clientId: string, now = new Date(), samplesPer = 8): Promise<Breakdown> {
+  const rows = await classifyWaiting(clientId, now);
+  const empty = (): Breakdown["buckets"][Bucket] => ({ count: 0, reasons: [], samples: [] });
+  const out: Breakdown = { total: rows.length, buckets: { READY: empty(), AWAITING: empty(), RECORDS: empty(), DECISION: empty(), HELD: empty() } };
+  for (const r of rows) {
+    const b = out.buckets[r.bucket];
     b.count++;
-    const key = reason.length > 140 ? `${reason.slice(0, 137)}…` : reason;
+    const key = r.reason.length > 140 ? `${r.reason.slice(0, 137)}…` : r.reason;
     const hit = b.reasons.find((x) => x.reason === key);
     if (hit) hit.count++;
     else b.reasons.push({ reason: key, count: 1 });
-    if (b.samples.length < samplesPer) b.samples.push({ id: r.id, date: r.date.toISOString().slice(0, 10), amountCents: r.amountCents, description: r.description, reason });
-  };
-
-  for (const r of rows) {
-    if (r.flag === "HELD") { put("HELD", r, r.flagNote?.trim() ? `Held: ${r.flagNote.trim()}` : "Held"); continue; }
-    if (r.flag) { put("DECISION", r, FLAG_REASON[r.flag] ?? `Flagged (${r.flag})`); continue; }
-    if (!verified.has(r.accountId)) { put("RECORDS", r, `The bank account (${accts.get(r.accountId)?.code ?? "?"} ${accts.get(r.accountId)?.name ?? ""}) isn't verified as the business's yet`.replace(/\s+\)/, ")")); continue; }
-    if (!book?.openingDate && r.date < yearStart) { put("DECISION", r, `Dated before ${year}: waits for the opening-balance decision (the books are never started from zero)`); continue; }
-    const p = draft.get(r.id);
-    if (!p) { put("AWAITING", r, "No category drafted yet"); continue; }
-    if ((p.confidence ?? 0) < DAILY_CONFIDENCE) {
-      const pay = p.payload as { accountCode?: string; accountName?: string };
-      put("DECISION", r, `Coetha isn't sure of the category (${Math.round((p.confidence ?? 0) * 100)}% for ${pay.accountCode ?? "?"} ${pay.accountName ?? ""}; ${Math.round(DAILY_CONFIDENCE * 100)}% needed)`.replace(/ \)/, ")"));
-      continue;
-    }
-    const target = accts.get((p.payload as { accountId?: string }).accountId ?? "") ?? null;
-    const ex = await postingException(clientId, r, target, ctx);
-    if (!ex) { put("READY", r, `Category ${target?.code ?? ""} ${target?.name ?? ""}`.trim()); continue; }
-    put(/^Payroll: no payroll report/.test(ex.reason) ? "RECORDS" : "DECISION", r, ex.reason);
+    if (b.samples.length < samplesPer) b.samples.push({ id: r.id, date: r.date.toISOString().slice(0, 10), amountCents: r.amountCents, description: r.description, reason: r.reason });
   }
   for (const b of Object.values(out.buckets)) b.reasons.sort((x, y) => y.count - x.count);
   return out;
