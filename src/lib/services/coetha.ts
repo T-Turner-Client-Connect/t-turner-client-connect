@@ -136,7 +136,11 @@ export async function buildCoethaInput(reader: Actor, clientId: string, opts: { 
   const input = {
     today,
     monthToClose: month,
-    taxProfile: { classification: tp.classification ?? "NOT_SET", accountingMethod: tp.basis, fiscalYearEndMonth: tp.fiscalYearEnd, taxYear: tp.taxYear, rules: tp.classification ? CLASSIFICATION_RULES[tp.classification] : CLASSIFICATION_RULES.OTHER_REVIEW },
+    taxProfile: {
+      classification: tp.classification ?? "NOT_SET", accountingMethod: tp.basis, fiscalYearEndMonth: tp.fiscalYearEnd, taxYear: tp.taxYear, rules: tp.classification ? CLASSIFICATION_RULES[tp.classification] : CLASSIFICATION_RULES.OTHER_REVIEW,
+      // Dated elections: each applies only to activity on or after its effective date, never earlier.
+      ...(tp.elections.length ? { elections: tp.elections.map((e) => ({ classification: e.classification, effectiveDate: e.effectiveDate, inEffect: e.inEffect, rules: CLASSIFICATION_RULES[e.classification] ?? CLASSIFICATION_RULES.OTHER_REVIEW })), electionRule: "Classify each transaction under the classification in force on its own date: the classification above before an election's effective date, the election's from that date on. Never apply an election to earlier activity or reclassify anything already posted." } : {}),
+    },
     books: { basis: book.basis, openingBalancesDate: book.openingDate ? ymdOf(book.openingDate) : null, closedThrough: book.lockedThrough ? ymdOf(book.lockedThrough) : null },
     chartOfAccounts: accounts.map((a) => ({ code: a.code, name: scrub(a.name), type: a.type, ...(a.subtype ? { subtype: a.subtype } : {}) })),
     bankAccounts: banks.map((b) => {

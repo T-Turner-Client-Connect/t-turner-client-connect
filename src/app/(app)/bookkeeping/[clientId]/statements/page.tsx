@@ -12,7 +12,7 @@ import { recordHeading } from "@/lib/services/related-businesses";
 import {
   classifyDocumentAction, coethaLinkAction, deliverApprovedAction, prepareStatementsAction, reportStepAction, requestChangesAction, saveBookkeepingProfileAction, uploadBookkeepingFileAction, uploadMonthlyFinancialsAction,
 } from "@/app/actions/bookkeeping-clients";
-import { releaseInterimAction, revokeInterimAction, taxClassificationAction } from "@/app/actions/bk-workflow";
+import { cancelTaxElectionAction, recordTaxElectionAction, releaseInterimAction, revokeInterimAction, taxClassificationAction } from "@/app/actions/bk-workflow";
 import { clientInterimStatements } from "@/lib/services/client-statements";
 import { BK_DOC_TYPES, bookkeepingWorkspace, FREQUENCIES, isReportApprover, PAYROLL_FREQUENCIES, periodLabel, reportCaption, REVIEW_LABELS, STAGES, workMonth } from "@/lib/services/bookkeeping-clients";
 import { chicagoMonth, earlierMonth, statementMonth, statementTabMonths } from "@/lib/bookkeeping-months";
@@ -228,16 +228,43 @@ export default async function StatementsPage({ params, searchParams }: { params:
           <div className="space-y-4">
             <div data-testid="tax-classification">
               <p className="flex items-center gap-2 text-sm font-semibold text-navy-900"><FileText className="size-4 text-gold-600" aria-hidden /> Business tax classification (internal)</p>
-              <p className="text-sm text-navy-800">{tp.label ?? "Not set"}{tp.setAt ? ` · set ${fmtDate(tp.setAt)}` : ""}</p>
+              <p className="text-sm text-navy-800">{tp.recorded ? TAX_CLASSIFICATIONS[tp.recorded].label : "Not set"}{tp.setAt ? ` · set ${fmtDate(tp.setAt)}` : ""}{tp.elections.length ? " · in force before the election below" : ""}</p>
               {approver ? (
                 <ActionForm action={taxClassificationAction.bind(null, clientId)} className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
-                  <label className="sm:col-span-2">Classification<select className="input mt-1" name="classification" defaultValue={tp.classification ?? ""} required><option value="" disabled>Choose…</option>{Object.entries(TAX_CLASSIFICATIONS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></label>
+                  <label className="sm:col-span-2">Classification<select className="input mt-1" name="classification" defaultValue={tp.recorded ?? ""} required><option value="" disabled>Choose…</option>{Object.entries(TAX_CLASSIFICATIONS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></label>
                   <label>Accounting method<select className="input mt-1" name="basis" defaultValue={tp.basis === "ACCRUAL" ? "ACCRUAL" : "CASH"}><option value="CASH">Cash</option><option value="ACCRUAL">Accrual</option></select></label>
                   <label>Fiscal year ends<select className="input mt-1" name="fiscalYearEnd" defaultValue={tp.fiscalYearEnd}>{MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}</select></label>
                   <label>Tax year<input className="input mt-1" name="taxYear" inputMode="numeric" defaultValue={tp.taxYear ?? thisYear} /></label>
                   <div className="flex items-end"><button type="submit" className={navyBtn}>Save classification</button></div>
                 </ActionForm>
               ) : <p className="text-xs text-slate-600">Only Tabitha sets or changes it. Coetha may recommend a change for her approval.</p>}
+              <div className="mt-3 rounded-lg bg-ivory-50 p-3 text-sm" data-testid="tax-elections">
+                <p className="font-semibold text-navy-900">Dated elections</p>
+                <p className="text-xs text-slate-600">For a change that takes effect on a date (for example, S corporation treatment from January 1, 2027). It applies only to activity on or after that date; earlier months stay under the classification above, and nothing already posted is reclassified.</p>
+                {tp.elections.length ? (
+                  <ul className="mt-2 space-y-2">
+                    {tp.elections.map((e) => (
+                      <li key={e.id}>
+                        <span className="font-medium text-navy-900">{e.label}</span> · effective {e.effectiveDate} · {e.inEffect ? "in effect" : "planned"}{e.note ? ` · ${e.note}` : ""}
+                        {approver && (
+                          <ActionForm action={cancelTaxElectionAction.bind(null, clientId, e.id)} className="mt-1 flex flex-wrap gap-2">
+                            <input className="input w-64 py-1 text-sm" name="reason" placeholder="Why it's cancelled" aria-label="Reason" required />
+                            <button type="submit" className={outlineBtn}>Cancel election</button>
+                          </ActionForm>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="mt-1 text-xs text-slate-600">None recorded.</p>}
+                {approver && (
+                  <ActionForm action={recordTaxElectionAction.bind(null, clientId)} className="mt-2 grid gap-2 sm:grid-cols-2">
+                    <label>Elected classification<select className="input mt-1" name="classification" defaultValue="FORM_1120S">{Object.entries(TAX_CLASSIFICATIONS).filter(([k]) => k !== "OTHER_REVIEW").map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select></label>
+                    <label>Effective date<input className="input mt-1" type="date" name="effectiveDate" required /></label>
+                    <label className="sm:col-span-2">Note<input className="input mt-1" name="note" placeholder="e.g. Form 2553 filed with the other agency clients" /></label>
+                    <div><button type="submit" className={navyBtn}>Record election</button></div>
+                  </ActionForm>
+                )}
+              </div>
             </div>
             {approver && profile && (
               <div>
