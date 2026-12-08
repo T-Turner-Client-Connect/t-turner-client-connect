@@ -49,6 +49,7 @@ export default async function TaxDocumentAuditPage() {
       {r.run && (
         <Card className="mb-5" title="Restore access to what the audit hid">
           <p className="text-sm text-navy-800">Puts every document the audit hid because it couldn&apos;t verify it back in the client&apos;s portal. Documents moved to another client, or held because they show another client&apos;s SSN, EIN or name, stay hidden for your decision. Nothing is deleted or moved.</p>
+          <p className="mt-2 text-sm text-navy-800"><Link className="font-semibold underline" href="/owner/tax-document-audit/review" data-testid="open-review">Review and release the hidden documents, client by client →</Link> Open each one and release it to the portal, or move it to the right client, one at a time or many at once.</p>
           <ActionForm action={restoreAuditHiddenAction} className="mt-3" confirm="Restore every document the audit hid for lack of verification to how it was before the audit? Documents showing another client's details stay hidden.">
             <Button type="submit" data-testid="restore-audit-hidden">Restore access</Button>
           </ActionForm>
@@ -141,7 +142,7 @@ export default async function TaxDocumentAuditPage() {
               </ul>
             )}
             <p className="mt-3 text-xs text-slate-600">
-              Held documents: decide in <Link className="underline" href="/owner/coetha-review">Coetha review → Documents held for ownership review</Link> (keep with this client and restore, or move). Moved documents stay staff-only until someone publishes them from the right client&apos;s Documents tab. Hidden documents: once you&apos;ve confirmed one, publish it again from that client&apos;s Documents tab.
+              Held, moved and hidden documents: review and release them in <Link className="underline" href="/owner/tax-document-audit/review">Review hidden tax documents</Link> (release to this client&apos;s portal, or move to the right client and release there).
             </p>
           </Card>
 
