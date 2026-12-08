@@ -82,7 +82,8 @@ const DAILY_READER: Actor = { id: "system:coetha-daily", role: "ADMIN", name: "C
 /** Drafts prepared from completed financial statements (coetha-records.ts) use this model name. */
 const STATEMENTS_MODEL = "records";
 
-export async function buildCoethaInput(reader: Actor, clientId: string, opts: { month?: string; today?: string } = {}) {
+export async function buildCoethaInput(reader: Actor, clientId: string, opts: { month?: string; today?: string; maxRows?: number } = {}) {
+  const maxRows = Math.max(1, Math.min(MAX_TO_CATEGORIZE, opts.maxRows ?? MAX_TO_CATEGORIZE));
   const today = opts.today ?? todayCentral();
   const month = opts.month ?? prevMonth(today);
   const book = await bookOf(clientId);
@@ -97,8 +98,8 @@ export async function buildCoethaInput(reader: Actor, clientId: string, opts: { 
       const fromStatements = open.filter((o) => o.model === STATEMENTS_MODEL).map((o) => o.bankTransactionId!);
       const drafted = open.filter((o) => o.model !== STATEMENTS_MODEL).map((o) => o.bankTransactionId!);
       const q = { orderBy: [{ date: "asc" as const }, { id: "asc" as const }], include: { account: { select: { code: true, name: true } } } };
-      const fresh = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", id: { notIn: [...drafted, ...fromStatements] } }, take: MAX_TO_CATEGORIZE, ...q });
-      const room = MAX_TO_CATEGORIZE - fresh.length;
+      const fresh = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", id: { notIn: [...drafted, ...fromStatements] } }, take: maxRows, ...q });
+      const room = maxRows - fresh.length;
       return room > 0 && drafted.length ? [...fresh, ...(await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", id: { in: drafted, notIn: fromStatements } }, take: room, ...q }))] : fresh;
     }),
     prisma.bankTransaction.findMany({ where: { clientId, status: "POSTED" }, orderBy: [{ date: "desc" }, { id: "asc" }], take: MAX_RECENT, include: { account: { select: { code: true, name: true } }, journalEntry: { select: { lines: { select: { accountId: true } } } } } }),
@@ -243,7 +244,7 @@ const releaseLock = (name: string) => prisma.jobLock.update({ where: { name }, d
  * Runs Coetha for one client. `actor` is the staff member who pressed "Run Coetha" (they must be
  * able to open this client's books); null is the daily run. Creates proposals only.
  */
-export async function runCoetha(actor: Actor | null, clientId: string, opts: { trigger?: "MANUAL" | "DAILY"; month?: string; today?: string } = {}) {
+export async function runCoetha(actor: Actor | null, clientId: string, opts: { trigger?: "MANUAL" | "DAILY"; month?: string; today?: string; maxRows?: number } = {}) {
   if (actor) await assertLedger(actor, clientId);
   await assertManagedBusiness(clientId);
   await bookOf(clientId);
@@ -297,53 +298,105 @@ export async function runCoetha(actor: Actor | null, clientId: string, opts: { t
  * statement imports, or a bank connection if one is ever turned on), at most once a day and 2
  * businesses an hour (each run must finish within the hosting time limit). Plaid is not needed.
  */
-/** Minutes between Coetha's categorizing runs for one client (continuous through the day). */
-export const CATEGORIZE_EVERY_MINUTES = 15;
-/** Hours before rows Coetha couldn't categorize are tried again. */
+/** Minutes new bank rows wait to be batched before Coetha categorizes them (continuous through the day). */
+export const CATEGORIZE_EVERY_MINUTES = 10;
+/** Hours before rows Coetha couldn't categorize at all are tried again. */
 export const BACKLOG_RETRY_HOURS = 6;
+/** Minutes before a run cut off by a temporary problem (rate limit, network, an API error) is retried. */
+export const FAILED_RETRY_MINUTES = 15;
+/** Errors that are temporary: the same run is retried soon. MAX_TOKENS is retried with a smaller batch. */
+const TRANSIENT = /^(RATE_LIMIT|NETWORK|API|TIMEOUT|MAX_TOKENS|ERROR)\b|^Unexpected error/;
+/** Rows sent in one run after a run's answer was cut off for length. */
+const SMALL_BATCH = 30;
+
+export type CategorizeDue = { due: boolean; why: string; undrafted: number; backlog: number; fresh: number; retryAt: Date | null; smallBatch: boolean };
 
 /**
- * Coetha categorizes, continuously: every client whose bank transactions include any she hasn't
- * categorized yet (new from the bank feed or a backlog), at most every CATEGORIZE_EVERY_MINUTES,
- * the client waiting longest first, within the time budget. One run at a time office-wide.
+ * Whether a client is due for categorizing, and why (shown on Bookkeeping operations):
+ *  - rows that arrived since her last run: after CATEGORIZE_EVERY_MINUTES;
+ *  - a backlog: straight away while her last run drafted rows that had no draft before (real progress);
+ *  - her last run cut off by a temporary problem: after FAILED_RETRY_MINUTES;
+ *  - rows she couldn't categorize at all: every BACKLOG_RETRY_HOURS.
+ */
+export async function categorizeDue(clientId: string, now = new Date()): Promise<CategorizeDue> {
+  const none = { undrafted: 0, backlog: 0, fresh: 0, retryAt: null, smallBatch: false };
+  const open = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED" }, select: { id: true, createdAt: true } });
+  if (!open.length) return { due: false, why: "Nothing waiting.", ...none };
+  const drafted = new Set((await prisma.coethaProposal.findMany({ where: { clientId, kind: "CATEGORY", status: "PROPOSED", bankTransactionId: { in: open.map((o) => o.id) } }, distinct: ["bankTransactionId"], select: { bankTransactionId: true } })).map((d) => d.bankTransactionId));
+  const undrafted = open.filter((o) => !drafted.has(o.id));
+  if (!undrafted.length) return { due: false, why: "Every waiting row has a category draft.", ...none };
+  const last = await prisma.coethaRun.findFirst({ where: { clientId }, orderBy: { startedAt: "desc" }, select: { id: true, startedAt: true, status: true, error: true } });
+  if (!last) return { due: true, why: "Never categorized.", undrafted: undrafted.length, backlog: undrafted.length, fresh: 0, retryAt: null, smallBatch: false };
+  const since = now.getTime() - last.startedAt.getTime();
+  const fresh = undrafted.filter((o) => o.createdAt > last.startedAt).length;
+  const backlog = undrafted.length - fresh;
+  const failed = last.status === "FAILED";
+  // Her answer was cut off for length in the last day: smaller batches until the backlog clears.
+  const smallBatch = !!(await prisma.coethaRun.count({ where: { clientId, status: "FAILED", error: { startsWith: "MAX_TOKENS" }, startedAt: { gt: new Date(now.getTime() - 24 * 3600_000) } } }));
+  const base = { undrafted: undrafted.length, backlog, fresh, smallBatch };
+  // A run still going (started under 10 minutes ago) is left to finish.
+  if (last.status === "RUNNING" && since < 10 * 60_000) return { due: false, why: "A run is in progress.", ...base, retryAt: null };
+  if (since >= BACKLOG_RETRY_HOURS * 3600_000) return { due: true, why: `${undrafted.length} row(s) without a category draft.`, ...base, retryAt: null };
+  if (failed && TRANSIENT.test(last.error ?? "Unexpected error")) {
+    const retryAt = new Date(last.startedAt.getTime() + FAILED_RETRY_MINUTES * 60_000);
+    return since >= FAILED_RETRY_MINUTES * 60_000 ? { due: true, why: `Retrying after: ${last.error ?? "an unexpected error"}`, ...base, retryAt: null } : { due: false, why: `Last run failed (${last.error ?? "unexpected error"}); retry scheduled.`, ...base, retryAt };
+  }
+  if (backlog && !failed) {
+    // Real progress: rows drafted in her last run that had no draft before it (re-drafts don't count).
+    const inRun = (await prisma.coethaProposal.findMany({ where: { runId: last.id, kind: "CATEGORY", bankTransactionId: { not: null } }, select: { bankTransactionId: true } })).map((p) => p.bankTransactionId!);
+    const before = inRun.length ? await prisma.coethaProposal.findMany({ where: { clientId, kind: "CATEGORY", bankTransactionId: { in: inRun }, createdAt: { lt: last.startedAt } }, distinct: ["bankTransactionId"], select: { bankTransactionId: true } }) : [];
+    if (new Set(inRun).size > before.length) return { due: true, why: `Working through a backlog of ${backlog} row(s).`, ...base, retryAt: null };
+  }
+  if (fresh) {
+    const at = new Date(last.startedAt.getTime() + CATEGORIZE_EVERY_MINUTES * 60_000);
+    return since >= CATEGORIZE_EVERY_MINUTES * 60_000 ? { due: true, why: `${fresh} new row(s) from the bank.`, ...base, retryAt: null } : { due: false, why: `${fresh} new row(s); batched for the next run.`, ...base, retryAt: at };
+  }
+  return { due: false, why: `${backlog} row(s) Coetha couldn't categorize on her last run; tried again every ${BACKLOG_RETRY_HOURS} hours.`, ...base, retryAt: new Date(last.startedAt.getTime() + BACKLOG_RETRY_HOURS * 3600_000) };
+}
+
+/**
+ * Coetha categorizes, continuously: every client with bank transactions she hasn't categorized yet
+ * (see categorizeDue), the client waiting longest first, within the time budget. One run at a time
+ * office-wide. `more` says whether another client was still due when the run stopped.
  */
 export async function runDailyCoetha(now = new Date(), opts: { budgetMs?: number; maxClients?: number } = {}) {
   const s = await coethaStatus();
-  if (!s.ready) return { ran: 0, failed: 0, skipped: s.enabled ? "no API key" : "switched off" };
+  if (!s.ready) return { ran: 0, failed: 0, clientIds: [] as string[], more: false, skipped: s.enabled ? "no API key" : "switched off" };
   const started = Date.now();
   const budget = opts.budgetMs ?? 20_000;
   const lock = "coetha-categorize";
   const until = new Date(now.getTime() + 10 * 60_000);
   const got = await prisma.jobLock.updateMany({ where: { name: lock, lockedUntil: { lt: now } }, data: { lockedUntil: until } });
-  if (!got.count) { try { await prisma.jobLock.create({ data: { name: lock, lockedUntil: until } }); } catch { return { ran: 0, failed: 0, skipped: "another run is in progress" }; } }
+  if (!got.count) { try { await prisma.jobLock.create({ data: { name: lock, lockedUntil: until } }); } catch { return { ran: 0, failed: 0, clientIds: [] as string[], more: false, skipped: "another run is in progress" }; } }
   try {
     // Clients who prefer no Coetha are never picked.
     const optedOut = await optedOutClientIds();
-    const books = await prisma.ledgerBook.findMany({ where: { clientId: { in: (await officeBookClientIds()).filter((id) => !optedOut.has(id)) } }, select: { clientId: true, coethaRuns: { orderBy: { startedAt: "desc" }, take: 1, select: { id: true, startedAt: true } } } });
+    const books = await prisma.ledgerBook.findMany({ where: { clientId: { in: (await officeBookClientIds()).filter((id) => !optedOut.has(id)) } }, select: { clientId: true, coethaRuns: { orderBy: { startedAt: "desc" }, take: 1, select: { startedAt: true } } } });
     books.sort((a, b) => (a.coethaRuns[0]?.startedAt.getTime() ?? 0) - (b.coethaRuns[0]?.startedAt.getTime() ?? 0));
-    let ran = 0, failed = 0;
+    let ran = 0, failed = 0, more = false;
+    const clientIds: string[] = [];
     for (const b of books) {
-      if (Date.now() - started > budget || ran + failed >= (opts.maxClients ?? 3)) break;
-      const last = b.coethaRuns[0]?.startedAt ?? null;
-      if (last && now.getTime() - last.getTime() < CATEGORIZE_EVERY_MINUTES * 60_000) continue;
-      // Waiting transactions she hasn't categorized (no open category proposal).
-      const open = await prisma.bankTransaction.findMany({ where: { clientId: b.clientId, status: "UNREVIEWED" }, select: { id: true } });
-      if (!open.length) continue;
-      const drafted = await prisma.coethaProposal.findMany({ where: { clientId: b.clientId, kind: "CATEGORY", status: "PROPOSED", bankTransactionId: { in: open.map((o) => o.id) } }, distinct: ["bankTransactionId"], select: { bankTransactionId: true } });
-      if (drafted.length >= open.length) continue;
-      // A backlog keeps going every 15 minutes while her runs make progress; rows she couldn't
-      // categorize at all are tried again every few hours (not every 15 minutes), new rows at once.
-      if (last) {
-        const draftedIds = new Set(drafted.map((d) => d.bankTransactionId));
-        const fresh = await prisma.bankTransaction.count({ where: { id: { in: open.filter((o) => !draftedIds.has(o.id)).map((o) => o.id) }, createdAt: { gt: last } } });
-        const progressed = await prisma.coethaProposal.count({ where: { runId: b.coethaRuns[0].id, kind: "CATEGORY" } });
-        if (!fresh && !progressed && now.getTime() - last.getTime() < BACKLOG_RETRY_HOURS * 3600_000) continue;
-      }
-      try { await runCoetha(null, b.clientId, { trigger: "DAILY" }); ran++; } catch { failed++; }
+      const d = await categorizeDue(b.clientId, now);
+      if (!d.due) continue;
+      if (Date.now() - started > budget || ran + failed >= (opts.maxClients ?? 3)) { more = true; break; }
+      clientIds.push(b.clientId);
+      try { await runCoetha(null, b.clientId, { trigger: "DAILY", ...(d.smallBatch ? { maxRows: SMALL_BATCH } : {}) }); ran++; } catch { failed++; }
     }
-    return { ran, failed };
+    return { ran, failed, clientIds, more };
   } finally {
     await prisma.jobLock.updateMany({ where: { name: lock }, data: { lockedUntil: new Date(0) } }).catch(() => {});
+  }
+}
+
+/** Starts the background categorizing worker (up to 15 minutes: one client at a time until every client is caught up). */
+export async function kickBackgroundCategorizing() {
+  const url = process.env.DEPLOY_URL || process.env.URL, secret = process.env.CRON_SECRET;
+  if (!url || !secret || process.env.VITEST) return false;
+  try {
+    await fetch(`${url}/.netlify/functions/coetha-categorize-background`, { method: "POST", headers: { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(5000) });
+    return true;
+  } catch {
+    return false;
   }
 }
 
