@@ -50,8 +50,8 @@ export async function POST(req: Request) {
     // Every tick (hourly ones too) starts the background worker, which categorizes and posts client
     // after client until all are caught up; where it can't be started, one client is done here.
     const categorized = (await kickBackgroundCategorizing()) ? { background: "started" } : hourly ? null : await runDailyCoetha(new Date(), { budgetMs: 1_000, maxClients: 1 }).catch(fail);
-    // Coetha's updates to Tabitha, in each business's chat (hourly; only when something changed).
-    const updates = hourly ? await runBriefings(new Date(), { budgetMs: 4_000 }).catch(failIn("Coetha's updates")) : null;
+    // Coetha's updates to Tabitha, in each business's chat (every tick, oldest first; posted only when something changed).
+    const updates = await runBriefings(new Date(), { budgetMs: 4_000 }).catch(failIn("Coetha's updates"));
     await heartbeat("coetha:daily", { yearEnd, monitor, retrieval, bookkeeping, categorized, updates } as Record<string, unknown>).catch(() => {});
     return Response.json({ yearEnd, monitor, retrieval, bookkeeping, categorized, updates });
   } finally {

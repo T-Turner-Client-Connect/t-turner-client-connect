@@ -152,6 +152,23 @@ export async function postBriefing(clientId: string, opts: { now?: Date; force?:
   return { posted: true as const, messageId: msg.id, decisions: b.decisions.length };
 }
 
+/**
+ * When Tabitha opens a business's conversation with Coetha, its update is brought up to date first
+ * (if the last one is over an hour old), so she never waits for the scheduled pass. Only for
+ * Tabitha, only for a business with books; a failure goes to IT and the page still opens.
+ */
+export async function refreshBriefingOnOpen(actor: Actor, clientId: string, now = new Date()) {
+  const { isPrimaryOwner } = await import("@/lib/auth/permissions");
+  if (!(await isPrimaryOwner(actor.id))) return null;
+  if (!(await prisma.ledgerBook.count({ where: { clientId } }))) return null;
+  const { optedOutClientIds } = await import("./coetha-opt-out");
+  if ((await optedOutClientIds()).has(clientId)) return null;
+  const last = await prisma.auditLog.findFirst({ where: { clientId, action: BRIEFING_POSTED }, orderBy: { createdAt: "desc" }, select: { createdAt: true } });
+  if (last && now.getTime() - last.createdAt.getTime() < 3600_000) return null;
+  const { noteFailure } = await import("./technical-reports");
+  return postBriefing(clientId, { now }).catch(noteFailure(clientId, "Coetha's updates (on open)"));
+}
+
 /** Every bookkeeping business, the one updated longest ago first, within a time budget. */
 export async function runBriefings(now = new Date(), opts: { budgetMs?: number; clientIds?: string[] } = {}) {
   const started = Date.now();
