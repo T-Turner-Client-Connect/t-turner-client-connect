@@ -136,7 +136,7 @@ export async function postingGate(clientId: string, items: { rowId: string; acco
     if (r.flag) { out.set(it.rowId, r.flag === "POSSIBLE_DUPLICATE" ? "Possible duplicate: confirm it isn't already in the books (Not a duplicate) before posting it." : `Flagged (${r.flag}): review it first.`); continue; }
     if (!book?.openingDate && r.date < yearStart) { out.set(it.rowId, `Dated before ${year}: waits for the opening-balance decision.`); continue; }
     const target = it.accountId ? accts.get(it.accountId) ?? null : null;
-    if (!target) { out.set(it.rowId, "Choose a category."); continue; }
+    if (!target) { out.set(it.rowId, it.accountId ? "Choose one of this client's active accounts." : "Choose a category."); continue; }
     const ex = await postingException(clientId, r, target, ctx);
     out.set(it.rowId, ex ? ex.reason : null);
   }
