@@ -209,6 +209,9 @@ async function fail(runId: string, reason: string) {
   await prisma.coethaChatMessage.update({ where: { id: run.questionId }, data: { status: "FAILED" } }).catch(() => {});
   await audit(prisma, { actorId: run.askerId, action: "coetha.chat_failed", entityType: "CoethaChatMessage", entityId: run.questionId, clientId: run.clientId, details: { reason: reason.slice(0, 300), calls: run.calls, attempts: run.attempts } });
   logTiming(run, "failed");
+  // An answer that couldn't be finished is a software problem for IT, not something for Tabitha to troubleshoot.
+  const { recordTechnicalProblem } = await import("./technical-reports");
+  await recordTechnicalProblem({ clientId: run.clientId, area: "Coetha's answers", what: `An answer to a question in Coetha's chat couldn't be finished (after ${run.calls} AI call${run.calls === 1 ? "" : "s"}, ${run.attempts} attempt${run.attempts === 1 ? "" : "s"}).`, error: reason }).catch(() => {});
 }
 
 /** The AI call is over: the run is held only for the tool step (TOOLS_LEASE_MS), then free to be picked up again. */

@@ -78,6 +78,8 @@ const SHOWN = 60;
  * and form one "Earlier conversation", addressed as EARLIER_CHAT.
  */
 export const EARLIER_CHAT = "earlier";
+/** The chat where Coetha posts her updates to Tabitha (coetha-briefing); Tabitha answers there. */
+export const BRIEFING_CHAT = "c_coetha-updates";
 /** A chat id from the page (or a form): a fresh id for a new chat, EARLIER_CHAT, or null when absent or malformed. */
 export function chatKey(raw: unknown): string | null {
   const v = typeof raw === "string" ? raw.trim() : "";
@@ -209,6 +211,9 @@ export async function chatTools(actor: Actor, clientId: string, records: unknown
   const { HOLD_ROWS_TOOL, runHoldRowsTool, COMPARE_ROWS_TOOL, runCompareRowsTool } = await import("./coetha-decisions");
   const { OWNERSHIP_EVIDENCE_TOOL, runOwnershipEvidenceTool } = await import("./account-ownership");
   const { CONSOLIDATE_TOOL, consolidateBankAccount } = await import("./bank-consolidation");
+  // Tabitha's decisions made in the conversation (statements, classification, elections, owners, payroll), and IT reports.
+  const { OWNER_DECISION_TOOLS, OWNER_DECISION_TOOL_NAMES, runOwnerDecisionTool } = await import("./coetha-owner-tools");
+  const { REPORT_PROBLEM_TOOL, runReportProblemTool } = await import("./technical-reports");
   const bookkeeping = new Set([DUPLICATES_TOOL.name, RECONCILE_TOOL.name, MOVE_DOCUMENT_TOOL.name, COMPLIANCE_TOOL.name, ...(owner ? [REVERSE_TOOL.name, PRIOR_MONTHS_TOOL.name, CORRECT_ACCOUNTS_TOOL.name, IMPORT_STATEMENT_TOOL.name, VERIFY_ACCOUNTS_TOOL.name] : [])]);
   // Documents already on file (a stored bank statement): read in the background, answered in this chat.
   const { FIND_FILES_TOOL, findFilesOnFile, READ_FILES_TOOL, runReadFilesTool } = await import("./coetha-reading");
@@ -220,9 +225,11 @@ export async function chatTools(actor: Actor, clientId: string, records: unknown
     }
   };
   return {
-    defs: owner ? [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, REVERSE_TOOL, PRIOR_MONTHS_TOOL, CORRECT_ACCOUNTS_TOOL, IMPORT_STATEMENT_TOOL, MOVE_DOCUMENT_TOOL, VERIFY_ACCOUNTS_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, PREPARE_TOOL, APPROVE_TOOL, ...MEMORY_TOOLS, ASK_CLIENT_TOOL, BANK_RECORDS_TOOL, HOLD_ROWS_TOOL, COMPARE_ROWS_TOOL, OWNERSHIP_EVIDENCE_TOOL, CONSOLIDATE_TOOL] : [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, MOVE_DOCUMENT_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, BANK_RECORDS_TOOL, COMPARE_ROWS_TOOL, OWNERSHIP_EVIDENCE_TOOL],
+    defs: owner ? [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, REVERSE_TOOL, PRIOR_MONTHS_TOOL, CORRECT_ACCOUNTS_TOOL, IMPORT_STATEMENT_TOOL, MOVE_DOCUMENT_TOOL, VERIFY_ACCOUNTS_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, PREPARE_TOOL, APPROVE_TOOL, ...MEMORY_TOOLS, ASK_CLIENT_TOOL, BANK_RECORDS_TOOL, HOLD_ROWS_TOOL, COMPARE_ROWS_TOOL, OWNERSHIP_EVIDENCE_TOOL, CONSOLIDATE_TOOL, ...OWNER_DECISION_TOOLS, REPORT_PROBLEM_TOOL] : [...RECORDS_TOOLS, ...CHECKLIST_TOOLS, BANK_ACTIVITY_TOOL, STATEMENTS_TOOL, DUPLICATES_TOOL, RECONCILE_TOOL, MOVE_DOCUMENT_TOOL, COMPLIANCE_TOOL, FIND_FILES_TOOL, READ_FILES_TOOL, BANK_RECORDS_TOOL, COMPARE_ROWS_TOOL, OWNERSHIP_EVIDENCE_TOOL, REPORT_PROBLEM_TOOL],
     run: (name: string, input: unknown) =>
-      name === BANK_RECORDS_TOOL.name ? runBankRecordsTool(clientId).catch((e) => ({ problem: e instanceof Error ? e.message.slice(0, 200) : "Bank records couldn't be read." }))
+      name === REPORT_PROBLEM_TOOL.name ? runReportProblemTool(actor, clientId, input)
+      : owner && OWNER_DECISION_TOOL_NAMES.has(name) ? runOwnerDecisionTool(actor, clientId, name, input, currentQuestion)
+      : name === BANK_RECORDS_TOOL.name ? runBankRecordsTool(clientId).catch((e) => ({ problem: e instanceof Error ? e.message.slice(0, 200) : "Bank records couldn't be read." }))
       : owner && name === HOLD_ROWS_TOOL.name ? runHoldRowsTool(actor, clientId, input)
       : owner && name === CONSOLIDATE_TOOL.name ? consolidateBankAccount(actor, clientId, (input && typeof input === "object" ? input : {}) as { last4: string; glCodes?: string[] }).catch((e) => ({ problem: e instanceof Error ? e.message.slice(0, 200) : "The account couldn't be consolidated." }))
       : name === COMPARE_ROWS_TOOL.name ? runCompareRowsTool(actor, clientId, input).catch((e) => ({ problem: e instanceof Error ? e.message.slice(0, 200) : "The rows couldn't be compared." }))
@@ -286,9 +293,9 @@ export async function coethaChatView(actor: Actor, clientId: string, opts: { cha
     .map((g) => {
       const key = g.chatId ?? EARLIER_CHAT;
       const first = titleOf.get(key);
-      return { key, title: g.chatId ? (first ? first.replace(/\s+/g, " ").slice(0, 70) : "Chat with Coetha") : "Earlier conversation", startedAt: g._min.createdAt!, lastAt: g._max.createdAt!, count: g._count._all };
+      return { key, title: key === BRIEFING_CHAT ? "Coetha's updates" : g.chatId ? (first ? first.replace(/\s+/g, " ").slice(0, 70) : "Chat with Coetha") : "Earlier conversation", startedAt: g._min.createdAt!, lastAt: g._max.createdAt!, count: g._count._all };
     })
-    .sort((a, b) => b.lastAt.getTime() - a.lastAt.getTime());
+    .sort((a, b) => Number(b.key === BRIEFING_CHAT) - Number(a.key === BRIEFING_CHAT) || b.lastAt.getTime() - a.lastAt.getTime());
   const asked = chatKey(opts.chat);
   const current = asked ?? chats[0]?.key ?? newChatKey();
   const chat = chats.find((c) => c.key === current) ?? null;

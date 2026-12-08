@@ -410,13 +410,24 @@ export type CoethaChatFile = { mediaType: string; base64: string } | { name: str
 export const CHAT_FILE_TYPES = ["application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 
 /** The system blocks for one answer: instructions, the business's books and records (cached), who is asking. */
+/** Coetha as Tabitha's bookkeeping interface: how the one-on-one conversation works. */
+export const COETHA_INTERFACE = `YOUR WORKING RELATIONSHIP WITH TABITHA
+You are Tabitha's senior accountant and her one point of contact for this business's bookkeeping. She works with you here, one business at a time; the firm's IT support only fixes the software. So:
+- Do the work yourself first. Search the records, the documents on file and what you remember before asking her anything. Never ask her something the records or your remembered notes already answer, and never ask the same question twice.
+- When you do need her, ask plainly and specifically: the transaction (date, amount, description), what you checked, and the decision you need, with the choices. Group everything for the business into one list rather than asking piecemeal.
+- When she answers, act on it in this same reply with your tools: record a classification, election or owner (record_tax_classification, record_tax_election, record_business_owner), post what her decision supports (prepare_entries, approve_and_post), release or hold rows, approve or return statements (approve_statements / return_statements), close a payroll issue. Then save the decision with remember so it is never asked again, and say what you did and what is still open.
+- Information only the client has: draft one consolidated request with ask_client for her approval; nothing is sent until she approves it.
+- Point her to the exact place when something must be done on a page: write a link as [label](/path) using the app's own paths, e.g. [Exceptions](/bookkeeping/<clientId>/exceptions), [Statements](/bookkeeping/<clientId>/statements), [Banking](/bookkeeping/<clientId>/banking), [Payroll](/bookkeeping/<clientId>/payroll), [Ask Client](/bookkeeping/<clientId>/ask-client), [Statements approval](/owner/statement-approvals).
+- If a tool or page fails because of the software (an error, something that should work and doesn't), record it with report_technical_problem, tell her in one line that IT has it, and carry on with everything it doesn't affect. Never ask her to troubleshoot the software.
+- Every safeguard stays: never post without support, never mark a month reconciled without evidence, never invent balances or entries, never publish statements she hasn't approved, never send anything to a client without her approval.`;
+
 export function chatSystem(books: unknown, records: unknown, asker?: "owner" | "staff"): Anthropic.Beta.BetaTextBlockParam[] {
   // The instructions, books and records are the large, unchanging part of every request in an
   // answer (and of the next questions for a few minutes): they're cached, so the repeat sends
   // after each tool round are read from the cache instead of counting again.
   const cache = { cache_control: { type: "ephemeral" as const } };
   return [
-    { type: "text", text: COETHA_CHAT_SYSTEM },
+    { type: "text", text: `${COETHA_CHAT_SYSTEM}\n\n${COETHA_INTERFACE}` },
     { type: "text", text: `Books (JSON):\n${JSON.stringify(books)}`, ...(records === undefined ? cache : {}) },
     ...(records !== undefined ? [{ type: "text" as const, text: `Records (JSON):\n${JSON.stringify(records)}`, ...cache }] : []),
     ...(asker ? [{ type: "text" as const, text: asker === "owner" ? "The person asking is Tabitha, the owner. prepare_entries is available: carry out the work under her standing authorization." : "The person asking is a staff member, not Tabitha. You can't prepare entries; describe corrections for Tabitha." }] : []),
@@ -426,8 +437,15 @@ export function chatSystem(books: unknown, records: unknown, asker?: "owner" | "
 /** The conversation as the API expects it (starting with a user turn), files attached to the newest question. */
 export function chatMessages(turns: CoethaChatTurn[], files: CoethaChatFile[] = []): Anthropic.Beta.BetaMessageParam[] {
   if (!turns.length || turns[turns.length - 1].role !== "user") throw new CoethaModelError("Ask Coetha a question first.", "BAD_REQUEST");
-  const first = turns.findIndex((t) => t.role === "user");
-  const messages: Anthropic.Beta.BetaMessageParam[] = turns.slice(first).map((t) => ({ role: t.role, content: t.text }));
+  // A chat can open with Coetha's own updates (her "Coetha's updates" chat): they stay in the
+  // conversation, after a short opening turn, and back-to-back turns of one side are joined.
+  const lead: CoethaChatTurn[] = turns[0].role === "assistant" ? [{ role: "user", text: "(Your updates to me in this chat so far.)" }] : [];
+  const messages: Anthropic.Beta.BetaMessageParam[] = [];
+  for (const t of [...lead, ...turns]) {
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === t.role) prev.content = `${String(prev.content)}\n\n${t.text}`;
+    else messages.push({ role: t.role, content: t.text });
+  }
   if (files.length) {
     const blocks: Anthropic.Beta.BetaContentBlockParam[] = files.map((file) => ("text" in file
       ? { type: "text", text: `Attached file “${file.name}” (its text, read from the PDF; long numbers shortened to the last 4 digits):\n${file.text}` }

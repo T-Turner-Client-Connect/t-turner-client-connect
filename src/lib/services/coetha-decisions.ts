@@ -56,7 +56,7 @@ const vendorKey = (d: string) => {
 };
 
 /** Tabitha's own words, quoted by Coetha, must appear in what she wrote to Coetha about this business. */
-function saidByTabitha(quote: string | undefined, said: string[]) {
+export function saidByTabitha(quote: string | undefined, said: string[]) {
   const q = norm(quote ?? "");
   return q.length >= 6 && said.some((t) => norm(t).includes(q));
 }
