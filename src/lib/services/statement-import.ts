@@ -188,8 +188,13 @@ export async function readStatementsOnFile(actor: Actor, clientId: string, regis
     const lid = (await prisma.bookkeepingAccount.findUnique({ where: { id: registryId }, select: { ledgerAccountId: true } }))?.ledgerAccountId;
     if (book && !book.openingDate && lid) {
       const { postOpeningBalances } = await import("./ledger");
-      await postOpeningBalances(actor, clientId, { date: first.periodStart!, balances: [{ accountId: lid, amount: (first.beginningCents! / 100).toFixed(2) }] });
-      opening = `Opening cash ${usd(first.beginningCents!)} posted on ${first.periodStart} (the ${first.month} statement's beginning balance).`;
+      try {
+        await postOpeningBalances(actor, clientId, { date: first.periodStart!, balances: [{ accountId: lid, amount: (first.beginningCents! / 100).toFixed(2) }] });
+        opening = `Opening cash ${usd(first.beginningCents!)} posted on ${first.periodStart} (the ${first.month} statement's beginning balance).`;
+      } catch (err) {
+        if (!(err instanceof ValidationError)) throw err;
+        opening = `No opening balance was posted: ${err.message}`;
+      }
     } else if (book?.openingDate) opening = "Opening balances were already posted, so none was added.";
   }
   await audit(prisma, { actorId: actor.id, action: "bookkeeping.statements_reread", entityType: "BookkeepingAccount", entityId: registryId, clientId, details: { months: results.map((r) => ({ month: r.month, ok: r.ok, added: r.added })), opening: !!opening } });
