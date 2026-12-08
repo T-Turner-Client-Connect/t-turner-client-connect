@@ -215,15 +215,15 @@ async function auditOne(actor: Actor, runId: string, documentId: string, cache: 
     const still = await hiddenEarlier(documentId);
     return record(actor, runId, documentId, "VERIFIED_NAME", v.reason + how, { ...base, idHashes: hashes, action: still ? "Still hidden: name match only (release in bulk if you agree)" : "None needed" });
   }
+  // Tabitha already decided where this document belongs: never held or moved again by the audit.
+  const kept = v.verdict === "HOLD" || v.verdict === "MOVE" ? await prisma.auditLog.findFirst({ where: { action: "document.ownership_kept", entityId: documentId, clientId: before.clientId }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }) : null;
+  if (kept) return record(actor, runId, documentId, "VERIFIED_NAME", `Kept with this client by Tabitha's decision (${kept.createdAt.toISOString().slice(0, 10)}); the check found: ${v.verdict === "HOLD" ? v.reason : "another client's details"}`, { ...base, action: "None needed (your decision)" });
   // A document tied to a firm record (a signed 8879, a report, a notice) is never moved automatically.
   if (v.verdict === "MOVE" && !v.firmRecord) {
     await relocateDocument(actor, documentId, v.to, { accountId: v.accountId, proof: v.proof, by });
     return record(actor, runId, documentId, "MOVED", `Belongs to ${v.to.label}: ${v.proof.join(", ")}${how}.`, { ...base, action: `Moved to ${v.to.label} (staff-only until reviewed); removed from the wrong client`, movedToClientId: v.to.id, clientId: before.clientId });
   }
   if (v.verdict === "HOLD" || v.verdict === "MOVE") {
-    // Tabitha already decided this document stays with this client: never held or moved again by the audit.
-    const kept = await prisma.auditLog.findFirst({ where: { action: "document.ownership_kept", entityId: documentId }, orderBy: { createdAt: "desc" }, select: { createdAt: true } });
-    if (kept) return record(actor, runId, documentId, "VERIFIED_NAME", `Kept with this client by Tabitha's decision (${kept.createdAt.toISOString().slice(0, 10)}); the check found: ${v.verdict === "HOLD" ? v.reason : "another client's details"}`, { ...base, action: "None needed (your decision)" });
     const reason = v.verdict === "MOVE" ? `It looks like ${v.to.label}'s (${v.proof.join(", ")}), but it's tied to a firm record, so it isn't moved automatically.` : v.reason;
     const candidates = v.verdict === "MOVE" ? [{ id: v.to.id, label: v.to.label }] : v.candidates;
     if (!before.ownershipHold) await holdForOwnershipReview(actor, documentId, reason, candidates, by);
@@ -526,4 +526,66 @@ export async function restoreAuditHidden(actor: Actor) {
   };
   await audit(prisma, { actorId: actor.id, action: "tax_document_audit.restore_ran", entityType: "TaxDocumentAuditRun", entityId: "all", details: result });
   return result;
+}
+
+/**
+ * Tabitha's review list: every 2022–2025 tax document not visible in the portal, grouped by the
+ * client it is filed under, with why it is hidden and the clients the check thinks it may belong to.
+ */
+export async function hiddenTaxReview(actor: Actor) {
+  await owner(actor);
+  const all = await hiddenTaxDocuments();
+  const meta = await prisma.document.findMany({ where: { id: { in: all.map((d) => d.id) } }, select: { id: true, scanStatus: true, ownershipHold: true, client: { select: { businessName: true, displayName: true } } } });
+  const byId = new Map(meta.map((m) => [m.id, m]));
+  const groups = new Map<string, { clientId: string; client: string; docs: (Omit<(typeof all)[number], "client"> & { candidates: { id: string; label: string }[]; clean: boolean })[] }>();
+  for (const d of all) {
+    const m = byId.get(d.id);
+    const hold = m?.ownershipHold as { candidates?: { id: string; label: string }[] } | null | undefined;
+    const label = m?.client?.businessName || m?.client?.displayName || d.client;
+    const g = groups.get(d.clientId) ?? { clientId: d.clientId, client: label, docs: [] };
+    g.docs.push({ id: d.id, clientId: d.clientId, title: d.title, year: d.year, reason: d.reason, holdBefore: d.holdBefore, detail: d.detail, candidates: (hold?.candidates ?? []).filter((c) => c.id !== d.clientId), clean: m?.scanStatus === "CLEAN" });
+    groups.set(d.clientId, g);
+  }
+  const list = [...groups.values()].sort((a, b) => a.client.localeCompare(b.client));
+  for (const g of list) g.docs.sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || a.title.localeCompare(b.title));
+  return { total: all.length, groups: list };
+}
+
+/**
+ * Tabitha's release after review: each chosen document goes to the portal of the client it is filed
+ * under, or, with moveTo, is moved to that client (same stored file, no duplicate) and released
+ * there. Her decision is recorded, so later audit runs don't hide or move it again. A file that
+ * hasn't passed the virus scan is never released. Nothing is deleted; no client is notified.
+ */
+export async function releaseTaxDocumentsAfterReview(actor: Actor, documentIds: string[], opts: { moveTo?: string | null } = {}) {
+  await owner(actor);
+  const ids = [...new Set(documentIds.filter(Boolean))];
+  if (!ids.length) throw new ValidationError("Choose at least one document.");
+  const to = opts.moveTo ? await prisma.client.findUnique({ where: { id: opts.moveTo }, select: { id: true, displayName: true, businessName: true } }) : null;
+  if (opts.moveTo && !to) throw new ValidationError("Choose the client to move them to.");
+  let released = 0, moved = 0, duplicates = 0;
+  const skipped: string[] = [];
+  for (const id of ids) {
+    const d = await prisma.document.findFirst({ where: { id, ...scope(AUDIT_YEARS.from, AUDIT_YEARS.to) }, select: { id: true, title: true, clientId: true, visibility: true, scanStatus: true, ownershipHold: true } });
+    if (!d) { skipped.push("a document that is no longer a 2022–2025 tax document on file"); continue; }
+    if (d.scanStatus !== "CLEAN") { skipped.push(`“${d.title}” (it hasn't passed the virus scan)`); continue; }
+    if (to && to.id !== d.clientId) {
+      if (d.ownershipHold) await decideHeldDocument(actor, d.id, { moveTo: to.id });
+      else await relocateDocument(actor, d.id, { id: to.id, label: to.businessName || to.displayName }, { proof: ["Tabitha's review"], by: "Tabitha" });
+      const now = await prisma.document.findUnique({ where: { id: d.id }, select: { clientId: true, deletedAt: true } });
+      // The right client already had the same file: this misfiled copy was removed, theirs stays.
+      if (!now || now.deletedAt || now.clientId !== to.id) { duplicates++; continue; }
+      moved++;
+    } else if (d.ownershipHold) {
+      await decideHeldDocument(actor, d.id, { moveTo: null });
+    } else {
+      await audit(prisma, { actorId: actor.id, action: "document.ownership_kept", entityType: "Document", entityId: d.id, clientId: d.clientId, details: { by: "Tabitha's review of hidden tax documents" } });
+    }
+    const after = await prisma.document.findUniqueOrThrow({ where: { id: d.id }, select: { clientId: true } });
+    if (to) await audit(prisma, { actorId: actor.id, action: "document.ownership_kept", entityType: "Document", entityId: d.id, clientId: after.clientId, details: { by: "Tabitha's review of hidden tax documents (moved)" } });
+    await prisma.document.update({ where: { id: d.id }, data: { visibility: "PUBLISHED", publishedAt: new Date(), needsReview: false, ownershipCheckedAt: new Date() } });
+    await audit(prisma, { actorId: actor.id, action: "tax_document_audit.released_after_review", entityType: "Document", entityId: d.id, clientId: after.clientId, details: { title: d.title, filedUnder: d.clientId, movedTo: to && to.id !== d.clientId ? to.id : null } });
+    released++;
+  }
+  return { released, moved, duplicates, skipped };
 }
