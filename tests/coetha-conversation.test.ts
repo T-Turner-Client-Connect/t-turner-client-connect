@@ -165,3 +165,14 @@ describe("requests the records already answer are closed", () => {
     expect(c.percent).toBeLessThan(100);
   });
 });
+
+describe("opening Coetha's conversation brings her update up to date", () => {
+  it("posts the update when Tabitha opens the page and it's over an hour old; not for staff, not twice in an hour", async () => {
+    const w = await world();
+    const { refreshBriefingOnOpen } = await import("@/lib/services/coetha-briefing");
+    expect(await refreshBriefingOnOpen(w.staff, w.biz.id, NOW)).toBeNull();
+    expect(await refreshBriefingOnOpen(w.tabitha, w.biz.id, NOW)).toMatchObject({ posted: true });
+    expect(await refreshBriefingOnOpen(w.tabitha, w.biz.id, new Date(NOW.getTime() + 10 * 60_000))).toBeNull();
+    expect(await prisma.coethaChatMessage.count({ where: { clientId: w.biz.id, chatId: BRIEFING_CHAT } })).toBe(1);
+  });
+});

@@ -4,6 +4,7 @@ import { connection } from "next/server";
 import { notFound } from "next/navigation";
 import { Brain, ClipboardCheck, Download, FileSearch, KeyRound, Loader2, MessageSquarePlus, MessagesSquare, Paperclip, Power, ShieldCheck, Sparkles } from "lucide-react";
 import { requireUser } from "@/lib/auth/session";
+import { BRIEFING_CHAT, refreshBriefingOnOpen } from "@/lib/services/coetha-briefing";
 import { prisma } from "@/lib/prisma";
 import { BusinessTabs } from "@/components/business-tabs";
 import { ActionForm } from "@/components/action-form";
@@ -74,6 +75,8 @@ export default async function AskCoethaPage({ params, searchParams }: { params: 
     );
   }
 
+  // Opening Coetha's updates (or the page itself) brings her update up to date first.
+  if (!sp.chat || sp.chat === BRIEFING_CHAT) await refreshBriefingOnOpen(user, clientId);
   const v = await coethaChatView(user, clientId, { chat: sp.chat, limit: showAll ? 500 : SHORT });
   // Statements can be uploaded right here, to an account and month, by staff who manage its banking.
   const statementAccounts = (await canManageBanking(user, clientId))
