@@ -18,7 +18,9 @@ export async function setup() {
   const url = process.env.TEST_DATABASE_URL ?? "postgresql://crm:crm@localhost:5432/crm_test";
   const u = new URL(url);
   if (!["localhost", "127.0.0.1", "postgres", "db"].includes(u.hostname)) {
-    throw new Error(`Refusing to run the test suite against ${u.hostname}: tests delete every record, so only a local test database is allowed.`);
+    const msg = `Refusing to run the test suite against ${u.hostname}: tests delete every record, so only a local test database is allowed.`;
+    console.error(msg);
+    throw new Error(msg);
   }
   client = new PrismaClient({ datasources: { db: { url } } });
   const started = Date.now();
@@ -27,7 +29,11 @@ export async function setup() {
     const [{ locked }] = await client.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS locked`;
     if (locked) return;
     if (!told) { console.warn(`Another test run is using ${u.pathname.slice(1)}; waiting for it to finish…`); told = true; }
-    if (Date.now() - started > WAIT_MS) throw new Error(`Another test run held ${u.pathname.slice(1)} for over ${Math.round(WAIT_MS / 60_000)} minutes; not starting a second one on the same database.`);
+    if (Date.now() - started > WAIT_MS) {
+      const msg = `Another test run held ${u.pathname.slice(1)} for over ${Math.round(WAIT_MS / 60_000)} minutes; not starting a second one on the same database.`;
+      console.error(msg);
+      throw new Error(msg);
+    }
     await new Promise((r) => setTimeout(r, 5_000));
   }
 }
