@@ -622,7 +622,9 @@ describe("The client sees the same approved reconciliation and evidence as the o
     await approveToBankRecords(a, p.tabitha.id);
     const pr = (await dash(a)).progress!;
     expect(stagesOf(pr).RECONCILIATION).toBe("COMPLETE");
-    expect(render(pr)).toMatch(/Verified against your bank's records by our office/);
+    // The tracker's own wording (the rendered card escapes the apostrophe as &#x27;).
+    expect(pr.stages[0].detail).toMatch(/^Verified against your bank's records by our office/);
+    expect(render(pr)).toMatch(/Verified against your bank(&#x27;|')s records by our office/);
     expect(render(pr)).not.toMatch(/Statements retrieved|retrieving your statements/);
     // No statement document was created to make the tracker agree.
     expect(await prisma.document.count({ where: { clientId: a.biz.id, docType: { in: ["BANK_STATEMENT", "CARD_STATEMENT"] } } })).toBe(0);
@@ -642,10 +644,14 @@ describe("The client sees the same approved reconciliation and evidence as the o
     const closed = (await dash(a)).progress!;
     expect(closed.stages[0].status).toBe("COMPLETE");
     expect(render(closed)).not.toMatch(/needed from you/);
-    // Closed as not needed: cancelled, never marked as received.
+    // Closed as not needed: cancelled, never marked as received, and no longer counted among the
+    // client's documents at all (one fewer item than while it was open).
     const after = await prisma.documentRequest.findUniqueOrThrow({ where: { id: req.id } });
     expect(after.status).toBe("CANCELLED");
-    expect(closed.stages[0].detail).not.toMatch(/documents? from you received|Thank you/);
+    expect(after.status).not.toBe("ACCEPTED");
+    const count = (d: string) => Number(/of (\d+) documents?/.exec(d)?.[1] ?? NaN);
+    expect(count(open.stages[0].detail)).toBeGreaterThan(0);
+    expect(closed.stages[0].detail).not.toMatch(new RegExp(`of ${count(open.stages[0].detail)} documents?`));
   });
 });
 
