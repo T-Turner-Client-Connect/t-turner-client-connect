@@ -15,8 +15,9 @@ import { todayCentral, toDate, ymdOf } from "./ledger";
  * Source never matters: a transaction imported from a statement (CSV) and one brought in by the
  * bank feed (Plaid) are the same row in the same table, read the same way, so the stages, wording
  * and links are identical before and after a bank feed is turned on. Imported or synchronized
- * transactions can only ever move "Transactions Updated". Reconciliation needs the office-filed
- * statement AND a completed reconciliation (or the staff reconcile sign-off) for every account;
+ * transactions can only ever move "Transactions Updated". Reconciliation needs, for every account,
+ * the firm's approved reconciliation (to the bank's statement or to the bank's own records), or the
+ * office-filed statement AND a completed reconciliation (or the staff reconcile sign-off);
  * Financials Under Review needs the owner's approval; Books Completed needs the owner-approved
  * statements released.
  *
@@ -94,14 +95,14 @@ export type BooksFacts = {
   today: string;
   periodOpen: boolean;
   /** What the client was asked to provide for the period: received (accepted, staff-confirmed, or a scan-clean upload) or not. */
-  documents: { received: boolean; pending: boolean }[];
+  documents: { received: boolean; pending: boolean; checklist?: boolean }[];
   /** Statements our office retrieves and files (one per account in scope): filed for every month of the period, or not. */
   officeStatements: { filed: boolean }[];
   /** The staff checklist steps: DONE only when done for every month of the period. */
   categorizeStep: StaffStep;
   reconcileStep: StaffStep;
   /** Bank and card accounts in scope, over the whole period. */
-  accounts: { covered: boolean; transactions: number; unreviewed: number; reconciled: boolean; statementFiled: boolean }[];
+  accounts: { covered: boolean; transactions: number; unreviewed: number; reconciled: boolean; statementFiled: boolean; approved?: boolean }[];
   /** Current versions of the period's financial statements (P&L, Balance Sheet, packet). */
   reports: { reviewStatus: string | null }[];
   /** The owner-approved statements for the period are released to the client (the dashboard's release gate). */
@@ -167,7 +168,10 @@ export async function loadBooksFacts(clientId: string, month: string, opts: { to
       if (!def) continue;
       // Receipts are asked for one by one (requests, counted below); once the month has ended with none outstanding, nothing more is needed.
       const receiptsSettled = item.key === "RECEIPTS" && today > ymdOf(r.to) && !openRequests;
-      documents.push({ received: item.status === "DONE" || receiptsSettled || have.has(def.docType!), pending: false });
+      // Payroll reports: the same evidence the staff checklist and posting safeguards use (an annual or
+      // multi-month register covers every month in it, wherever it is filed).
+      const payrollCovered = item.key === "PAYROLL_REPORTS" && !have.has(def.docType!) ? await (await import("./payroll-evidence")).payrollReportOnFile(clientId, r.ym).catch(() => false) : false;
+      documents.push({ received: item.status === "DONE" || receiptsSettled || have.has(def.docType!) || payrollCovered, pending: false, checklist: true });
     }
   }
   for (const r of requests) {
@@ -179,7 +183,7 @@ export async function loadBooksFacts(clientId: string, month: string, opts: { to
   const accounts: BooksFacts["accounts"] = [];
   for (const a of scoped) {
     if (!a.ledgerAccountId) {
-      accounts.push({ covered: false, transactions: 0, unreviewed: 0, reconciled: false, statementFiled: false });
+      accounts.push({ covered: false, transactions: 0, unreviewed: 0, reconciled: false, statementFiled: false, approved: false });
       continue;
     }
     const lid = a.ledgerAccountId;
@@ -187,7 +191,7 @@ export async function loadBooksFacts(clientId: string, month: string, opts: { to
       prisma.bankTransaction.count({ where: { clientId, accountId: lid, date: { gte: from, lte: to }, status: { not: "EXCLUDED" } } }),
       prisma.bankTransaction.count({ where: { clientId, accountId: lid, date: { gte: from, lte: to }, status: "UNREVIEWED" } }),
     ]);
-    let covered = true, reconciled = true, statementFiled = true;
+    let covered = true, reconciled = true, statementFiled = true, approved = true;
     for (const r of ranges) {
       const w = a.registryId ? statementWindow(r.y, r.m, a.statementDay) : { start: `${r.ym}-01`, end: ymdOf(r.to) };
       const [imported, feed, approvedRec, bankRec, statement] = await Promise.all([
@@ -201,9 +205,12 @@ export async function loadBooksFacts(clientId: string, month: string, opts: { to
       // …or an approved reconciliation shows the books agree with the bank's statement for the month.
       covered &&= today > ymdOf(r.to) && (imported > 0 || feed > 0 || approvedRec > 0 || bankRec > 0);
       reconciled &&= approvedRec > 0 || bankRec > 0;
-      statementFiled &&= statement > 0;
+      // A reconciliation the firm approved settles the month, whether it was reconciled to the bank's
+      // statement or to the bank's own records (Plaid): the same approval the staff side shows.
+      approved &&= approvedRec > 0;
+      statementFiled &&= statement > 0 || approvedRec > 0;
     }
-    accounts.push({ covered, transactions: rows, unreviewed, reconciled, statementFiled });
+    accounts.push({ covered, transactions: rows, unreviewed, reconciled, statementFiled, approved });
   }
   // Office statements: one per account in scope. With no registered account, the checklist's statement items.
   let officeStatements: BooksFacts["officeStatements"] = accounts.map((a) => ({ filed: a.statementFiled }));
@@ -254,7 +261,10 @@ export function booksProgressFromFacts(f: BooksFacts): BooksProgress {
   const stage = (key: StageKey, link: StageLink = null): BooksStage => ({ key, label: label(key, p.kind), status: "NOT_STARTED", detail: "", link });
 
   // 1. Documents Received — what the client provides, plus the statements our office files itself.
-  const need = f.documents.length, got = f.documents.filter((d) => d.received).length, checking = f.documents.filter((d) => !d.received && d.pending).length;
+  // Once the firm has released the period's approved statements, its own checklist is resolved: the
+  // client is never told something is still needed for a month the firm has finished.
+  const docs = f.released ? f.documents.map((d) => (d.checklist ? { ...d, received: true, pending: false } : d)) : f.documents;
+  const need = docs.length, got = docs.filter((d) => d.received).length, checking = docs.filter((d) => !d.received && d.pending).length;
   const stmts = f.officeStatements.length, filed = f.officeStatements.filter((s) => s.filed).length;
   const documents = stage("DOCUMENTS", "what-we-need");
   if (!f.periodOpen) {
@@ -295,12 +305,13 @@ export function booksProgressFromFacts(f: BooksFacts): BooksProgress {
 
   // 3. Reconciliation — for every account: the statement on file AND a completed reconciliation (or the
   //    staff reconcile sign-off). Never from imports or syncs alone.
-  const done3 = accts.filter((a) => a.statementFiled && (a.reconciled || f.reconcileStep === "DONE")).length;
+  const done3 = accts.filter((a) => a.approved || (a.statementFiled && (a.reconciled || f.reconcileStep === "DONE"))).length;
   const reconciliation = stage("RECONCILIATION");
   if (!accts.length && (f.reconcileStep === null || f.reconcileStep === "NOT_NEEDED")) reconciliation.status = "NOT_APPLICABLE";
   else if (accts.length ? done3 === accts.length : f.reconcileStep === "DONE") {
     reconciliation.status = "COMPLETE";
-    reconciliation.detail = accts.length > 1 ? `All ${accts.length} accounts reconciled to your statements.` : "Your accounts are reconciled to your statements.";
+    // Reconciled to the bank's statement or to the bank's own records (Plaid): both are the firm's approval.
+    reconciliation.detail = accts.length > 1 ? `All ${accts.length} accounts are reconciled.` : "Your account is reconciled.";
   } else if (done3 > 0 || transactions.status === "COMPLETE") {
     reconciliation.status = "IN_PROGRESS";
     reconciliation.detail = accts.length ? `${done3} of ${plural(accts.length, "account")} reconciled.` : "Our office is reconciling your accounts.";

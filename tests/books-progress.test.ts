@@ -13,7 +13,7 @@ import { prepareReconciliation } from "@/lib/services/bank-accounts";
 import { approveReport, bookkeepingWorkspace, deliverReport, enrollExistingClient, openWorkPeriod, setChecklistItem, submitReportForReview, uploadMonthlyReport } from "@/lib/services/bookkeeping-clients";
 import { createDocumentRequest } from "@/lib/services/bookkeeping";
 import { staffUploadStatement } from "@/lib/services/client-requests";
-import { portalUploadDocument } from "@/lib/services/documents";
+import { portalUploadDocument, staffUploadDocument } from "@/lib/services/documents";
 import { businessDashboardFor, portalBusinessDashboard } from "@/lib/services/portal-business";
 import { booksProgressFromFacts, computeBooksProgress, engagementPeriod, type BooksFacts, type BooksProgress } from "@/lib/services/books-progress";
 import { accessibleClients, allowedCategories, requireClientAccess } from "@/lib/portal/access";
@@ -548,6 +548,75 @@ describe("How access is decided: only clients enrolled on the bookkeeping servic
   });
 });
 
+describe("The client sees the same approved reconciliation and evidence as the office", () => {
+  /** October in the books by bank feed (Plaid), categorized; no statement filed. */
+  async function plaidOctober(p: Awaited<ReturnType<typeof people>>, name: string, email: string, payroll = false) {
+    const b = await business(p, name, email);
+    if (payroll) await prisma.bookkeepingProfile.update({ where: { clientId: b.biz.id }, data: { payroll: true } });
+    await openWorkPeriod(p.daria, b.biz.id, 2026, 10);
+    await bringInTransactions(p, b, "PLAID");
+    for (const t of await prisma.bankTransaction.findMany({ where: { clientId: b.biz.id } })) {
+      await categorizeBankTransaction(p.daria, b.biz.id, t.id, { accountId: t.amountCents > 0 ? b.income : b.bankFees });
+    }
+    return b;
+  }
+  const approveToBankRecords = (b: Biz, by: string) =>
+    prisma.accountReconciliation.create({ data: { clientId: b.biz.id, bookkeepingAccountId: b.registry.id, year: 2026, month: 10, statementClosingDate: new Date("2026-10-31T00:00:00Z"), endingBalanceCents: NET, balanceSource: "BANK_RECORDS", statementStatus: "NOT_NEEDED", status: "APPROVED", approvedById: by, approvedAt: new Date(), differenceCents: 0 } });
+
+  it("a month the firm approved against the bank's own records (Plaid, no statement) is reconciled for the client too; another business is unaffected", async () => {
+    const p = await people();
+    const a = await plaidOctober(p, "Pretend Plaid Agency LLC", "agency-owner@fictional.example");
+    const other = await plaidOctober(p, "Pretend Neighbor Shop LLC", "neighbor-owner@fictional.example");
+    const before = (await dash(a)).progress!;
+    expect(stagesOf(before).RECONCILIATION).not.toBe("COMPLETE");
+
+    await approveToBankRecords(a, p.tabitha.id);
+    const after = (await dash(a)).progress!;
+    expect(stagesOf(after).RECONCILIATION).toBe("COMPLETE");
+    expect(after.stages.find((s) => s.key === "RECONCILIATION")!.detail).toBe("Your account is reconciled.");
+    expect(render(after)).not.toMatch(/0 of 1 account reconciled|statement.*needed/i);
+    // The other business's own records decide its tracker.
+    expect(stagesOf((await dash(other)).progress!).RECONCILIATION).not.toBe("COMPLETE");
+    // Nothing about the books changed: the approval is read, never rewritten.
+    expect(await prisma.accountReconciliation.count({ where: { clientId: a.biz.id } })).toBe(1);
+    expect(await prisma.bankTransaction.count({ where: { clientId: a.biz.id } })).toBe(OCTOBER.length);
+  });
+
+  it("an annual payroll register filed under another month covers October's payroll item, as on the staff checklist", async () => {
+    const p = await people();
+    const a = await plaidOctober(p, "Pretend Payroll Studio LLC", "studio-owner@fictional.example", true);
+    const needed = (await dash(a)).progress!;
+    expect(needed.stages[0].detail).toMatch(/still needed from you/);
+    const up = await staffUploadDocument(p.daria, { clientId: a.biz.id, category: "BOOKKEEPING", title: "Annual payroll register 2026 (pretend)", year: 2026, month: 9, visibility: "STAFF_ONLY", docType: "PAYROLL_REPORT", bytes: pdf(), originalName: "register.pdf", notify: false } as never);
+    const docId = (up as { id?: string; document?: { id: string } }).document?.id ?? (up as { id: string }).id;
+    // Filed under September only (no period span on the document)…
+    expect(stagesOf((await dash(a)).progress!).DOCUMENTS).not.toBe("COMPLETE");
+    expect((await dash(a)).progress!.stages[0].detail).toMatch(/still needed from you/);
+    // …and Coetha's filing record shows it also covers October: the evidence the staff checklist uses.
+    await prisma.auditLog.create({ data: { actorId: p.daria.id, action: "coetha.checklist_payroll_received", entityType: "Document", entityId: docId, clientId: a.biz.id, details: { month: MONTH, note: "Annual register covers October (fictional)" } } });
+    const covered = (await dash(a)).progress!;
+    expect(covered.stages[0].detail).not.toMatch(/still needed from you/);
+  });
+
+  it("a released month never tells the client something is still needed from them", async () => {
+    const p = await people();
+    const a = await plaidOctober(p, "Pretend Released Bakery LLC", "bakery-owner@fictional.example", true);
+    await approveToBankRecords(a, p.tabitha.id);
+    expect((await dash(a)).progress!.stages[0].detail).toMatch(/still needed from you/);
+    const up = await uploadMonthlyReport(p.daria, { clientId: a.biz.id, year: 2026, month: 10, reportType: "PROFIT_AND_LOSS", basis: "CASH", bytes: pdf(), originalName: "pl.pdf" });
+    await submitReportForReview(p.daria, up.document.id);
+    await approveReport(p.tabitha, up.document.id, { deliver: false });
+    await deliverReport(p.tabitha, up.document.id);
+    const d = await dash(a);
+    expect(stagesOf(d.progress!)).toMatchObject({ DOCUMENTS: "COMPLETE", RECONCILIATION: "COMPLETE", COMPLETED: "COMPLETE" });
+    expect(render(d.progress!)).not.toMatch(/needed from you/);
+    // Year to date covers released months only (October alone here), and says so.
+    expect(d.figures!.ytd).toMatchObject({ year: 2026, months: 1, first: "2026-10", last: "2026-10", partial: true });
+    const html = renderToStaticMarkup(createElement(BusinessDashboardView, { d, tiles: [], q: `?account=${a.biz.id}`, base: `/client?account=${a.biz.id}`, linkFor: (id: string) => `/api/documents/t-${id}`, personalQ: null }));
+    expect(html).toContain("Released months only: Oct 2026");
+  });
+});
+
 describe("booksProgressFromFacts (pure)", () => {
   const facts = (over: Partial<BooksFacts> = {}): BooksFacts => ({
     period: engagementPeriod("MONTHLY", MONTH), today: "2026-11-05", periodOpen: true, documents: [{ received: true, pending: false }], officeStatements: [{ filed: true }], categorizeStep: "OPEN", reconcileStep: "OPEN",
@@ -572,6 +641,22 @@ describe("booksProgressFromFacts (pure)", () => {
     expect(stagesOf(booksProgressFromFacts(facts({ accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: true, statementFiled: false }] })))).toMatchObject({ RECONCILIATION: "IN_PROGRESS" });
     expect(stagesOf(booksProgressFromFacts(facts({ reconcileStep: "DONE", accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: false, statementFiled: false }] })))).toMatchObject({ RECONCILIATION: "IN_PROGRESS" });
     expect(stagesOf(booksProgressFromFacts(facts({ reconcileStep: "DONE", accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: false, statementFiled: true }] })))).toMatchObject({ RECONCILIATION: "COMPLETE" });
+  });
+
+  it("an approved reconciliation (statement or bank records) completes Reconciliation without a statement file", () => {
+    const pr = booksProgressFromFacts(facts({ officeStatements: [{ filed: true }], accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: true, statementFiled: true, approved: true }] }));
+    expect(stagesOf(pr).RECONCILIATION).toBe("COMPLETE");
+    expect(stagesOf(booksProgressFromFacts(facts({ accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: false, statementFiled: false, approved: false }] }))).RECONCILIATION).toBe("IN_PROGRESS");
+  });
+
+  it("a released month resolves the checklist's own items, but a client request that is still open stays open", () => {
+    const released = booksProgressFromFacts(facts({ documents: [{ received: false, pending: false, checklist: true }] }));
+    expect(released.stages[0].status).toBe("COMPLETE");
+    expect(released.headline).not.toMatch(/needed from you/);
+    const notYet = booksProgressFromFacts(facts({ released: false, documents: [{ received: false, pending: false, checklist: true }] }));
+    expect(notYet.stages[0].detail).toMatch(/1 still needed from you/);
+    const request = booksProgressFromFacts(facts({ documents: [{ received: false, pending: false }] }));
+    expect(request.stages[0].status).toBe("IN_PROGRESS");
   });
 
   it("approval without release completes stage 4 only; release requires the gate", () => {
