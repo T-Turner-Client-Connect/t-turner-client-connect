@@ -59,6 +59,43 @@ export async function setTaxClassification(actor: Actor, clientId: string, input
   });
 }
 
+// --- Every client on one page (Owner's Office → Tax classifications) -------------------------------
+
+/** What the client record's entity type already says, as a classification (null when it says nothing usable). */
+export function suggestedClassification(entityType: string | null | undefined): TaxClassification | null {
+  return entityType === "SOLE_PROPRIETOR" ? "SCHEDULE_C" : entityType === "S_CORP" ? "FORM_1120S" : entityType === "PARTNERSHIP" ? "FORM_1065" : null;
+}
+
+/** Every active bookkeeping client: the classification on record, and a suggestion from its entity type when none is set. */
+export async function classificationReport() {
+  const rows = await prisma.bookkeepingProfile.findMany({ where: { active: true }, select: { clientId: true, taxClassification: true, client: { select: { displayName: true, businessName: true, entityType: true, archivedAt: true } } } });
+  return rows
+    .filter((r) => !r.client.archivedAt)
+    .map((r) => {
+      const current = isTaxClassification(r.taxClassification) ? r.taxClassification : null;
+      return { clientId: r.clientId, name: r.client.businessName || r.client.displayName, current, suggested: current ? null : suggestedClassification(r.client.entityType) };
+    })
+    .sort((a, b) => Number(!!a.current) - Number(!!b.current) || a.name.localeCompare(b.name));
+}
+
+/**
+ * Tabitha saves several clients' classifications at once (only the ones that change). Each goes
+ * through setTaxClassification: hers alone, kept consistent and audited one client at a time.
+ */
+export async function setClassifications(actor: Actor, choices: { clientId: string; classification: string }[]) {
+  await assertTabithaApproves(actor, "or change a business's tax classification");
+  const wanted = choices.filter((c) => c.classification);
+  for (const c of wanted) if (!isTaxClassification(c.classification)) throw new ValidationError("Choose the tax classification.");
+  const current = new Map((await prisma.bookkeepingProfile.findMany({ where: { clientId: { in: wanted.map((c) => c.clientId) } }, select: { clientId: true, taxClassification: true } })).map((p) => [p.clientId, p.taxClassification]));
+  let saved = 0;
+  for (const c of wanted) {
+    if (!current.has(c.clientId) || current.get(c.clientId) === c.classification) continue;
+    await setTaxClassification(actor, c.clientId, { classification: c.classification });
+    saved++;
+  }
+  return saved;
+}
+
 /**
  * The tax profile as of a date (default: today, Central time). `classification` is the one in
  * force on that date: the profile's own classification, unless a dated election (TaxElection)
