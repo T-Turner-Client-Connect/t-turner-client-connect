@@ -5,7 +5,8 @@ import { ActionForm } from "@/components/action-form";
 import { PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
 import { accountVerificationReport, OWNERSHIP_LABEL } from "@/lib/services/account-ownership";
-import { checkAllAccountsAction, decideAccountAction, uploadBankingListAction } from "@/app/actions/account-ownership";
+import { checkAllAccountsAction, decideAccountAction, retirePlaceholdersAction, uploadBankingListAction } from "@/app/actions/account-ownership";
+import { placeholderReport } from "@/lib/services/placeholder-accounts";
 import { fmtDateTime } from "@/lib/format";
 
 export const metadata = { title: "Account verification" };
@@ -19,7 +20,8 @@ const TONE: Record<string, string> = { VERIFIED: "bg-emerald-50 text-emerald-800
 export default async function AccountVerificationPage() {
   const { access } = await requireOffice();
   if (!access.isOwner) notFound();
-  const clients = await accountVerificationReport();
+  const [clients, placeholders] = await Promise.all([accountVerificationReport(), placeholderReport()]);
+  const placeholderCount = placeholders.reduce((n, c) => n + c.placeholders.length, 0);
   const all = clients.flatMap((c) => c.accounts);
   const count = (s: string) => all.filter((a) => a.ownershipStatus === s).length;
   return (
@@ -37,6 +39,23 @@ export default async function AccountVerificationPage() {
         <button type="submit" className="rounded-lg border border-navy-900 px-4 py-2 font-semibold text-navy-900 hover:bg-ivory-50">Load and apply</button>
         <span className="w-full text-xs text-slate-600">Coetha reads it, matches each row to a bookkeeping client, corrects what it proves wrong (a wrong bank for an ending, a missing ending, an account not set up), and checks every account against it and the statements on file. The list never verifies an account by itself — only a statement showing the business, the bank and the ending does. Load it again whenever it changes.</span>
       </ActionForm>
+      {placeholderCount > 0 && (
+        <ActionForm action={retirePlaceholdersAction} className="mb-5 rounded-2xl border border-gold-300 bg-ivory-50 p-4 text-sm" confirm={`Retire the checked empty placeholder accounts? Each is turned off (not deleted), only if it still holds no records, and every change is recorded.`}>
+          <h2 className="font-serif text-lg font-bold text-navy-900">Empty starter accounts beside a real account ({placeholderCount})</h2>
+          <p className="mt-1 text-slate-700">Every client&apos;s books started with a generic &ldquo;1000 Business Checking&rdquo; and &ldquo;2100 Business Credit Card.&rdquo; Where the client&apos;s real account was set up under its own number, the starter account stayed behind, empty. These hold no transactions, entries, reconciliations or bank feed. Retiring them removes the duplicate from the books.</p>
+          <ul className="mt-3 space-y-1.5" data-testid="placeholder-accounts">
+            {placeholders.flatMap((c) => c.placeholders.map((p) => (
+              <li key={p.id}>
+                <label className="flex items-start gap-2">
+                  <input type="checkbox" name="gl" value={p.id} defaultChecked className="mt-0.5" />
+                  <span><strong className="text-navy-900">{c.name}</strong>: {p.label}{p.registry.length ? ` (listed as ${p.registry.join(", ")})` : ""} — empty, beside {p.besides.join(", ")}</span>
+                </label>
+              </li>
+            )))}
+          </ul>
+          <button type="submit" className="mt-3 rounded-lg bg-navy-900 px-4 py-2 font-semibold text-white hover:bg-navy-800" data-testid="retire-placeholders">Retire the checked accounts</button>
+        </ActionForm>
+      )}
       <ul className="space-y-4" data-testid="account-verification">
         {clients.map((c) => (
           <li key={c.id} className="rounded-2xl border border-ivory-200 bg-white p-4 shadow-sm">

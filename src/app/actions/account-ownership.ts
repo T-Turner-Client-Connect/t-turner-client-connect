@@ -75,3 +75,16 @@ export async function confirmOwnershipAction(clientId: string, accountId: string
     return `Confirmed as the business's account.${posted}`;
   });
 }
+
+/** Tabitha retires empty starter accounts (1000 Business Checking / 2100 Business Credit Card) left beside a client's real account. */
+export async function retirePlaceholdersAction(_prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { retirePlaceholders } = await import("@/lib/services/placeholder-accounts");
+    const ids = fd.getAll("gl").map(String).filter(Boolean);
+    const r = await retirePlaceholders(actor, ids);
+    revalidatePath("/owner/account-verification");
+    revalidatePath("/bookkeeping", "layout");
+    return `Retired ${r.retired} empty placeholder account${r.retired === 1 ? "" : "s"}.${r.skipped ? ` ${r.skipped} skipped because records were found in them; nothing was changed for those.` : ""}`;
+  });
+}
