@@ -271,15 +271,17 @@ export async function clientStatementPdf(s: Built) {
   let page: PDFPage = pdf.addPage([612, 792]);
   let y = 740;
   const center = (t: string, size: number, f: PDFFont, color = NAVY) => { const x = (612 - f.widthOfTextAtSize(safe(t), size)) / 2; page.drawText(safe(t), { x, y, size, font: f, color }); y -= size + 6; };
+  const { letterheadLayout } = await import("@/lib/letterhead-layout");
+  const lay = letterheadLayout(logo.width, logo.height);
   const letterhead = () => {
-    const lw = 34;
-    const lh = (logo.height / logo.width) * lw;
-    page.drawImage(logo, { x: 60, y: 752 - lh, width: lw, height: lh });
+    // Logo mark, firm name and tagline all above the gold rule, with clear space below the mark.
+    page.drawImage(logo, lay.logo);
     const [firm1, ...firmRest] = BUSINESS.displayName.split(" & ");
-    page.drawText(safe(firm1.toUpperCase()), { x: 60 + lw + 10, y: 740, size: 14, font: serif, color: NAVY });
-    if (firmRest.length) page.drawText(safe(`& ${firmRest.join(" & ")}`.toUpperCase()), { x: 60 + lw + 10, y: 728, size: 7.5, font: serif, color: NAVY });
-    page.drawText("Bookkeeping & Accounting Services", { x: 552 - font.widthOfTextAtSize("Bookkeeping & Accounting Services", 8.5), y: 734, size: 8.5, font, color: GRAY });
-    page.drawLine({ start: { x: 60, y: 716 }, end: { x: 552, y: 716 }, thickness: 1.2, color: GOLD });
+    page.drawText(safe(firm1.toUpperCase()), { ...lay.firmName, font: serif, color: NAVY });
+    if (firmRest.length) page.drawText(safe(`& ${firmRest.join(" & ")}`.toUpperCase()), { ...lay.firmSecondLine, font: serif, color: NAVY });
+    const tag = "Bookkeeping & Accounting Services";
+    page.drawText(tag, { x: lay.tagline.right - font.widthOfTextAtSize(tag, lay.tagline.size), y: lay.tagline.y, size: lay.tagline.size, font, color: GRAY });
+    page.drawLine({ start: { x: lay.rule.x1, y: lay.rule.y }, end: { x: lay.rule.x2, y: lay.rule.y }, thickness: lay.rule.thickness, color: GOLD });
   };
   const header = () => { letterhead(); y = 690; center(name, 16, bold); center(s.title, 13, bold); center(s.period, 10, font, GRAY); center(s.basis, 10, font, GRAY); if (s.interim) center(s.interim, 10.5, bold, rgb(0.55, 0.35, 0.05)); y -= 10; };
   const need = (h: number) => { if (y - h < 60) { page = pdf.addPage([612, 792]); header(); } };
