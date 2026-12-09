@@ -304,8 +304,9 @@ export async function businessDashboardFor(clientId: string, month: string | nul
     account = { openCount, balanceCents, nextDue: dues[0] ?? plan?.nextDue ?? null, latest: latest ? { number: latest.number, title: latest.title, status: latest.status } : null, plan };
   }
 
-  // Latest released statements (newest month with any delivered report).
-  const latestPeriod = released.find((d) => d.period)?.period ?? null;
+  // Latest released statements: the newest MONTH with any delivered report (not the report published
+  // most recently, which is an older month whenever an earlier month's statements are re-sent).
+  const latestPeriod = released.map((d) => d.period).filter((p): p is NonNullable<typeof p> => !!p).sort((a, b) => b.year - a.year || b.month - a.month)[0] ?? null;
   const statements = latestPeriod
     ? {
         periodId: latestPeriod.id,
