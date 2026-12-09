@@ -375,6 +375,7 @@ model Client {
   adpReferrals      AdpReferral[]
   adpStatementLines AdpStatementLine[]
   taxElections      TaxElection[]
+  payrollChangeRequests PayrollChangeRequest[]
 
   @@index([emailNormalized])
   @@index([phoneNormalized])
@@ -7154,4 +7155,32 @@ model TaxElection {
   cancelReason        String?
 
   @@index([clientId, effectiveDate])
+}
+
+/// A payroll change the client asks for from the portal (a new hire, a pay rate, hours, a bonus,
+/// withholding, a schedule change). The office makes the change in the payroll provider; this is
+/// the request and its status, never the change itself.
+model PayrollChangeRequest {
+  id              String    @id @default(cuid())
+  clientId        String
+  client          Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  // ADD_EMPLOYEE | REMOVE_EMPLOYEE | PAY_RATE | HOURS | BONUS | WITHHOLDING | SCHEDULE | OTHER
+  kind            String
+  employeeName    String?
+  effectiveDate   DateTime? @db.Date
+  details         String
+  // SUBMITTED | IN_PROGRESS | DONE | DECLINED
+  status          String    @default("SUBMITTED")
+  submittedByPortalId String
+  submittedByName String?
+  createdAt       DateTime  @default(now())
+  // Who in the office was emailed, and whether the email went out.
+  notifiedTo      String[]  @default([])
+  notifiedOk      Boolean   @default(false)
+  handledById     String?
+  handledAt       DateTime?
+  officeNote      String?
+
+  @@index([clientId, createdAt])
+  @@index([status])
 }

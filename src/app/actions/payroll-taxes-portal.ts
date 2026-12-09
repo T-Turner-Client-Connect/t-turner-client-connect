@@ -20,3 +20,14 @@ export async function submitPortalHoursAction(clientId: string, cycleId: string,
     return "Thank you — your hours were sent to the office.";
   });
 }
+
+/** A payroll change request for this business (the office is emailed; the change is made at ADP). */
+export async function submitPayrollChangeAction(clientId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const user = await requirePortalUser();
+  return run(async () => {
+    const { submitPayrollChange } = await import("@/lib/services/payroll-change-requests");
+    await submitPayrollChange(user.id, clientId, { kind: str(fd, "kind"), employeeName: str(fd, "employeeName"), effectiveDate: str(fd, "effectiveDate"), details: str(fd, "details") });
+    revalidatePath("/client/payroll");
+    return "Thank you. Your request was sent to our payroll team, and you can follow it here.";
+  });
+}
