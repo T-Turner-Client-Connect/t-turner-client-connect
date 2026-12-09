@@ -157,3 +157,16 @@ export async function staffNotifyChannelAction(clientId: string, portalUserId: s
     return "Saved at the client's request.";
   });
 }
+
+/** The office's progress on a client's payroll change request (the client sees the status and note). */
+export async function payrollChangeStatusAction(clientId: string, requestId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { setPayrollChangeStatus } = await import("@/lib/services/payroll-change-requests");
+    const status = str(fd, "status") as "IN_PROGRESS" | "DONE" | "DECLINED";
+    await setPayrollChangeStatus(actor, clientId, requestId, status, str(fd, "note") || null);
+    refresh();
+    revalidatePath("/client/payroll");
+    return "Saved. The client sees the new status.";
+  });
+}

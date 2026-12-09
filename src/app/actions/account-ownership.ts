@@ -57,3 +57,34 @@ export async function approveOwnershipAction(clientId: string, accountId: string
     return `Ownership verified and recorded.${posted}`;
   });
 }
+
+/** Tabitha confirms an account on her own word (no upload), on the client's Banking page; Coetha then processes it at once. */
+export async function confirmOwnershipAction(clientId: string, accountId: string, _prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { prisma } = await import("@/lib/prisma");
+    if (!(await prisma.bookkeepingAccount.count({ where: { id: accountId, clientId } }))) throw new ValidationError("That account isn't one of this client's.");
+    await decideAccountOwnership(actor, accountId, "VERIFIED", "confirmed by Tabitha on the client's Banking page");
+    let posted = "";
+    try {
+      const { runDailyCoethaBookkeeping } = await import("@/lib/services/coetha-daily");
+      const d = await runDailyCoethaBookkeeping(new Date(), { clientIds: [clientId], force: true, budgetMs: 20_000 });
+      posted = "skipped" in d ? ` Coetha didn't run now (${d.skipped}).` : d.ran ? ` Coetha posted ${d.posted} supported transaction${d.posted === 1 ? "" : "s"} now; exceptions stay in Exceptions.` : " Coetha's next run processes its transactions.";
+    } catch { posted = " Coetha's next run processes its transactions."; }
+    for (const p of [`/bookkeeping/${clientId}/banking`, `/bookkeeping/${clientId}`, `/bookkeeping/${clientId}/coetha/ask`, "/owner/account-verification"]) revalidatePath(p);
+    return `Confirmed as the business's account.${posted}`;
+  });
+}
+
+/** Tabitha retires empty starter accounts (1000 Business Checking / 2100 Business Credit Card) left beside a client's real account. */
+export async function retirePlaceholdersAction(_prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { retirePlaceholders } = await import("@/lib/services/placeholder-accounts");
+    const ids = fd.getAll("gl").map(String).filter(Boolean);
+    const r = await retirePlaceholders(actor, ids);
+    revalidatePath("/owner/account-verification");
+    revalidatePath("/bookkeeping", "layout");
+    return `Retired ${r.retired} empty placeholder account${r.retired === 1 ? "" : "s"}.${r.skipped ? ` ${r.skipped} skipped because records were found in them; nothing was changed for those.` : ""}`;
+  });
+}
