@@ -5,7 +5,7 @@ import { createClient } from "@/lib/services/clients";
 import { decryptSecret } from "@/lib/crypto";
 import { categorizeBankTransaction, clearBankFlag, importBankCsv, ledgerFlags, setupLedger } from "@/lib/services/ledger";
 import { suggestCategories } from "@/lib/services/ledger-review";
-import { completeBankLink, disconnectBank, mapBankAccount, retrieveNow, runDailyBankRetrieval, startBankLink, syncConnection } from "@/lib/services/banking";
+import { completeBankLink, disconnectBank, failureText, inBatches, mapBankAccount, retrieveNow, runDailyBankRetrieval, startBankLink, SYNC_BATCH, syncConnection } from "@/lib/services/banking";
 import { plaidMode, type PlaidTxn } from "@/lib/plaid";
 
 // A simulated Plaid sandbox. Fictional institutions, accounts and transactions only — nothing leaves this test.
@@ -206,6 +206,31 @@ describe("daily retrieval", () => {
     const tasks = await prisma.task.findMany({ where: { clientId: s.vessel.id } });
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toMatchObject({ assigneeId: s.daria.id, title: "Bank transactions need review", details: expect.stringMatching(/2 transactions to review/) });
+  });
+
+  it("a long history (a first retrieval or one after a reconnect) is stored in batches: every row once, cursor saved", async () => {
+    const s = await setup();
+    const conn = await connect(s);
+    const n = SYNC_BATCH * 2 + 37;
+    const history = Array.from({ length: n }, (_, i) => tx(`h${i}`, "acc-chk", 10 + i, `2026-${String(1 + (i % 11)).padStart(2, "0")}-${String(1 + (i % 27)).padStart(2, "0")}`, `FICTIONAL VENDOR ${i}`));
+    pages = [{ added: history }];
+    const r = await syncConnection(conn.id, "MANUAL", s.daria);
+    expect(r.added).toBe(n);
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(n);
+    expect((await prisma.bankConnection.findUniqueOrThrow({ where: { id: conn.id } })).status).toBe("ACTIVE");
+    // The same history sent again (as after a reconnect) adds nothing.
+    pages = [{ added: history }];
+    const again = await syncConnection(conn.id, "DAILY");
+    expect(again).toMatchObject({ added: 0, skipped: n });
+    expect(await prisma.bankTransaction.count({ where: { accountId: s.checking } })).toBe(n);
+  });
+
+  it("batches split evenly; our own failures are recorded with their reason in one line", () => {
+    expect(inBatches([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
+    expect(inBatches([], 100)).toEqual([]);
+    expect(failureText(new Error("Transaction already closed:\n  The timeout for this transaction was 5000 ms"))).toBe("Retrieval failed: Transaction already closed: The timeout for this transaction was 5000 ms");
+    expect(failureText(undefined)).toBe("Retrieval failed");
+    expect(failureText(new Error("x".repeat(1000))).length).toBeLessThanOrEqual(250);
   });
 
   it("a failure stores nothing, keeps the cursor, marks the connection and alerts staff; sign-in problems ask for re-authorization", async () => {
