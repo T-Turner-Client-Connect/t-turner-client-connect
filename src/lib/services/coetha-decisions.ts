@@ -155,6 +155,14 @@ const usd = (c: number) => `$${(Math.abs(c) / 100).toLocaleString("en-US", { min
 const prevDay = (ymd: string) => new Date(Date.parse(`${ymd}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
 const clip = (s: unknown, n: number) => (typeof s === "string" ? s.trim().slice(0, n) : "");
 
+/** The payroll safeguard's reason this row can't post to `target` (null: not a payroll hold). */
+async function payrollHold(clientId: string, t: { id: string; date: Date; amountCents: number; description: string; providerId: string | null; providerAccountId?: string | null; accountId: string }, target: { id: string; code: string; name: string; type: string; subtype: string | null }) {
+  const { postingContext, postingException } = await import("./coetha-daily");
+  const row = { id: t.id, date: t.date, amountCents: t.amountCents, description: t.description, providerId: t.providerId, providerAccountId: t.providerAccountId ?? null, accountId: t.accountId };
+  const ex = await postingException(clientId, row, target, await postingContext(clientId, [row]));
+  return ex && ex.reason.startsWith("Payroll:") ? ex.reason : null;
+}
+
 /** The waiting rows in the same order Ask Coetha numbers them (W1, W2, ...). */
 async function waitingRefs(clientId: string) {
   const rows = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED" }, orderBy: [{ date: "asc" }, { id: "asc" }], take: 1000, select: { id: true } });
@@ -234,6 +242,12 @@ export async function prepareDecisions(actor: Actor, clientId: string, items: De
       if (got.a.id && got.a.id === t.accountId) { fail(`${it.ref ?? "That row"}: choose an account other than the bank account itself.`); continue; }
       const date = ymdOf(t.date);
       if (opening && date < opening) { fail(`${it.ref ?? "That row"} (${date}) can't be posted: it's before the opening balances (${opening}).`); continue; }
+      // Payroll is never put on the card when the payroll safeguards would refuse it anyway (no
+      // report on file, or the payroll is recorded from the report): the reason comes back instead.
+      if (got.a.id) {
+        const payrollWhy = await payrollHold(clientId, t, accounts.find((a) => a.id === got.a.id)!);
+        if (payrollWhy) { fail(`${it.ref ?? date} ${date} ${usd(t.amountCents)}: ${payrollWhy}`); continue; }
+      }
       const same = await prisma.coethaProposal.findFirst({ where: { clientId, kind: "CATEGORY", bankTransactionId: t.id, status: "PROPOSED", model: DECISIONS_MODEL, approvedAccountId: null, payload: got.a.id ? { path: ["accountId"], equals: got.a.id } : { path: ["pendingAccountProposalId"], equals: got.a.pendingId! } } });
       if (same) { results.push({ index, ok: true, message: `${it.ref ?? ymdOf(t.date)} ${usd(t.amountCents)} → ${got.a.code} ${got.a.name} was already prepared.`, proposalId: same.id }); continue; }
       const p = await prisma.$transaction(async (tx) => {
@@ -493,7 +507,7 @@ export async function reverseAutoPosted(actor: Actor, clientId: string, proposal
 export const PREPARE_TOOL = {
   name: "prepare_entries",
   description:
-    "Post or prepare entries for ONE business (offered only when Tabitha is asking). Under her standing authorization, items with basis routine (a rule or how this vendor was posted before), senior_accountant (your professional judgment, with the reason) or tabitha_said (her exact words in quote) are POSTED immediately; anything else waits on her Apply These Decisions card. The result says, item by item, what was posted and what is waiting. Use post_bank_row for a waiting bank row (its W-reference, with its date and amount exactly as in the records; many rows in one call) and journal_entry for reclassifications or corrections of entries already posted (balanced debits and credits by account code). When the right account doesn't exist in the chart, add a new_account item (a code that fits the chart's numbering, a plain name and the correct type) in the same call and use its code in the entries. Leave out only genuine exceptions (no evidence for any treatment); they stay waiting for her.",
+    "Post or prepare entries for ONE business (offered only when Tabitha is asking). Under her standing authorization, items with basis routine (a rule or how this vendor was posted before), senior_accountant (your professional judgment, with the reason) or tabitha_said (her exact words in quote) are POSTED immediately; anything else waits on her Apply These Decisions card. The result says, item by item, what was posted and what is waiting. Use post_bank_row for a waiting bank row (its W-reference, with its date and amount exactly as in the records; many rows in one call) and journal_entry for reclassifications or corrections of entries already posted (balanced debits and credits by account code). When the right account doesn't exist in the chart, add a new_account item (a code that fits the chart's numbering, a plain name and the correct type) in the same call and use its code in the entries. Leave out only genuine exceptions (no evidence for any treatment); they stay waiting for her. Payroll withdrawals (ADP net pay, ADP tax) are not posted to expense accounts such as Officer Compensation: in months the payroll register covers they are recorded from the register (wages, withholdings, employer taxes, net pay) and cleared automatically; if the result says a payroll row wasn't prepared, tell Tabitha the one reason, not each row.",
   input_schema: {
     type: "object" as const,
     properties: {

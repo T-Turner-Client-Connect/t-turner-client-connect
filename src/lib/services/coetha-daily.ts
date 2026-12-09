@@ -27,10 +27,10 @@ import { noteFailure } from "./technical-reports";
 
 export const DAILY_CONFIDENCE = 0.9;
 
-const PAYROLL_DESC = /\b(ADP|PAYCHEX|GUSTO|PAYROLL|WAGE|WAGES|SALARY|EFTPS|USATAXPYMT|IRS\s*TAX|941|940|FUTA|SUTA|DEPT\s*OF\s*LABOR|UNEMPLOYMENT\s*COMP)\b/i;
+export const PAYROLL_DESC = /\b(ADP|PAYCHEX|GUSTO|PAYROLL|WAGE|WAGES|SALARY|EFTPS|USATAXPYMT|IRS\s*TAX|941|940|FUTA|SUTA|DEPT\s*OF\s*LABOR|UNEMPLOYMENT\s*COMP)\b/i;
 const PAYROLL_GL = /payroll|wage|salar|officer\s*comp|employer\s*tax|unemployment/i;
 /** A GL account for the owner's own wages (officer/owner/shareholder/member compensation). */
-const OWNER_WAGE_GL = /^(?=.*\b(officer|owner|shareholder|member|principal)s?\b)(?=.*(wage|salar|comp|payroll)).*/i;
+export const OWNER_WAGE_GL = /^(?=.*\b(officer|owner|shareholder|member|principal)s?\b)(?=.*(wage|salar|comp|payroll)).*/i;
 
 type Row = { id: string; date: Date; amountCents: number; description: string; providerId: string | null; providerAccountId?: string | null; accountId: string };
 type Target = { id: string; code: string; name: string; type: string; subtype: string | null } | null;
@@ -75,12 +75,15 @@ export async function postingException(clientId: string, row: Row, target: Targe
     const report = ctx.payrollReport ? await ctx.payrollReport(ym) : true;
     checked.push(report ? `A payroll report for ${ym} is on file.` : `No payroll report for ${ym} is on file.`);
     if (!report) return { reason: `Payroll: no payroll report (ADP register or journal) for ${ym} is on file to verify the wages, taxes and owner compensation in this withdrawal.`, checked };
-    // The report already recorded this month's wages and taxes (net pay through Net Pay Clearing):
-    // expensing the withdrawal too would count the payroll twice.
-    const { WAGE_EXPENSE } = await import("./payroll");
-    if (WAGE_EXPENSE(target) && ctx.payrollBooked && (await ctx.payrollBooked(ym))) {
-      checked.push(`The payroll report for ${ym} is already posted (wages and taxes recorded from the report).`);
-      return { reason: `Payroll: the ${ym} payroll report is already posted, so expensing this withdrawal to ${target.code} ${target.name} would count the payroll twice. It should clear 2205 Net Pay Clearing or 2200 Payroll Taxes Payable; its amount doesn't match the report exactly.`, checked };
+    // With the report on file, the payroll is recorded from the register: gross wages and employer
+    // taxes to expense, withholdings and employer taxes to Payroll Taxes Payable, net pay to Net Pay
+    // Clearing. The bank's withdrawals then clear those liabilities (Coetha matches them to the pay
+    // runs automatically). Expensing a withdrawal straight from the bank (an ADP tax debit to Officer
+    // Compensation, say) would misclassify it and count the payroll twice.
+    if (row.amountCents < 0 && target.type === "EXPENSE") {
+      const booked = ctx.payrollBooked ? await ctx.payrollBooked(ym) : false;
+      checked.push(booked ? `The payroll report for ${ym} is already posted (wages and taxes recorded from the report).` : `The ${ym} payroll is recorded from the report, not from the bank.`);
+      return { reason: booked ? `Payroll: the ${ym} payroll is recorded from the report, so this withdrawal clears 2205 Net Pay Clearing or 2200 Payroll Taxes Payable, not ${target.code} ${target.name} (posting it there would count the payroll twice); its amount doesn't match a pay run on the report exactly.` : `Payroll: the ${ym} payroll is recorded from the report (wages, withholdings, employer taxes and net pay), so this withdrawal clears against it rather than posting to ${target.code} ${target.name}; Coetha records it once the pay run is posted.`, checked };
     }
     // The owner is never assumed to be on W-2 payroll: only an S corporation pays its owner wages.
     // For a sole proprietor, single-member LLC or partnership, owner pay is a draw (or a guaranteed payment).
@@ -106,16 +109,11 @@ export async function postingContext(clientId: string, rows: Row[]) {
   const classified = !!profile?.taxClassification && profile.taxClassification !== "OTHER_REVIEW";
   const { classificationTimeline } = await import("./tax-classification");
   const classificationOn = await classificationTimeline(clientId);
-  const reports = new Map<string, boolean>();
-  const payrollReport = async (ym: string) => {
-    if (!reports.has(ym)) {
-      const from = new Date(`${ym}-01T00:00:00Z`), to = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 0));
-      const [y, m] = ym.split("-").map(Number);
-      const n = await prisma.document.count({ where: { clientId, deletedAt: null, docType: "PAYROLL_REPORT", OR: [{ year: y, month: m }, { periodStart: { lte: to }, periodEnd: { gte: from } }] } });
-      reports.set(ym, n > 0);
-    }
-    return reports.get(ym)!;
-  };
+  // The same payroll evidence the import, the checklist and Coetha's conversation use: a register
+  // covering several months covers each of its pay dates' months, wherever it was filed.
+  const { payrollMonthsOnFile } = await import("./payroll-evidence");
+  let onFile: Set<string> | null = null;
+  const payrollReport = async (ym: string) => (onFile ??= await payrollMonthsOnFile(clientId)).has(ym);
   const booked = new Map<string, boolean>();
   const payrollBooked = async (ym: string) => {
     if (!booked.has(ym)) {

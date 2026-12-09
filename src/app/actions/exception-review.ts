@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { requireUser } from "@/lib/auth/session";
 import { run, str, type ActionState } from "@/lib/action";
 import { ValidationError } from "@/lib/services/clients";
+import { consolidateReasons } from "@/lib/services/payroll-evidence";
 import { approveRows, askClientAbout, confirmNotDuplicate, saveVendorRule } from "@/lib/services/exception-review";
 
 const refresh = (clientId: string) => {
@@ -13,7 +14,7 @@ const refresh = (clientId: string) => {
 const summary = (res: { ok: boolean; message: string }[]) => {
   const ok = res.filter((r) => r.ok).length;
   const refused = res.filter((r) => !r.ok);
-  const why = [...new Set(refused.map((r) => r.message))].slice(0, 4).join(" · ");
+  const why = consolidateReasons(refused.map((r) => r.message)).slice(0, 4).join(" · ");
   return `Posted ${ok} of ${res.length}.${refused.length ? ` Not posted (${refused.length}): ${why}` : ""}`;
 };
 

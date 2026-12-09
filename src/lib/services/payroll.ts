@@ -317,13 +317,14 @@ export async function importPayrollRegister(actor: Actor, clientId: string, inpu
   const r = parse(file.grid, { preset: file.preset, mapping: file.mapping, defaultCheckDate: input.defaultCheckDate, headerRow: file.headerRow });
   if (input.cashAccountId && !(await prisma.ledgerAccount.count({ where: { id: input.cashAccountId, clientId, subtype: "BANK" } }))) throw new ValidationError("Choose one of this client's bank accounts.");
   const sha = createHash("sha256").update(input.bytes).digest("hex");
-  const last = r.payDates.at(-1)!.checkDate;
+  const first = r.payDates.map((p) => p.checkDate).sort()[0];
+  const last = r.payDates.map((p) => p.checkDate).sort().at(-1)!;
   const [y, m] = [Number(last.slice(0, 4)), Number(last.slice(5, 7))];
   // The same file again: keep the copy already saved (the vault stores each file once).
   let doc = await prisma.document.findFirst({ where: { clientId, deletedAt: null, file: { sha256: sha } }, select: { id: true } });
   if (!doc) {
     const period = await openWorkPeriod(actor, clientId, y, m);
-    doc = await staffUploadDocument(actor, { clientId, category: "BOOKKEEPING", title: `Payroll register — ${PAYROLL_SYSTEMS[provider as keyof typeof PAYROLL_SYSTEMS] ?? provider} — ${r.payDates[0].checkDate} to ${last}`, year: y, month: m, visibility: "STAFF_ONLY", periodId: period.id, docType: "PAYROLL_REPORT", bytes: input.bytes, originalName: input.fileName, allowSpreadsheet: true, notify: false });
+    doc = await staffUploadDocument(actor, { clientId, category: "BOOKKEEPING", title: `Payroll register — ${PAYROLL_SYSTEMS[provider as keyof typeof PAYROLL_SYSTEMS] ?? provider} — ${first} to ${last}`, year: y, month: m, coverage: { kind: first.slice(0, 7) === last.slice(0, 7) ? "MONTH" : "RANGE", year: y, month: first.slice(0, 7) === last.slice(0, 7) ? m : null, start: new Date(`${first.slice(0, 7)}-01T00:00:00Z`), end: new Date(Date.UTC(y, m, 0)) }, visibility: "STAFF_ONLY", periodId: period.id, docType: "PAYROLL_REPORT", bytes: input.bytes, originalName: input.fileName, allowSpreadsheet: true, notify: false });
   }
   const result = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"payroll:" + clientId}))`;

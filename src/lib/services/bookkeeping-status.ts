@@ -123,7 +123,7 @@ export async function bookkeepingStatus(actor: Actor, today = todayCentral()): P
         const [y, m] = k.split("-").map(Number);
         const from = new Date(`${k}-01T00:00:00Z`), to = new Date(Date.UTC(y, m, 0));
         const [docs, runs, posted] = await Promise.all([
-          prisma.document.count({ where: { clientId, deletedAt: null, docType: "PAYROLL_REPORT", OR: [{ year: y, month: m }, { periodStart: { lte: to }, periodEnd: { gte: from } }] } }),
+          import("./payroll-evidence").then(({ payrollReportOnFile }) => payrollReportOnFile(clientId, k)).then((on) => (on ? 1 : 0)),
           prisma.payrollRun.count({ where: { clientId, checkDate: { gte: from, lte: to }, status: { notIn: ["VOID", "VOIDED", "DELETED"] } } }),
           prisma.journalLine.count({ where: { entry: { clientId, date: { gte: from, lte: to } }, account: { type: "EXPENSE", OR: [{ name: { contains: "payroll", mode: "insensitive" } }, { name: { contains: "wages", mode: "insensitive" } }] } } }),
         ]);
