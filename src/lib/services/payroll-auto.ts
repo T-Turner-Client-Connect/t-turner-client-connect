@@ -251,11 +251,15 @@ export async function payrollEvidenceGaps(clientId: string, now = new Date()) {
     .filter((r) => PAYROLL_DESC.test(r.description) && !/\b(fees?|service\s*charge)\b/i.test(r.description));
   const missing = new Map<string, number>();
   const unmatched: typeof rows = [];
-  const openRuns = new Set((await prisma.payrollRun.findMany({ where: { clientId, status: { not: "DISCARDED" }, journalEntryId: null }, select: { checkDate: true } })).map((r) => r.checkDate.toISOString().slice(0, 7)));
+  const allRuns = await prisma.payrollRun.findMany({ where: { clientId, status: { not: "DISCARDED" } }, select: { checkDate: true, journalEntryId: true } });
+  const runMonths = new Set(allRuns.map((r) => r.checkDate.toISOString().slice(0, 7)));
+  const openRuns = new Set(allRuns.filter((r) => !r.journalEntryId).map((r) => r.checkDate.toISOString().slice(0, 7)));
   for (const r of rows) {
     const ym = r.date.toISOString().slice(0, 7);
     if (!months.has(ym)) missing.set(ym, (missing.get(ym) ?? 0) + 1);
-    else if (!openRuns.has(ym)) unmatched.push(r);
+    // Only where the register's pay runs are recorded and all posted (a report filed as a document
+    // only is posted from the bank as before, so its rows aren't "unmatched").
+    else if (runMonths.has(ym) && !openRuns.has(ym)) unmatched.push(r);
   }
   return { missingMonths: [...missing.keys()].sort(), missingRows: [...missing.values()].reduce((a, b) => a + b, 0), unmatched };
 }

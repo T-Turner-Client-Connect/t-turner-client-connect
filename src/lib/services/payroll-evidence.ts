@@ -96,6 +96,10 @@ export type DirectPayrollPosting = { txnId: string; entryId: string; date: strin
 export async function directPayrollPostings(clientId: string): Promise<DirectPayrollPosting[]> {
   const months = await payrollMonthsOnFile(clientId);
   if (!months.size) return [];
+  // Wage and payroll-tax expense posted from the bank is a problem only where the register's pay
+  // runs record that month's payroll; owner compensation from the bank is reviewed in every month
+  // a payroll report covers.
+  const runMonths = new Set((await prisma.payrollRun.findMany({ where: { clientId, status: { not: "DISCARDED" } }, select: { checkDate: true } })).map((r) => r.checkDate.toISOString().slice(0, 7)));
   const { OWNER_WAGE_GL } = await import("./coetha-daily");
   const { WAGE_EXPENSE } = await import("./payroll");
   const rows = await prisma.bankTransaction.findMany({ where: { clientId, status: "POSTED", amountCents: { lt: 0 }, journalEntryId: { not: null } }, select: { id: true, date: true, amountCents: true, description: true, journalEntryId: true } });
@@ -106,7 +110,7 @@ export async function directPayrollPostings(clientId: string): Promise<DirectPay
   for (const l of lines) if (WAGE_EXPENSE(l.account) || OWNER_WAGE_GL.test(l.account.name)) byEntry.set(l.entryId, l.account);
   const reviewed = new Set((await prisma.auditLog.findMany({ where: { clientId, action: "payroll.direct_posting_reviewed" }, select: { entityId: true } })).map((a) => a.entityId));
   return inMonths
-    .filter((r) => byEntry.has(r.journalEntryId!) && !reviewed.has(r.id))
+    .filter((r) => byEntry.has(r.journalEntryId!) && !reviewed.has(r.id) && (OWNER_WAGE_GL.test(byEntry.get(r.journalEntryId!)!.name) || runMonths.has(r.date.toISOString().slice(0, 7))))
     .map((r) => { const a = byEntry.get(r.journalEntryId!)!; return { txnId: r.id, entryId: r.journalEntryId!, date: r.date.toISOString().slice(0, 10), amountCents: r.amountCents, description: r.description, account: `${a.code} ${a.name}`, owner: OWNER_WAGE_GL.test(a.name) }; })
     .sort((a, b) => a.date.localeCompare(b.date));
 }

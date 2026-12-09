@@ -161,6 +161,19 @@ describe("one annual ADP register supports every payroll month it contains", () 
     expect(await prisma.payrollRun.count({ where: { clientId: w.biz.id } })).toBe(9);
   });
 
+  it("with the report filed only as a document (no pay runs), payroll posts from the bank as before, but a payroll-tax withdrawal never goes to Officer Compensation", async () => {
+    const w = await world();
+    const wages = await prisma.ledgerAccount.create({ data: { clientId: w.biz.id, code: "7010", name: "Wages & Salaries", type: "EXPENSE" } });
+    const net = await w.bankRow("2026-09-15", -150_000, "ADP WAGE PAY (pretend)");
+    const tax = await w.bankRow("2026-09-15", -40_000, "ADP TAX (pretend)");
+    const gate = await postingGate(w.biz.id, [{ rowId: net.id, accountId: wages.id }, { rowId: tax.id, accountId: w.officer.id }], NOW);
+    expect(gate.get(net.id) ?? null).toBeNull();
+    expect(gate.get(tax.id)).toMatch(/payroll tax payment, not the owner's pay/);
+    // Nothing imported, so no "unmatched" summary and no audit for wage postings from the bank.
+    await categorizeBankTransaction(w.tabitha, w.biz.id, net.id, { accountId: wages.id });
+    expect(await directPayrollPostings(w.biz.id)).toEqual([]);
+  });
+
   it("says one reason once for many entries", () => {
     const msgs = MONTHS.flatMap((m) => [1, 2].map(() => `Payroll: no payroll report (ADP register or journal) for 2026-${m} is on file to verify the wages.`));
     const out = consolidateReasons(msgs);

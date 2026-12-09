@@ -42,7 +42,7 @@ export type PostingException = { reason: string; checked: string[] };
  * (null: routine, posted under her standing authorization whatever the amount), and what Coetha
  * checked in the client's records before deciding it is one.
  */
-export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; payrollBooked?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean>; classificationOn?: (d: Date) => string | null }): Promise<PostingException | null> {
+export async function postingException(clientId: string, row: Row, target: Target, ctx: { twins: Map<string, Set<string>>; classified: boolean; classification?: string | null; payrollReport?: (ym: string) => Promise<boolean>; payrollBooked?: (ym: string) => Promise<boolean>; payrollRuns?: (ym: string) => Promise<boolean>; connectedTwice?: (row: Row) => Promise<boolean>; classificationOn?: (d: Date) => string | null }): Promise<PostingException | null> {
   const checked = ["The bank account is verified (from its statement, or from bank records when the bank supplies none).", `Coetha's classification is ${target ? `${target.code} ${target.name}` : "missing"} at high confidence.`];
   const copies = row.providerId ? ctx.twins.get(row.providerId)?.size ?? 1 : 1;
   checked.push(copies > 1 ? `The bank's transaction ID appears under ${copies} GL accounts.` : "Not a duplicate: the bank's transaction ID is stored once.");
@@ -80,10 +80,23 @@ export async function postingException(clientId: string, row: Row, target: Targe
     // Clearing. The bank's withdrawals then clear those liabilities (Coetha matches them to the pay
     // runs automatically). Expensing a withdrawal straight from the bank (an ADP tax debit to Officer
     // Compensation, say) would misclassify it and count the payroll twice.
-    if (row.amountCents < 0 && target.type === "EXPENSE") {
+    const fromRegister = ctx.payrollRuns ? await ctx.payrollRuns(ym) : false;
+    if (row.amountCents < 0 && target.type === "EXPENSE" && !fromRegister && /\b(TAX|EFTPS|USATAXPYMT|IRS|941|940|FUTA|SUTA)\b/i.test(row.description) && OWNER_WAGE_GL.test(target.name)) {
+      // A payroll-tax withdrawal pays taxes, not the owner: never officer compensation.
+      checked.push("The withdrawal is a payroll tax payment.");
+      return { reason: `Payroll: ${row.date.toISOString().slice(0, 10)} is a payroll tax payment, not the owner's pay, so it doesn't go to ${target.code} ${target.name}; it belongs to payroll tax expense or Payroll Taxes Payable, as the payroll report splits it.`, checked };
+    }
+    if (row.amountCents < 0 && target.type === "EXPENSE" && fromRegister) {
       const booked = ctx.payrollBooked ? await ctx.payrollBooked(ym) : false;
       checked.push(booked ? `The payroll report for ${ym} is already posted (wages and taxes recorded from the report).` : `The ${ym} payroll is recorded from the report, not from the bank.`);
       return { reason: booked ? `Payroll: the ${ym} payroll is recorded from the report, so this withdrawal clears 2205 Net Pay Clearing or 2200 Payroll Taxes Payable, not ${target.code} ${target.name} (posting it there would count the payroll twice); its amount doesn't match a pay run on the report exactly.` : `Payroll: the ${ym} payroll is recorded from the report (wages, withholdings, employer taxes and net pay), so this withdrawal clears against it rather than posting to ${target.code} ${target.name}; Coetha records it once the pay run is posted.`, checked };
+    }
+    // Report on file as a document only: the report's payroll already posted (net pay through Net
+    // Pay Clearing) means expensing the withdrawal too would count the payroll twice.
+    const { WAGE_EXPENSE } = await import("./payroll");
+    if (WAGE_EXPENSE(target) && ctx.payrollBooked && (await ctx.payrollBooked(ym))) {
+      checked.push(`The payroll report for ${ym} is already posted (wages and taxes recorded from the report).`);
+      return { reason: `Payroll: the ${ym} payroll report is already posted, so expensing this withdrawal to ${target.code} ${target.name} would count the payroll twice. It should clear 2205 Net Pay Clearing or 2200 Payroll Taxes Payable; its amount doesn't match the report exactly.`, checked };
     }
     // The owner is never assumed to be on W-2 payroll: only an S corporation pays its owner wages.
     // For a sole proprietor, single-member LLC or partnership, owner pay is a draw (or a guaranteed payment).
@@ -114,6 +127,9 @@ export async function postingContext(clientId: string, rows: Row[]) {
   const { payrollMonthsOnFile } = await import("./payroll-evidence");
   let onFile: Set<string> | null = null;
   const payrollReport = async (ym: string) => (onFile ??= await payrollMonthsOnFile(clientId)).has(ym);
+  // Months whose pay runs are in the system (imported from the register): payroll is recorded from them.
+  let runMonths: Set<string> | null = null;
+  const payrollRuns = async (ym: string) => (runMonths ??= new Set((await prisma.payrollRun.findMany({ where: { clientId, status: { not: "DISCARDED" } }, select: { checkDate: true } })).map((r) => r.checkDate.toISOString().slice(0, 7)))).has(ym);
   const booked = new Map<string, boolean>();
   const payrollBooked = async (ym: string) => {
     if (!booked.has(ym)) {
@@ -135,7 +151,7 @@ export async function postingContext(clientId: string, rows: Row[]) {
     const same = await prisma.bankTransaction.findMany({ where: { clientId, providerAccountId: { in: others }, date: row.date, amountCents: row.amountCents, status: { not: "EXCLUDED" } }, select: { description: true } });
     return same.some((x) => normDesc(x.description) === normDesc(row.description));
   };
-  return { twins, classified, classification: profile?.taxClassification ?? null, classificationOn, payrollReport, payrollBooked, connectedTwice };
+  return { twins, classified, classification: profile?.taxClassification ?? null, classificationOn, payrollReport, payrollBooked, payrollRuns, connectedTwice };
 }
 
 /**
