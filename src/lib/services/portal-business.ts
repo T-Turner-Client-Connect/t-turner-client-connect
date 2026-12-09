@@ -199,7 +199,7 @@ export async function businessDashboardFor(clientId: string, month: string | nul
   type Change = { income: number | null; expenses: number | null; net: number | null };
   // Year to date: the released months of the selected year through the selected month. The change
   // is against the same months a year earlier, only when every one of those months was released too.
-  type Ytd = { year: number; months: number; income: number; expenses: number; net: number; change: Change };
+  type Ytd = { year: number; months: number; first: string | null; last: string | null; partial: boolean; income: number; expenses: number; net: number; change: Change };
   let figures: null | { income: number; expenses: number; net: number; change: Change; perf: Perf[]; ytd: Ytd } = null;
   const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { clientId: true } });
   if (book && isReleased) {
@@ -227,6 +227,11 @@ export async function businessDashboardFor(clientId: string, month: string | nul
       ytd: {
         year: sy,
         months: ytdRows.length,
+        // Released months only: when earlier months of the year aren't released, the total covers
+        // just the released ones, and the dashboard says which.
+        first: ytdRows[0]?.month ?? null,
+        last: ytdRows[ytdRows.length - 1]?.month ?? null,
+        partial: ytdRows.length < sm,
         income: ytd.income,
         expenses: ytd.expenses,
         net: ytd.income - ytd.expenses,
