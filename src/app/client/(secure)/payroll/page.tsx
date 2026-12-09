@@ -21,5 +21,5 @@ export default async function PortalPayroll({ searchParams }: { searchParams: Pr
   const section = requests ? <PortalPayrollRequests clientId={current.clientId} r={requests} linkFor={linkFor} readOnly={v.readOnly} /> : null;
   if (!current.canViewBookkeeping) return <>{section}{!section && <NotBusinessNotice />}</>;
   const d = user ? await portalPayrollPage(user, current.clientId) : await payrollPageFor(current.clientId, { ...OWNER_PREVIEW_PERMS, ...current }, null);
-  return <>{section}<PayrollPageView d={d} back={`/client?account=${current.clientId}`} linkFor={linkFor} /></>;
+  return <>{section}<PayrollPageView d={d} back={`/client?account=${current.clientId}`} linkFor={linkFor} readOnly={v.readOnly} /></>;
 }

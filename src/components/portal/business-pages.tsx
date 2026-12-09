@@ -11,6 +11,8 @@ import { CLIENT_INVOICE_STATUS, type clientInvoicingFor } from "@/lib/services/p
 import { requestCustomerInvoiceAction } from "@/app/actions/portal-invoicing";
 import { previewFormAction } from "@/app/actions/preview";
 import { PreviewDisabled } from "@/components/portal/preview-off";
+import { PayrollChangeForm } from "@/components/portal/payroll-change-form";
+import { submitPayrollChangeAction } from "@/app/actions/payroll-taxes-portal";
 import { PageBanner } from "./luxury";
 import { NeedList } from "./business-dashboard";
 
@@ -83,7 +85,7 @@ export function NotBusinessNotice() {
 
 // --- Payroll ---------------------------------------------------------------------------------------
 
-export function PayrollPageView({ d, linkFor, back }: { d: Payroll; linkFor: (id: string) => string; back: string | null }) {
+export function PayrollPageView({ d, linkFor, back, readOnly }: { d: Payroll; linkFor: (id: string) => string; back: string | null; readOnly?: boolean }) {
   const p = d.profile;
   return (
     <Shell icon={UsersRound} title="Payroll" subtitle={`${d.client.name} — your pay schedule, pay history and payroll reports.`} back={back} testId="payroll-page">
@@ -121,6 +123,72 @@ export function PayrollPageView({ d, linkFor, back }: { d: Payroll; linkFor: (id
           <p className="mt-3 text-xs text-slate-600">Pay dates follow your payroll frequency from the pay date on file with our office.</p>
         </div>
       </section>
+
+      {d.canSeePayroll && d.ytd && (
+        <section className={card} data-testid="payroll-ytd">
+          <h2 className={h2}><Wallet className="size-5 text-gold-600" aria-hidden /> Year to date — {d.ytd.year}</h2>
+          {d.ytd.employees.length ? (
+            <>
+              <p className="mt-1 text-sm text-slate-600">{d.ytd.payDates} pay date{d.ytd.payDates === 1 ? "" : "s"} through {dayLabel(d.ytd.through!)}, from the payroll reports our office recorded.</p>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4" data-testid="payroll-ytd-totals">
+                {[["Total gross pay", d.ytd.totals.grossCents], ["Taxes withheld from pay", d.ytd.totals.withheldCents], ["Employer payroll taxes", d.ytd.totals.employerTaxCents], ["Net pay to employees", d.ytd.totals.netPayCents]].map(([label, cents]) => (
+                  <div key={label as string} className="rounded-xl bg-ivory-50 px-3 py-3 ring-1 ring-ivory-200">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-navy-800">{label}</p>
+                    <p className="font-serif text-lg font-bold text-navy-900">{usdc(cents as number)}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full min-w-[640px] text-sm" data-testid="payroll-ytd-employees">
+                  <thead><tr className="border-b border-ivory-200 text-left text-xs uppercase tracking-wide text-slate-600"><th className="py-2 pr-3">Employee</th><th className="py-2 pr-3 text-right">Pay dates</th><th className="py-2 pr-3 text-right">Gross pay</th><th className="py-2 pr-3 text-right">Taxes withheld</th><th className="py-2 pr-3 text-right">Deductions</th><th className="py-2 pr-3 text-right">Net pay</th><th className="py-2 text-right">Employer taxes</th></tr></thead>
+                  <tbody>
+                    {d.ytd.employees.map((e) => (
+                      <tr key={e.name} className="border-b border-ivory-100">
+                        <td className="py-2 pr-3 font-semibold text-navy-900">{e.name}</td>
+                        <td className="py-2 pr-3 text-right">{e.payDates}</td>
+                        <td className="py-2 pr-3 text-right">{usdc(e.grossCents)}</td>
+                        <td className="py-2 pr-3 text-right">{usdc(e.withheldCents)}</td>
+                        <td className="py-2 pr-3 text-right">{usdc(e.deductionsCents)}</td>
+                        <td className="py-2 pr-3 text-right">{usdc(e.netPayCents)}</td>
+                        <td className="py-2 text-right">{usdc(e.employerTaxCents)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            <Empty testId="payroll-ytd-empty">Year-to-date pay appears here as soon as our office records this year&apos;s payroll reports.</Empty>
+          )}
+        </section>
+      )}
+
+      {d.canSeePayroll && d.profile && (
+        <section className={card} data-testid="payroll-changes">
+          <h2 className={h2}><MessageSquarePlus className="size-5 text-gold-600" aria-hidden /> Payroll changes</h2>
+          <p className="mt-1 text-sm text-slate-600">Need to add an employee, change a pay rate, report hours or a bonus, or change the schedule? Send it here. Our payroll team is notified right away and makes the change with {d.profile.provider ?? "your payroll provider"}.</p>
+          {d.canRequestChanges ? (
+            <div className="mt-3"><PreviewDisabled readOnly={readOnly}><PayrollChangeForm action={readOnly ? previewFormAction : submitPayrollChangeAction.bind(null, d.client.id)} /></PreviewDisabled></div>
+          ) : (
+            <p className="mt-3 rounded-lg bg-ivory-50 px-3 py-2 text-sm text-navy-800" data-testid="payroll-changes-no-access">Your login can see payroll but can&apos;t send changes. The account owner can ask our office to add payroll access.</p>
+          )}
+          {d.changes.length > 0 && (
+            <ul className="mt-4 divide-y divide-ivory-200" data-testid="payroll-change-list">
+              {d.changes.map((c) => (
+                <li key={c.id} className="flex flex-wrap items-start justify-between gap-2 py-2.5 text-sm">
+                  <span className="min-w-0">
+                    <span className="font-semibold text-navy-900">{c.kind}{c.employeeName ? ` — ${c.employeeName}` : ""}</span>
+                    {c.effectiveDate && <span className="text-slate-600"> · effective {dayLabel(c.effectiveDate)}</span>}
+                    <span className="block text-slate-700">{c.details}</span>
+                    {c.officeNote && <span className="block text-slate-600">Office note: {c.officeNote}</span>}
+                  </span>
+                  <Badge tone={c.status === "DONE" ? "green" : c.status === "DECLINED" ? "red" : "gold"}>{c.statusLabel}</Badge>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {d.canSeePayroll ? (
         <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">

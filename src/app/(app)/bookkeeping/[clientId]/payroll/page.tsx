@@ -6,7 +6,8 @@ import { prisma } from "@/lib/prisma";
 import { ActionForm } from "@/components/action-form";
 import { Button, Card, Field, Notice, PageHeader } from "@/components/ui";
 import { payDateAction } from "@/app/actions/business-overview";
-import { payrollSetupAction, staffNotifyChannelAction } from "@/app/actions/payroll";
+import { payrollChangeStatusAction, payrollSetupAction, staffNotifyChannelAction } from "@/app/actions/payroll";
+import { payrollChangesFor } from "@/lib/services/payroll-change-requests";
 import { PAYROLL_FREQUENCIES } from "@/lib/services/bookkeeping-clients";
 import { PAYROLL_ACCESS } from "@/lib/services/bookkeeping-profile";
 import { canUseLedger } from "@/lib/services/ledger";
@@ -38,7 +39,8 @@ export default async function PayrollPage({ params }: { params: Promise<{ client
       </>
     );
   }
-  const [schedule, history, ledgerOk, manager, approvers, apiConn, banks] = await Promise.all([
+  const [changes, schedule, history, ledgerOk, manager, approvers, apiConn, banks] = await Promise.all([
+    payrollChangesFor(clientId, 30),
     payrollSchedule(clientId),
     payHistory(clientId, 26),
     canUseLedger(actor, clientId),
@@ -57,6 +59,32 @@ export default async function PayrollPage({ params }: { params: Promise<{ client
   return (
     <>
       <PageHeader title="Payroll" subtitle={client.businessName || client.displayName} />
+      {changes.length > 0 && (
+        <Card title="Payroll change requests from the client" className="mb-4">
+          <ul className="divide-y divide-ivory-200" data-testid="staff-payroll-changes">
+            {changes.map((c) => (
+              <li key={c.id} className="grid gap-2 py-3 text-sm md:grid-cols-[minmax(0,1fr)_auto]">
+                <div className="min-w-0">
+                  <p className="font-semibold text-navy-900">{c.kind}{c.employeeName ? ` — ${c.employeeName}` : ""}{c.effectiveDate ? ` · effective ${c.effectiveDate}` : ""}</p>
+                  <p className="text-slate-700">{c.details}</p>
+                  <p className="text-xs text-slate-500">Sent {dayOf(c.sentAt.toISOString().slice(0, 10))}{c.by ? ` by ${c.by}` : ""} · {c.statusLabel}{c.emailed ? "" : " · office email not delivered"}{c.officeNote ? ` · Note: ${c.officeNote}` : ""}</p>
+                </div>
+                {c.status !== "DONE" && c.status !== "DECLINED" && (
+                  <ActionForm action={payrollChangeStatusAction.bind(null, clientId, c.id)} className="flex flex-wrap items-center gap-2">
+                    <select className="input" name="status" defaultValue={c.status === "SUBMITTED" ? "IN_PROGRESS" : "DONE"}>
+                      <option value="IN_PROGRESS">In progress</option>
+                      <option value="DONE">Done</option>
+                      <option value="DECLINED">Not made</option>
+                    </select>
+                    <input className="input" name="note" placeholder="Note for the client (required for Not made)" maxLength={500} />
+                    <Button type="submit">Save</Button>
+                  </ActionForm>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
       <div className="grid gap-4 lg:grid-cols-3">
         <Card title="Payroll provider" className="lg:col-span-1">
           <ActionForm action={payrollSetupAction.bind(null, clientId)} className="space-y-3" >

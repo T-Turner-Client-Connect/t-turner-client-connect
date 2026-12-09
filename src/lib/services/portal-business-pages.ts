@@ -12,6 +12,7 @@ import { clientReceivableWhere } from "./documents";
 import { RUN_STATUS } from "@/lib/payroll/fields";
 import { yearEndChecklist } from "./portal-business";
 import { todayCentral } from "./square-billing";
+import { summarizePayrollYtd } from "@/lib/payroll-ytd";
 
 /**
  * The client portal's business pages behind the dashboard cards: Payroll, Business Licenses and
@@ -69,7 +70,10 @@ export function upcomingPayDates(known: string | null, frequency: string | null,
 export async function payrollPageFor(clientId: string, viewer: DocViewer, portalUserId: string | null, today = todayCentral()) {
   const client = await prisma.client.findUniqueOrThrow({ where: { id: clientId }, select: { id: true, displayName: true, businessName: true, bookkeepingProfile: { select: { payroll: true, payrollProvider: true, payrollFrequency: true, payrollPayDate: true, payrollAccessStatus: true } } } });
   const p = client.bookkeepingProfile;
-  const known = p?.payrollPayDate ? ymd(p.payrollPayDate) : null;
+  // The pay date on file; without one, the latest pay run the office recorded (an imported ADP
+  // register) anchors the schedule, so it appears as soon as payroll is in Client Connect.
+  const latestRun = p?.payroll && !p.payrollPayDate ? await prisma.payrollRun.findFirst({ where: { clientId, status: { in: [...PAID_RUN_STATUSES] } }, orderBy: { checkDate: "desc" }, select: { checkDate: true } }) : null;
+  const known = p?.payrollPayDate ? ymd(p.payrollPayDate) : latestRun ? ymd(latestRun.checkDate) : null;
   const profile = p?.payroll
     ? {
         provider: p.payrollProvider,
@@ -81,12 +85,15 @@ export async function payrollPageFor(clientId: string, viewer: DocViewer, portal
       }
     : null;
   const canSeePayroll = viewer.canViewPayroll !== false;
-  const [runs, docs] = canSeePayroll
+  const year = Number(today.slice(0, 4));
+  const [runs, docs, ytd, changes] = canSeePayroll
     ? await Promise.all([
         prisma.payrollRun.findMany({ where: { clientId, status: { in: [...CLIENT_RUN_STATUSES] } }, orderBy: [{ checkDate: "desc" }, { createdAt: "desc" }], take: 24, select: { id: true, checkDate: true, status: true, provider: true } }),
         prisma.document.findMany({ where: visibleDocs(clientId, viewer, portalUserId, PAYROLL_DOC_WHERE), orderBy: [{ year: "desc" }, { month: "desc" }, { createdAt: "desc" }], take: 100, select: DOC_SELECT }),
+        payrollYtdFor(clientId, year),
+        (await import("./payroll-change-requests")).payrollChangesFor(clientId),
       ])
-    : [[], []];
+    : [[], [], null, []];
   return {
     client: { id: client.id, name: client.businessName || client.displayName },
     profile,
@@ -94,7 +101,27 @@ export async function payrollPageFor(clientId: string, viewer: DocViewer, portal
     canSeePayroll,
     history: runs.map((r) => ({ id: r.id, payDate: ymd(r.checkDate), status: RUN_STATUS[r.status as keyof typeof RUN_STATUS] ?? r.status, past: ymd(r.checkDate) <= today })),
     documents: docs.map(docRow),
+    /** Year to date, per employee and in total, from the paid pay runs' employee lines. */
+    ytd,
+    /** Payroll change requests the client sent, with the office's status. */
+    changes,
+    /** This login may send payroll change requests (payroll uploaders and approvers). */
+    canRequestChanges: !!portalUserId && !!profile && (await (await import("./payroll-taxes")).mayUploadHours(portalUserId, clientId).catch(() => false)),
   };
+}
+
+/** Pay runs that were paid: what year-to-date pay counts. */
+const PAID_RUN_STATUSES = ["SUBMITTED", "PROCESSED"] as const;
+
+/** Year-to-date pay for one business and year, from each paid run's current version. */
+export async function payrollYtdFor(clientId: string, year: number) {
+  const runs = await prisma.payrollRun.findMany({
+    where: { clientId, status: { in: [...PAID_RUN_STATUSES] }, checkDate: { gte: new Date(`${year}-01-01T00:00:00Z`), lte: new Date(`${year}-12-31T00:00:00Z`) }, currentVersionId: { not: null } },
+    select: { checkDate: true, currentVersionId: true },
+  });
+  const versions = runs.length ? await prisma.payrollRunVersion.findMany({ where: { id: { in: runs.map((r) => r.currentVersionId!) } }, select: { id: true, lines: true } }) : [];
+  const linesOf = new Map(versions.map((v) => [v.id, v.lines]));
+  return summarizePayrollYtd(year, runs.map((r) => ({ payDate: ymd(r.checkDate), lines: linesOf.get(r.currentVersionId!) ?? [] })));
 }
 
 export async function portalPayrollPage(user: PortalActor, clientId: string) {
