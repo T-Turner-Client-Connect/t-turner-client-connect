@@ -18,7 +18,7 @@ import { BRIEFING_CHAT } from "./coetha-chat";
 export { BRIEFING_CHAT };
 export const BRIEFING_POSTED = "coetha.briefing_posted";
 /** Tabitha's answers and decisions: new work for Coetha's next pass over the business. */
-export const DECISION_ACTIONS = ["business.tax_classification_set", "business.tax_election_recorded", "business.tax_election_cancelled", "business_owner.added", "business_owner.updated", "business_owner.archived", "coetha.memory_added", "coetha.memory_removed", "coetha.decisions_approved", "exceptions.approved", "ledger.rule_updated", "payroll.report_issue_resolved", "coetha.row_hold_released"];
+export const DECISION_ACTIONS = ["business.tax_classification_set", "business.tax_election_recorded", "business.tax_election_cancelled", "business_owner.added", "business_owner.updated", "business_owner.archived", "coetha.memory_added", "coetha.memory_removed", "coetha.decisions_approved", "exceptions.approved", "ledger.rule_updated", "payroll.report_issue_resolved", "payroll.direct_posting_reviewed", "coetha.row_hold_released"];
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const monthName = (y: number, m: number) => `${MONTHS[m - 1]} ${y}`;
@@ -39,17 +39,21 @@ export async function decisionsNeeded(clientId: string, now = new Date()): Promi
   if (unverified.length) out.push({ key: "accounts", text: `${unverified.length} bank or card account${unverified.length === 1 ? " isn't" : "s aren't"} verified as this business's (${unverified.slice(0, 3).map((a) => `${a.nickname || a.institution || "account"}${a.last4 ? ` ••${a.last4}` : ""}`).join(", ")}), so nothing from ${unverified.length === 1 ? "it" : "them"} posts.`, answer: `Tell me whose ${unverified.length === 1 ? "account it is" : "accounts they are"} and I'll check the evidence, or open [Banking](${base}/banking).` });
 
   // Rows Coetha couldn't post, by reason (the posting gate wrote why on each).
+  const payrollOn = !!(await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { payroll: true } }))?.payroll;
   const props = await prisma.coethaProposal.findMany({ where: { clientId, status: "PROPOSED", kind: "CATEGORY" }, select: { payload: true } });
   const reasons = new Map<string, number>();
   for (const p of props) {
     const r = (p.payload as { exception?: { reason?: string } } | null)?.exception?.reason;
-    if (r) reasons.set(r.split(":")[0], (reasons.get(r.split(":")[0]) ?? 0) + 1);
+    // Payroll holds are said once below, from the payroll evidence (not row by row here).
+    if (r && !(payrollOn && r.startsWith("Payroll:"))) reasons.set(r.split(":")[0], (reasons.get(r.split(":")[0]) ?? 0) + 1);
   }
   // Transactions Coetha couldn't identify from the records (no confident category, nothing in her
   // notes or rules): she asks about each one by date, amount and description.
   const { DAILY_CONFIDENCE } = await import("./coetha-daily");
   const confident = new Set((await prisma.coethaProposal.findMany({ where: { clientId, status: "PROPOSED", kind: "CATEGORY", confidence: { gte: DAILY_CONFIDENCE }, bankTransactionId: { not: null } }, select: { bankTransactionId: true } })).map((p) => p.bankTransactionId!));
-  const unclear = (await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", flag: null, date: { lt: new Date(now.getTime() - 2 * 86_400_000) } }, orderBy: { date: "asc" }, take: 500, select: { id: true, date: true, amountCents: true, description: true } })).filter((r) => !confident.has(r.id));
+  // Payroll withdrawals aren't "unidentified": they're recorded from the payroll register (below).
+  const { PAYROLL_DESC } = await import("./coetha-daily");
+  const unclear = (await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", flag: null, date: { lt: new Date(now.getTime() - 2 * 86_400_000) } }, orderBy: { date: "asc" }, take: 500, select: { id: true, date: true, amountCents: true, description: true } })).filter((r) => !confident.has(r.id) && !(payrollOn && r.amountCents < 0 && PAYROLL_DESC.test(r.description)));
   if (unclear.length) {
     const guesses = new Map((await prisma.coethaProposal.findMany({ where: { clientId, status: "PROPOSED", kind: "CATEGORY", bankTransactionId: { in: unclear.map((u) => u.id) } }, select: { bankTransactionId: true, payload: true } })).map((p) => [p.bankTransactionId!, (p.payload as { accountName?: string; accountCode?: string } | null) ?? null]));
     const usd = (c: number) => `${c < 0 ? "-" : ""}$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -64,7 +68,15 @@ export async function decisionsNeeded(clientId: string, now = new Date()): Promi
   }
   if (heldByYou) out.push({ key: "held", text: `${heldByYou} transaction${heldByYou === 1 ? " is" : "s are"} on hold at your instruction.`, answer: "Tell me when to release them and how to treat them." });
 
-  const { payrollExceptions } = await import("./payroll-auto");
+  const { payrollExceptions, payrollEvidenceGaps } = await import("./payroll-auto");
+  if (payrollOn) {
+    const { directPayrollPostings, describeDirectPostings, monthRange } = await import("./payroll-evidence");
+    const direct = await directPayrollPostings(clientId).catch(() => []);
+    if (direct.length) out.push({ key: "payroll_audit", text: `Payroll audit: ${describeDirectPostings(direct)}. The register records wages, withholdings, employer taxes and net pay separately, so ${direct.length === 1 ? "this entry is" : "these entries are"} either misclassified or would count the payroll twice.${direct.some((d) => d.owner) ? " Owner pay is recorded as wages only for an S corporation, so I'm holding further owner payroll until you confirm the business's tax classification for that period." : ""}`, answer: "Tell me the business's tax classification for that period and whether to keep those entries as posted or correct them to the register's split. I'll record your answer and prepare any correction." });
+    const gaps = await payrollEvidenceGaps(clientId, now).catch(() => null);
+    if (gaps?.missingMonths.length) out.push({ key: "payroll_reports", text: `I can't record ${gaps.missingRows} payroll withdrawal${gaps.missingRows === 1 ? "" : "s"} yet: no payroll report covers ${monthRange(gaps.missingMonths)}.`, answer: "If the report is already in the client's documents, tell me which file and I'll file it for those months (one register can cover the whole year). Otherwise I'll draft the request for your approval." });
+    if (gaps?.unmatched.length) out.push({ key: "payroll_unmatched", text: `${gaps.unmatched.length} payroll withdrawal${gaps.unmatched.length === 1 ? " doesn't" : "s don't"} match a pay run on the register exactly (${gaps.unmatched.slice(0, 4).map((r) => `${r.date.toISOString().slice(0, 10)} $${(Math.abs(r.amountCents) / 100).toFixed(2)} "${r.description.slice(0, 40)}"`).join("; ")}).`, answer: "Tell me what each one covers (for example a quarterly tax payment or a garnishment) and I'll record it against the right liability." });
+  }
   const pay = await payrollExceptions(clientId).catch(() => []);
   if (pay.length) out.push({ key: "payroll", text: `${pay.length} payroll item${pay.length === 1 ? "" : "s"} need${pay.length === 1 ? "s" : ""} a decision: ${pay.slice(0, 3).map((p) => `${p.title} (${p.reason.slice(0, 120)})`).join("; ")}.`, answer: `Ask me about them here, or open [Payroll](${base}/payroll).` });
 

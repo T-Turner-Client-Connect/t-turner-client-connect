@@ -137,18 +137,31 @@ async function applyUpdate(actor: Actor, clientId: string, u: Update): Promise<s
  * uploaded in Ask Coetha) as the month's payroll report: the same record, labeled, dated to the
  * month and kept staff-only. The Monthly Progress "Payroll data received" line then shows it.
  */
+const minDate = (a: Date, b: Date) => (a < b ? a : b);
+const maxDate = (a: Date, b: Date) => (a > b ? a : b);
+
 export async function filePayrollReport(actor: Actor, clientId: string, documentId: string, ym: string, note: string | null = null, opts: { shareWithClient?: boolean } = {}): Promise<string> {
   // Tabitha's rule: payroll reports go to the client's Payroll page, month by month (shared unless said otherwise).
   const share = opts.shareWithClient !== false;
   if (!monthOk(ym)) return "Give the payroll month as YYYY-MM.";
   const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { payroll: true } });
   if (!profile?.payroll) return "Payroll isn't turned on for this business, so there's no payroll line to clear.";
-  const doc = await prisma.document.findFirst({ where: { id: documentId, clientId, deletedAt: null }, select: { id: true, docType: true, category: true, title: true } });
+  const doc = await prisma.document.findFirst({ where: { id: documentId, clientId, deletedAt: null }, select: { id: true, docType: true, category: true, title: true, year: true, month: true, periodStart: true, periodEnd: true, visibility: true, publishedAt: true } });
   if (!doc) return "That file isn't on file for this business.";
   if (doc.category === "IDENTITY") return "That file can't be filed as a payroll report.";
   if (doc.docType && doc.docType !== "BK_OTHER" && doc.docType !== "PAYROLL_REPORT") return "That file is already filed as something else.";
   const { y, m, from, to } = monthBounds(ym);
-  await prisma.document.update({ where: { id: doc.id }, data: { category: "BOOKKEEPING", docType: "PAYROLL_REPORT", visibility: share ? "PUBLISHED" : "STAFF_ONLY", publishedAt: share ? new Date() : null, title: `Payroll report — ${ym}`, year: y, month: m, periodStart: from, periodEnd: to, reportPeriodType: "MONTH" } });
+  if (doc.docType === "PAYROLL_REPORT") {
+    // One register can cover a whole year: filing it for another month widens the period it
+    // supports and never moves it out of the months it already covers (same file, same record).
+    const had = doc.periodStart && doc.periodEnd ? { from: doc.periodStart, to: doc.periodEnd } : doc.year && doc.month ? monthBounds(`${doc.year}-${String(doc.month).padStart(2, "0")}`) : null;
+    const start = had ? minDate(had.from, from) : from;
+    const end = had ? maxDate(had.to, to) : to;
+    const single = start.getTime() === from.getTime() && end.getTime() === to.getTime();
+    await prisma.document.update({ where: { id: doc.id }, data: { periodStart: start, periodEnd: end, reportPeriodType: single ? "MONTH" : null, ...(share && doc.visibility !== "PUBLISHED" ? { visibility: "PUBLISHED", publishedAt: doc.publishedAt ?? new Date() } : {}) } });
+  } else {
+    await prisma.document.update({ where: { id: doc.id }, data: { category: "BOOKKEEPING", docType: "PAYROLL_REPORT", visibility: share ? "PUBLISHED" : "STAFF_ONLY", publishedAt: share ? new Date() : null, title: `Payroll report — ${ym}`, year: y, month: m, periodStart: from, periodEnd: to, reportPeriodType: "MONTH" } });
+  }
   await audit(prisma, { actorId: actor.id, action: "coetha.checklist_payroll_received", entityType: "Document", entityId: doc.id, clientId, details: { month: ym, note } });
   return `Filed as the ${ym} payroll report${share ? " and shared on the client's Payroll page" : " (office only)"}: ${doc.title}`;
 }

@@ -103,7 +103,9 @@ export async function monthlyChecklist(clientId: string, year: number, month: nu
 
   if (profile?.payroll) {
     const prDocs = await prisma.document.findMany({ where: { clientId, deletedAt: null, docType: "PAYROLL_REPORT", OR: [{ periodId: period?.id ?? "-" }, { year, month }, { periodStart: { lte: to }, periodEnd: { gte: from } }] }, select: { createdAt: true }, orderBy: { createdAt: "desc" } });
-    const pr = prDocs.length;
+    // The same payroll evidence the posting safeguards use (an annual register covers every month in it).
+    const { payrollReportOnFile } = await import("./payroll-evidence");
+    const pr = prDocs.length || ((await payrollReportOnFile(clientId, `${year}-${String(month).padStart(2, "0")}`)) ? 1 : 0);
     // Payroll already in the books for the month also counts: a pay run (imported register) or
     // posted payroll entries (wages / payroll taxes accounts).
     const [runs, posted] = pr ? [0, 0] : await Promise.all([
@@ -323,7 +325,7 @@ export async function closeSatisfiedRequests(clientId: string, year: number, mon
   for (const r of open) {
     const kind = r.draftKey!.split(":")[0];
     let outcome: "ACCEPTED" | "CANCELLED" | null = null, reason = "";
-    if (kind === "payroll" && (await onFile("PAYROLL_REPORT"))) { outcome = "ACCEPTED"; reason = `The ${ym} payroll report is on file.`; }
+    if (kind === "payroll" && (await (await import("./payroll-evidence")).payrollReportOnFile(clientId, ym))) { outcome = "ACCEPTED"; reason = `The ${ym} payroll report is on file.`; }
     else if (kind === "merchant" && (await onFile("MERCHANT_STATEMENT"))) { outcome = "ACCEPTED"; reason = `The ${ym} merchant statement is on file.`; }
     else if (kind === "receipts" && !t.big.length) { outcome = "CANCELLED"; reason = "None of the purchases it asked about is still waiting: each was posted from the records."; }
     else if (kind === "deposits" && !t.deposits.length) { outcome = "CANCELLED"; reason = "None of the deposits it asked about is still waiting: each was posted from the records."; }
@@ -400,8 +402,8 @@ export async function runWorkflowMonitor(actor: Actor | null, clientId: string, 
     const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId } });
     // Payroll reports.
     if (profile?.payroll) {
-      const pr = await prisma.document.count({ where: { clientId, deletedAt: null, docType: "PAYROLL_REPORT", OR: [{ year, month }, { periodStart: { lte: to }, periodEnd: { gte: from } }] } });
-      if (!pr) await draft({ kind: "MONTHLY", docType: "PAYROLL_REPORT", start: `${ym}-01`, end: monthEnd(year, month), draftKey: `payroll:${ym}`, title: `Payroll reports${profile.payrollProvider ? ` (${profile.payrollProvider})` : ""} — ${ml}`, reason: `Needed to record ${ml} payroll: the payroll register and tax liability reports for each pay date.` });
+      const { payrollReportOnFile } = await import("./payroll-evidence");
+      if (!(await payrollReportOnFile(clientId, ym))) await draft({ kind: "MONTHLY", docType: "PAYROLL_REPORT", start: `${ym}-01`, end: monthEnd(year, month), draftKey: `payroll:${ym}`, title: `Payroll reports${profile.payrollProvider ? ` (${profile.payrollProvider})` : ""} — ${ml}`, reason: `Needed to record ${ml} payroll: the payroll register and tax liability reports for each pay date.` });
     }
     const { big, deposits, transfers } = await monthTriggers(clientId, from, to);
     const list = (xs: typeof big) => xs.slice(0, 10).map((x) => `${ymdOf(x.date)} ${usd(x.amountCents)} “${x.description}” (${x.account.name})`).join("; ");

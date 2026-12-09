@@ -49,6 +49,16 @@ export const OWNER_DECISION_TOOLS = [
     description: "Close a payroll report issue Tabitha has dealt with or told you to set aside (by the report's document id from payroll_exceptions), with her note.",
     input_schema: { type: "object" as const, properties: { documentId: { type: "string" }, note: { type: "string" }, quote: quoteProp }, required: ["documentId", "note", "quote"] },
   },
+  {
+    name: "payroll_audit",
+    description: "List payroll withdrawals already posted straight from the bank to wage, officer-compensation or payroll-tax expense in months the payroll register covers (each is misclassified or would count payroll twice; owner payroll waits while any owner entry is open). Read-only.",
+    input_schema: { type: "object" as const, properties: {} },
+  },
+  {
+    name: "review_payroll_audit",
+    description: "Record Tabitha's answer on the payroll audit: outcome 'keep' (the entries stay as posted) or 'corrected' (after the correcting entry is prepared with prepare_decisions). txnIds from payroll_audit; leave empty for all of them. Nothing posted is changed or deleted by this.",
+    input_schema: { type: "object" as const, properties: { outcome: { type: "string", enum: ["keep", "corrected"] }, txnIds: { type: "array", items: { type: "string" } }, note: { type: "string" }, quote: quoteProp }, required: ["outcome", "note", "quote"] },
+  },
 ];
 export const OWNER_DECISION_TOOL_NAMES = new Set(OWNER_DECISION_TOOLS.map((t) => t.name));
 
@@ -62,6 +72,10 @@ export async function runOwnerDecisionTool(actor: Actor, clientId: string, name:
   if (name === "payroll_exceptions") {
     const { payrollExceptions } = await import("./payroll-auto");
     return { items: await payrollExceptions(clientId) };
+  }
+  if (name === "payroll_audit") {
+    const { directPayrollPostings } = await import("./payroll-evidence");
+    return { items: await directPayrollPostings(clientId) };
   }
   const quote = str(i.quote);
   if (!currentQuestion || !saidByTabitha(quote, [currentQuestion])) return { done: false, problem: "Nothing was recorded: quote Tabitha's own words from her current message that make this decision. If she hasn't said it, ask her." };
@@ -103,6 +117,14 @@ export async function runOwnerDecisionTool(actor: Actor, clientId: string, name:
         const { resolveReportIssue } = await import("./payroll-auto");
         await resolveReportIssue(actor, clientId, str(i.documentId), str(i.note));
         return { done: true };
+      }
+      case "review_payroll_audit": {
+        const outcome = str(i.outcome);
+        if (outcome !== "keep" && outcome !== "corrected") return { done: false, problem: "Say whether the entries stay as posted (keep) or were corrected." };
+        const { reviewDirectPostings } = await import("./payroll-evidence");
+        const ids = Array.isArray(i.txnIds) ? i.txnIds.map(String) : [];
+        const n = await reviewDirectPostings(actor, clientId, ids, outcome, str(i.note));
+        return { done: true, reviewed: n, note: "Recorded. Owner payroll from the register resumes on my next pass once nothing is left to review." };
       }
     }
     return { done: false, problem: "Unknown decision." };

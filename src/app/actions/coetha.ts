@@ -9,6 +9,7 @@ import { approveCoethaProposal, decideCoethaProposals, rejectCoethaProposal, run
 import { setOwnerSwitch, SWITCH_LABEL, type OwnerSwitch } from "@/lib/services/owner-switches";
 import { clearCoethaOptOut, setCoethaOptOut } from "@/lib/services/coetha-opt-out";
 import { askCoetha } from "@/lib/services/coetha-chat";
+import { consolidateReasons } from "@/lib/services/payroll-evidence";
 
 const refresh = (clientId: string) => {
   revalidatePath(`/bookkeeping/${clientId}/coetha`);
@@ -58,7 +59,7 @@ export async function bulkCoethaAction(clientId: string, _prev: ActionState, fd:
     refresh(clientId);
     const done = results.filter((r) => r.result !== "SKIPPED").length;
     const skipped = results.filter((r) => r.result === "SKIPPED");
-    return `${decision === "APPROVE" ? "Approved" : "Rejected"} ${done} of ${results.length}.${skipped.length ? ` Not done: ${skipped.map((s) => s.message).filter((m, i, a) => a.indexOf(m) === i).join(" ")}` : ""}`;
+    return `${decision === "APPROVE" ? "Approved" : "Rejected"} ${done} of ${results.length}.${skipped.length ? ` Not done: ${consolidateReasons(skipped.map((s) => s.message ?? "").filter(Boolean)).join(" ")}` : ""}`;
   });
 }
 
@@ -80,7 +81,7 @@ export async function applyDecisionsAction(clientId: string, _prev: ActionState,
     revalidatePath(`/bookkeeping/${clientId}`);
     const done = results.filter((r) => r.result !== "SKIPPED").length;
     const skipped = results.filter((r) => r.result === "SKIPPED");
-    const why = skipped.length ? ` Not done (left on the card): ${skipped.map((s) => s.message).filter((m, i, a) => a.indexOf(m) === i).join(" ")}` : "";
+    const why = skipped.length ? ` Not done (left on the card): ${consolidateReasons(skipped.map((s) => s.message ?? "").filter(Boolean)).join(" ")}` : "";
     return remove ? `Removed ${done} from the card; nothing was posted.${why}` : `Posted ${done} of ${results.length} to the books. The ledger, statements and review counts are updated.${why}`;
   });
 }

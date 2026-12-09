@@ -109,7 +109,18 @@ export async function payrollPostingIssue(clientId: string, runId: string): Prom
   const { classificationTimeline } = await import("./tax-classification");
   const cls = (await classificationTimeline(clientId))(run.checkDate);
   if (!cls || cls === "OTHER_REVIEW") return { reason: "The business's tax classification isn't set, so whether an owner on this register is paid W-2 wages or a draw can't be decided." };
-  if (cls === "FORM_1120S") return null; // An S corporation pays its shareholder-employees W-2 wages (posted as officer compensation).
+  if (cls === "FORM_1120S") {
+    // An S corporation pays its shareholder-employees W-2 wages (posted as officer compensation),
+    // but not while owner pay already posted straight from the bank is still unreviewed: that
+    // coding rests on the classification and would also count the owner's pay twice.
+    const { officerGrossCents } = await import("./payroll");
+    if (run.currentVersionId && (await officerGrossCents(clientId, run.currentVersionId, run.checkDate)) > 0) {
+      const { directPayrollPostings, describeDirectPostings } = await import("./payroll-evidence");
+      const open = (await directPayrollPostings(clientId)).filter((d) => d.owner);
+      if (open.length) return { reason: `Owner payroll waits: ${describeDirectPostings(open)}. Confirm the business's tax classification for that period and whether those entries stay as posted or are corrected; then Coetha records owner pay from the register.` };
+    }
+    return null;
+  }
   const owners = await prisma.businessOwner.findMany({ where: { clientId, archivedAt: null }, select: { contact: { select: { name: true } } } });
   if (!owners.length) return { reason: `The business's owners aren't recorded, so Coetha can't confirm that no one on this register is an owner (under ${cls === "SCHEDULE_C" ? "Schedule C" : cls === "FORM_1065" ? "Form 1065" : cls} an owner isn't paid W-2 wages). Record the owners in Owner's Office → Business access.` };
   const lines = await prisma.payrollRunLine.findMany({ where: { versionId: run.currentVersionId ?? "-" }, select: { employeeName: true } });
@@ -184,6 +195,38 @@ export async function clearPayrollBankRows(actor: Actor, clientId: string, opts:
   return { posted: res.filter((r) => r.ok).length, refused: res.filter((r) => !r.ok).map((r) => ({ txnId: r.txnId, message: r.message })) };
 }
 
+/**
+ * Payroll entries that can't post the way they were drafted come off the cards: a payroll
+ * withdrawal drafted to an expense account in a month the register covers is recorded from the
+ * register instead, and one in a month with no report on file waits for the report. Each draft is
+ * marked superseded with the reason (never deleted); the bank row stays waiting, and Coetha's
+ * update says once, for all of them, what is needed.
+ */
+export async function retireBlockedPayrollDrafts(actor: Actor, clientId: string) {
+  const { DECISIONS_MODEL } = await import("./coetha-decisions");
+  // Entries on the Apply These Decisions card (Coetha's own suggestions are re-made each run, so they
+  // are left alone; her update reports their payroll holds once).
+  const drafts = await prisma.coethaProposal.findMany({ where: { clientId, kind: "CATEGORY", status: "PROPOSED", model: DECISIONS_MODEL, bankTransactionId: { not: null } }, select: { id: true, bankTransactionId: true, payload: true } });
+  if (!drafts.length) return 0;
+  const rows = new Map((await prisma.bankTransaction.findMany({ where: { id: { in: drafts.map((d) => d.bankTransactionId!) }, status: "UNREVIEWED", amountCents: { lt: 0 } }, select: { id: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, accountId: true } })).map((r) => [r.id, r]));
+  const mine = drafts.filter((d) => rows.has(d.bankTransactionId!));
+  if (!mine.length) return 0;
+  const accounts = new Map((await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true } })).map((a) => [a.id, a]));
+  const { postingContext, postingException } = await import("./coetha-daily");
+  const ctx = await postingContext(clientId, mine.map((d) => rows.get(d.bankTransactionId!)!));
+  let retired = 0;
+  for (const d of mine) {
+    const target = accounts.get(String((d.payload as { accountId?: string } | null)?.accountId ?? ""));
+    if (!target) continue;
+    const ex = await postingException(clientId, rows.get(d.bankTransactionId!)!, target, ctx);
+    if (!ex?.reason.startsWith("Payroll:") || /tax classification/.test(ex.reason)) continue; // a classification question stays Tabitha's decision
+    const r = await prisma.coethaProposal.updateMany({ where: { id: d.id, status: "PROPOSED" }, data: { status: "SUPERSEDED", decisionNote: ex.reason.slice(0, 500) } });
+    retired += r.count;
+  }
+  if (retired) await audit(prisma, { actorId: actor.id, action: "payroll.drafts_retired", entityType: "Client", entityId: clientId, clientId, details: { retired } });
+  return retired;
+}
+
 /** The whole payroll pass for one client (daily bookkeeping step). */
 export async function runPayrollForClient(actor: Actor, clientId: string, opts: { now?: Date } = {}) {
   const profile = await prisma.bookkeepingProfile.findUnique({ where: { clientId }, select: { payroll: true } });
@@ -191,7 +234,34 @@ export async function runPayrollForClient(actor: Actor, clientId: string, opts: 
   const imp = await autoImportPayrollReports(actor, clientId);
   const post = await autoPostPayroll(actor, clientId);
   const clear = await clearPayrollBankRows(actor, clientId, opts);
-  return { imported: imp.imported, reportIssues: imp.issues, runsPosted: post.posted, runsHeld: post.held.length, rowsCleared: clear.posted };
+  const retired = await retireBlockedPayrollDrafts(actor, clientId);
+  return { imported: imp.imported, reportIssues: imp.issues, runsPosted: post.posted, runsHeld: post.held.length, rowsCleared: clear.posted, draftsRetired: retired };
+}
+
+/**
+ * Payroll withdrawals still waiting, said once: months with no payroll report on file, and
+ * withdrawals in covered months that don't match a pay run on the register exactly (after Coetha's
+ * matching pass, and once the month's pay runs are all posted).
+ */
+export async function payrollEvidenceGaps(clientId: string, now = new Date()) {
+  const { PAYROLL_DESC } = await import("./coetha-daily");
+  const { payrollMonthsOnFile } = await import("./payroll-evidence");
+  const months = await payrollMonthsOnFile(clientId);
+  const rows = (await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED", flag: null, amountCents: { lt: 0 }, date: { lt: new Date(now.getTime() - 7 * 86_400_000) } }, select: { id: true, date: true, amountCents: true, description: true } }))
+    .filter((r) => PAYROLL_DESC.test(r.description) && !/\b(fees?|service\s*charge)\b/i.test(r.description));
+  const missing = new Map<string, number>();
+  const unmatched: typeof rows = [];
+  const allRuns = await prisma.payrollRun.findMany({ where: { clientId, status: { not: "DISCARDED" } }, select: { checkDate: true, journalEntryId: true } });
+  const runMonths = new Set(allRuns.map((r) => r.checkDate.toISOString().slice(0, 7)));
+  const openRuns = new Set(allRuns.filter((r) => !r.journalEntryId).map((r) => r.checkDate.toISOString().slice(0, 7)));
+  for (const r of rows) {
+    const ym = r.date.toISOString().slice(0, 7);
+    if (!months.has(ym)) missing.set(ym, (missing.get(ym) ?? 0) + 1);
+    // Only where the register's pay runs are recorded and all posted (a report filed as a document
+    // only is posted from the bank as before, so its rows aren't "unmatched").
+    else if (runMonths.has(ym) && !openRuns.has(ym)) unmatched.push(r);
+  }
+  return { missingMonths: [...missing.keys()].sort(), missingRows: [...missing.values()].reduce((a, b) => a + b, 0), unmatched };
 }
 
 // --- Exceptions -----------------------------------------------------------------------------
