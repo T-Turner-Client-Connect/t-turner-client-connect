@@ -59,7 +59,11 @@ export async function postingException(clientId: string, row: Row, target: Targe
   // check), which no payroll report covers: posted there, a row is payroll only when the bank's
   // description says so. A wage-only account is payroll whatever the description.
   const wageAccount = PAYROLL_GL.test(target.name) && !/contract\s*labou?r|contractor/i.test(target.name);
-  if ((PAYROLL_DESC.test(row.description) || wageAccount) && !processingFee) {
+  // Money coming in pays no one: a customer's or insurer's deposit whose description happens to say
+  // "Payroll" (e.g. "Alfa Insurance C Payroll") is income, not wages. Only a withdrawal is payroll by
+  // its description; anything posted to a wage account is still payroll whichever way it moved.
+  const payrollWithdrawal = row.amountCents < 0 && PAYROLL_DESC.test(row.description);
+  if ((payrollWithdrawal || wageAccount) && !processingFee) {
     // The classification in force on the row's date: a dated election (e.g. S corporation from
     // 2027-01-01) never applies to earlier activity.
     const cls = ctx.classificationOn ? ctx.classificationOn(row.date) : ctx.classification ?? null;

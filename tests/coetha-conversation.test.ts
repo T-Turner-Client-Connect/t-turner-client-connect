@@ -144,6 +144,18 @@ describe("contract labor on a combined Payroll & Contract Labor account", () => 
   });
 });
 
+describe("a deposit whose description says Payroll", () => {
+  it("is income, not payroll: it posts without the tax classification or a payroll report; withdrawals and wage accounts still wait", async () => {
+    const { postingException } = await import("@/lib/services/coetha-daily");
+    const income = { id: "i", code: "4000", name: "Sales / Service Income", type: "INCOME", subtype: null };
+    const ctx = { twins: new Map(), classified: false, classification: null, payrollReport: async () => false };
+    const row = (amountCents: number, description: string) => ({ id: "r", date: new Date("2026-12-07T00:00:00Z"), amountCents, description, providerId: null, accountId: "b" });
+    expect(await postingException("c", row(1927541, "Direct Deposit Fictional Insurance Co Payroll"), income, ctx)).toBeNull();
+    expect((await postingException("c", row(-1927541, "FICTIONAL CO PAYROLL"), { ...income, code: "6000", name: "Office Expense", type: "EXPENSE" }, ctx))?.reason).toMatch(/tax classification isn't set/);
+    expect((await postingException("c", row(50000, "ADP REFUND"), { ...income, code: "7000", name: "Wages", type: "EXPENSE" }, ctx))?.reason).toMatch(/tax classification isn't set/);
+  });
+});
+
 describe("requests the records already answer are closed", () => {
   it("closes a drafted payroll request once the month's report is on file, and a receipts request once nothing it asked about is waiting", async () => {
     const w = await world();
