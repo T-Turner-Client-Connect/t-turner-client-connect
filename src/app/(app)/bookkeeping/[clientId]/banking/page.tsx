@@ -18,7 +18,7 @@ import { workMonth } from "@/lib/services/bookkeeping-clients";
 import { fmtDateTime } from "@/lib/format";
 import { monitorAccountAction, registerAccountAction, removeDuplicateAccountAction, sharedCardAction } from "@/app/actions/bk-workflow";
 import { canApproveCoethaWork } from "@/lib/auth/permissions";
-import { approveOwnershipAction } from "@/app/actions/account-ownership";
+import { approveOwnershipAction, confirmOwnershipAction } from "@/app/actions/account-ownership";
 import { OWNERSHIP_LABEL } from "@/lib/services/account-ownership";
 import { downloadToken } from "@/lib/services/documents";
 import { ManualBalancesSection } from "@/components/bk/manual-balances";
@@ -175,7 +175,13 @@ export default async function BankingPage({ params }: { params: Promise<{ client
                       {owner && r.ownershipStatus !== "VERIFIED" && (
                         <details className="mt-2 rounded-lg border border-gold-300 bg-ivory-50 px-3 py-2 text-sm" data-testid="owner-verification">
                           <summary className="cursor-pointer font-semibold text-navy-900">Owner verification — approve from evidence you reviewed</summary>
-                          {evidenceDocs.length === 0 ? <p className="mt-2 text-navy-800">Upload the evidence (bank account-details screen, letter or screenshot) to this client&apos;s documents first.</p> : (
+                          <div className="mt-2 rounded-lg bg-white px-3 py-2" data-testid="owner-confirm">
+                            <p className="text-xs text-navy-800">You know this account: confirm it on your word. No upload is needed; your decision is recorded in the audit log.</p>
+                            <ActionForm action={confirmOwnershipAction.bind(null, clientId, r.id)} className="mt-1.5" confirm={`Confirm ${r.nickname || r.institution}${r.last4 ? ` ••${r.last4}` : ""} is ${biz}'s own account? Its activity can then be posted and reconciled.`}>
+                              <button type="submit" className={navyBtn} data-testid="confirm-ownership">It&apos;s the business&apos;s account</button>
+                            </ActionForm>
+                          </div>
+                          {evidenceDocs.length === 0 ? <p className="mt-2 text-xs text-navy-800">Or, to verify from evidence: upload the bank account-details screen, letter or screenshot to this client&apos;s documents first.</p> : (
                             <ActionForm action={approveOwnershipAction.bind(null, clientId, r.id)} className="mt-2 space-y-2" confirm={`Verify ${r.nickname || r.institution}${r.last4 ? ` ••${r.last4}` : ""} as ${biz}'s own account? This is recorded in the audit log with the evidence, and Coetha starts processing its supported transactions now.`}>
                               <label className="block text-xs">Evidence document
                                 <select className="input mt-0.5 py-1 text-sm" name="documentId" required defaultValue={(evidenceDocs.find((d) => d.bookkeepingAccountId === r.id) ?? evidenceDocs[0]).id}>

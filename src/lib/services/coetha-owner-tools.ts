@@ -40,6 +40,11 @@ export const OWNER_DECISION_TOOLS = [
     input_schema: { type: "object" as const, properties: { name: { type: "string" }, ownership: { type: "string", description: "e.g. 100%" }, title: { type: "string", description: "e.g. OWNER, MEMBER, PRESIDENT" }, quote: quoteProp }, required: ["name", "quote"] },
   },
   {
+    name: "confirm_account_ownership",
+    description: "Tabitha confirms that one of this client's bank or card accounts is the business's own (e.g. \"8352 is the business's account\"), exactly like \"It's the business's account\" on Owner's Office → Account verification. No document is needed: her word is the decision, recorded in the audit log. Identify the account by its last 4 digits (or its account id from verify_accounts). Then post and reconcile its supported activity in the same answer.",
+    input_schema: { type: "object" as const, properties: { last4: { type: "string", description: "The account's last 4 digits" }, accountId: { type: "string" }, quote: quoteProp }, required: ["quote"] },
+  },
+  {
     name: "payroll_exceptions",
     description: "List the payroll reports you couldn't import cleanly and the pay runs held from posting, each with why. Read-only.",
     input_schema: { type: "object" as const, properties: {} },
@@ -112,6 +117,16 @@ export async function runOwnerDecisionTool(actor: Actor, clientId: string, name:
         if (existing) return { done: false, problem: `${existing.contact.name} is already recorded as an owner.` };
         await saveBusinessOwner(actor, clientId, null, { name: nm, ownership: str(i.ownership) || null, title: str(i.title) || null });
         return { done: true, note: "Recorded on the business's owners; nothing was sent to them." };
+      }
+      case "confirm_account_ownership": {
+        const { prisma } = await import("@/lib/prisma");
+        const last4 = str(i.last4).replace(/\D/g, "").slice(-4);
+        const id = str(i.accountId);
+        const matches = await prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ...(id ? { id } : last4.length === 4 ? { last4 } : { id: "__none__" }) }, select: { id: true, institution: true, last4: true } });
+        if (matches.length !== 1) return { done: false, problem: matches.length ? `More than one of this client's accounts ends in ${last4}; name it by account id.` : "No account of this client matches; give its last 4 digits." };
+        const { decideAccountOwnership } = await import("./account-ownership");
+        await decideAccountOwnership(actor, matches[0].id, "VERIFIED", "confirmed by Tabitha in the Coetha chat");
+        return { done: true, account: `${matches[0].institution} ••${matches[0].last4 ?? "?"}`, note: "Verified as the business's own account on Tabitha's word (audited). Its activity can be posted and reconciled now." };
       }
       case "resolve_payroll_report": {
         const { resolveReportIssue } = await import("./payroll-auto");

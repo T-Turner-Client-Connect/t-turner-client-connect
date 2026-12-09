@@ -1,0 +1,119 @@
+# The project's own checks (README → "Checks"), run on GitHub for every pull request and every
+# change to main, exactly as they are run by hand:
+#   npm run lint && npm run typecheck && npm test && npm run build
+# Tests use a throwaway Postgres container inside each job (migrated with npm run db:migrate:local),
+# so runs never share a database and never reach production: no production secrets are given to
+# this workflow, and the test database is always localhost.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Fictional, local-only values. Real keys are never needed: tests stub every outside service.
+  APP_ENCRYPTION_KEY: ci-only-encryption-key-0123456789abcdef
+  NODE_OPTIONS: --max-old-space-size=6144
+
+jobs:
+  lint-typecheck:
+    name: Lint and typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci # also runs prisma generate (postinstall)
+      - run: npm run lint
+      - run: npm run typecheck
+
+  build:
+    name: Production build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: crm
+          POSTGRES_PASSWORD: crm
+          POSTGRES_DB: crm_build
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U crm -d crm_build"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DATABASE_URL: postgresql://crm:crm@localhost:5432/crm_build
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run db:migrate:local
+      - run: npm run build
+
+  tests:
+    name: Tests (shard ${{ matrix.shard }} of 2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: crm
+          POSTGRES_PASSWORD: crm
+          POSTGRES_DB: crm_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U crm -d crm_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # This job's own container: each shard has a separate database.
+      TEST_DATABASE_URL: postgresql://crm:crm@localhost:5432/crm_test
+      DATABASE_URL: postgresql://crm:crm@localhost:5432/crm_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Guard — tests only ever use this job's local database
+        run: |
+          case "$TEST_DATABASE_URL" in
+            postgresql://*@localhost:5432/*) echo "Test database is the job's own container." ;;
+            *) echo "Refusing: TEST_DATABASE_URL is not local." && exit 1 ;;
+          esac
+      - name: Migrate the test database (README → Checks)
+        run: npm run db:migrate:local
+      - name: Run the tests
+        run: npx vitest run --shard=${{ matrix.shard }}/2
+
+  required:
+    name: All checks passed
+    if: always()
+    needs: [lint-typecheck, build, tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every check must succeed
+        run: |
+          echo '${{ toJSON(needs) }}'
+          [ "${{ needs.lint-typecheck.result }}" = success ] && [ "${{ needs.build.result }}" = success ] && [ "${{ needs.tests.result }}" = success ]
