@@ -15,6 +15,8 @@ import { consolidateReasons, directPayrollPostings, payrollMonthsOnFile, reviewD
 import { filePayrollReport } from "@/lib/services/coetha-checklist";
 import { prepareDecisions } from "@/lib/services/coetha-decisions";
 import { decisionsNeeded } from "@/lib/services/coetha-briefing";
+import { monthlyChecklist } from "@/lib/services/monthly-workflow";
+import { businessOverview } from "@/lib/services/business-overview";
 
 // Fictional business, employees, figures and bank rows only. One ADP register covering January
 // through September 2026 (one pay date a month), built from the fictional sample register.
@@ -172,6 +174,18 @@ describe("one annual ADP register supports every payroll month it contains", () 
     // Nothing imported, so no "unmatched" summary and no audit for wage postings from the bank.
     await categorizeBankTransaction(w.tabitha, w.biz.id, net.id, { accountId: wages.id });
     expect(await directPayrollPostings(w.biz.id)).toEqual([]);
+  });
+
+  it("the Bookkeeping overview and monthly checklist open for every month the register covers (filed under one month only)", async () => {
+    const w = await world();
+    await autoImportPayrollReports(w.tabitha, w.biz.id);
+    // The register is filed under September with no period; January–August are covered by its pay runs.
+    for (const m of MONTHS) {
+      const c = await monthlyChecklist(w.biz.id, 2026, Number(m), { today: "2026-12-09" });
+      const item = c.items.find((i) => i.key === "PAYROLL")!;
+      expect(item.detail).not.toMatch(/no payroll report/i);
+      await expect(businessOverview(w.tabitha, w.biz.id, `2026-${m}`)).resolves.toBeTruthy();
+    }
   });
 
   it("says one reason once for many entries", () => {

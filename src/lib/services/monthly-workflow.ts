@@ -119,7 +119,9 @@ export async function monthlyChecklist(clientId: string, year: number, month: nu
     const unposted = monthRuns.filter((r) => !r.journalEntryId).length;
     const postedLines = pr && !monthRuns.length ? await prisma.journalLine.count({ where: { entry: { clientId, date: { gte: from, lte: to }, reversedBy: null, reversalOfId: null }, account: { type: "EXPENSE", OR: [{ name: { contains: "payroll", mode: "insensitive" } }, { name: { contains: "wages", mode: "insensitive" } }, { name: { contains: "officer", mode: "insensitive" } }] } } }) : 0;
     const used = pr ? (monthRuns.length ? unposted === 0 : postedLines > 0) : inBooks;
-    const recvd = pr ? `Received ${prDocs[0].createdAt.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/Chicago" })}` : "";
+    // A month covered by a register filed under another month (an annual register) has no document
+    // of its own to date: it says the register covers it.
+    const recvd = !pr ? "" : prDocs[0] ? `Received ${prDocs[0].createdAt.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/Chicago" })}` : "Covered by the payroll register on file";
     items.push({
       key: "PAYROLL", label: `Payroll recorded from the reports${profile.payrollProvider ? ` (${profile.payrollProvider})` : ""}`,
       state: used ? "DONE" : pr ? "IN_PROGRESS" : due ? "MISSING" : "NOT_DUE",
