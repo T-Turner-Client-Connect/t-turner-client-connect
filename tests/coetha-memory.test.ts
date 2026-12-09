@@ -5,7 +5,7 @@ import { createClient } from "@/lib/services/clients";
 import { importBankCsv, setupLedger } from "@/lib/services/ledger";
 import { setOwnerSwitch } from "@/lib/services/owner-switches";
 import { askCoetha } from "@/lib/services/coetha-chat";
-import { forgetNotes, memoryView, rememberNotes } from "@/lib/services/coetha-memory";
+import { firmInstructions, forgetForEveryBusiness, forgetNotes, memoryView, rememberForEveryBusiness, rememberNotes } from "@/lib/services/coetha-memory";
 
 // Fictional businesses only. A local stand-in for Anthropic's Messages API: a question starting
 // with "TOOL:" makes the stand-in call the named tool (if offered) with `toolInput`, then answer.
@@ -80,6 +80,31 @@ describe("What Coetha remembers for a business", () => {
     const again = await rememberNotes(s.tabitha, s.biz.id, [{ kind: "DECISION", text: "Check #184 ($580.85, W1) is a business license renewal; post it to 6195 Business Licenses & Permits." }]);
     expect(again).toMatchObject({ saved: [], skipped: 1 });
     expect((await memoryView(s.daria, s.biz.id)).map((m) => m.kind).sort()).toEqual(["DECISION", "HOLD"]);
+  });
+
+  it("an instruction for every client is saved once and sent with every business's questions; only Tabitha adds or removes it", async () => {
+    const s = await setup();
+    toolName = "remember_for_every_business";
+    toolInput = { instructions: ["W-2 payroll never goes to contract labor: gross wages to Wages, the employer's taxes to Payroll Taxes."] };
+    await askCoetha(s.tabitha, s.biz.id, "TOOL: for all my clients, W-2 payroll never goes to contract labor");
+    expect(JSON.parse(toolResults[0]).rememberedForEveryBusiness).toHaveLength(1);
+    // Both businesses' questions carry it, whoever asks.
+    for (const id of [s.biz.id, s.other.id]) {
+      sent = [];
+      await askCoetha(s.daria, id, "What's still open?");
+      expect(recordsOf(sent[0])).toContain("W-2 payroll never goes to contract labor");
+      expect(sent[0].tools!.map((t) => t.name)).not.toContain("remember_for_every_business");
+    }
+    await expect(rememberForEveryBusiness(s.daria, ["Something for everyone"])).rejects.toBeInstanceOf(ForbiddenError);
+    expect(await rememberForEveryBusiness(s.tabitha, ["W-2 payroll never goes to contract labor: gross wages to Wages, the employer's taxes to Payroll Taxes."])).toMatchObject({ saved: [], skipped: 1 });
+    const [rule] = await firmInstructions();
+    await expect(forgetForEveryBusiness(s.daria, [rule.id])).rejects.toBeInstanceOf(ForbiddenError);
+    expect(await forgetForEveryBusiness(s.tabitha, [rule.id])).toBe(1);
+    expect(await firmInstructions()).toHaveLength(0);
+    expect(await prisma.coethaFirmInstruction.count()).toBe(1);
+    sent = [];
+    await askCoetha(s.daria, s.other.id, "What's still open?");
+    expect(recordsOf(sent[0])).not.toContain("W-2 payroll never goes to contract labor");
   });
 
   it("a released hold is forgotten (kept in history), and only Tabitha can remove notes", async () => {

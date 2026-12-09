@@ -62,6 +62,38 @@ export async function memoryView(actor: Actor, clientId: string) {
   return notes.map((n) => ({ id: n.id, kind: n.kind as MemoryKind, label: MEMORY_KINDS[n.kind as MemoryKind] ?? n.kind, text: n.text, createdAt: n.createdAt }));
 }
 
+// --- Standing instructions for every business --------------------------------------------------------
+
+const MAX_FIRM = 100;
+
+/** Tabitha's standing instructions for every business (oldest first). */
+export async function firmInstructions() {
+  return prisma.coethaFirmInstruction.findMany({ where: { removedAt: null }, orderBy: { createdAt: "asc" }, take: MAX_FIRM });
+}
+
+/** Saves standing instructions for every business (Tabitha only). Exact repeats aren't saved twice. */
+export async function rememberForEveryBusiness(actor: Actor, texts: string[]) {
+  await assertCanApproveCoethaWork(actor);
+  const clean = texts.map((t) => scrub(String(t ?? ""), MAX_TEXT).trim()).filter((t) => t.length >= 3).slice(0, 20);
+  if (!clean.length) throw new ValidationError("There's nothing to remember.");
+  const existing = await firmInstructions();
+  const have = new Set(existing.map((m) => m.text.toLowerCase()));
+  const fresh = [...new Set(clean)].filter((t) => !have.has(t.toLowerCase()));
+  if (existing.length + fresh.length > MAX_FIRM) throw new ValidationError(`Coetha keeps at most ${MAX_FIRM} instructions for every business; remove some first.`);
+  const saved = [];
+  for (const text of fresh) saved.push(await prisma.coethaFirmInstruction.create({ data: { text, createdById: actor.id } }));
+  if (saved.length) await audit(prisma, { actorId: actor.id, action: "coetha.firm_instruction_added", entityType: "CoethaFirmInstruction", entityId: saved[0].id, details: { ids: saved.map((m) => m.id), count: saved.length } });
+  return { saved, skipped: clean.length - fresh.length };
+}
+
+/** Removes standing instructions for every business (Tabitha only); they're kept in history. */
+export async function forgetForEveryBusiness(actor: Actor, ids: string[]) {
+  await assertCanApproveCoethaWork(actor);
+  const r = await prisma.coethaFirmInstruction.updateMany({ where: { id: { in: ids }, removedAt: null }, data: { removedAt: new Date(), removedById: actor.id } });
+  if (r.count) await audit(prisma, { actorId: actor.id, action: "coetha.firm_instruction_removed", entityType: "CoethaFirmInstruction", entityId: ids[0] ?? "", details: { ids, count: r.count } });
+  return r.count;
+}
+
 // --- Coetha's tools (offered only when Tabitha is asking) -------------------------------------------
 
 export const MEMORY_TOOLS = [
@@ -78,6 +110,17 @@ export const MEMORY_TOOLS = [
     },
   },
   {
+    name: "remember_for_every_business",
+    description:
+      "Save a standing instruction Tabitha gives for EVERY business, not just this one (she says \"for all my clients\", \"every account\", \"always\", \"from now on\"), e.g. \"W-2 payroll never goes to contract labor: net pay and employee withholdings to Wages, the employer's share to Payroll Taxes\". One short, self-contained sentence each, with no client names, amounts or W-references. It is applied for every business from then on. Something about this business only goes to remember instead.",
+    input_schema: { type: "object" as const, properties: { instructions: { type: "array", items: { type: "string" } } }, required: ["instructions"] },
+  },
+  {
+    name: "forget_for_every_business",
+    description: "Remove standing instructions for every business (by their id from standingInstructionsForEveryBusiness) that Tabitha changed or withdrew. Save the new version with remember_for_every_business.",
+    input_schema: { type: "object" as const, properties: { ids: { type: "array", items: { type: "string" } } }, required: ["ids"] },
+  },
+  {
     name: "forget",
     description: "Remove remembered notes (by their id from the memory list) that Tabitha changed or that no longer apply, for example a hold she released. Save the new version with remember.",
     input_schema: { type: "object" as const, properties: { ids: { type: "array", items: { type: "string" } } }, required: ["ids"] },
@@ -85,8 +128,13 @@ export const MEMORY_TOOLS = [
 ];
 
 export async function runMemoryTool(actor: Actor, clientId: string, name: string, input: unknown) {
-  const q = (input && typeof input === "object" ? input : {}) as { notes?: { kind: string; text: string }[]; ids?: string[] };
+  const q = (input && typeof input === "object" ? input : {}) as { notes?: { kind: string; text: string }[]; ids?: string[]; instructions?: string[] };
   try {
+    if (name === "remember_for_every_business") {
+      const r = await rememberForEveryBusiness(actor, Array.isArray(q.instructions) ? q.instructions.map(String) : []);
+      return { rememberedForEveryBusiness: r.saved.map((m) => ({ id: m.id, text: m.text })), alreadyRemembered: r.skipped };
+    }
+    if (name === "forget_for_every_business") return { removed: await forgetForEveryBusiness(actor, Array.isArray(q.ids) ? q.ids.map(String) : []) };
     if (name === "remember") {
       const r = await rememberNotes(actor, clientId, Array.isArray(q.notes) ? q.notes : []);
       return { remembered: r.saved.map((m) => ({ id: m.id, kind: m.kind, text: m.text })), alreadyRemembered: r.skipped };

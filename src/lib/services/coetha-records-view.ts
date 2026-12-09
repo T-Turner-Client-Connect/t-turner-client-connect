@@ -94,14 +94,15 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const fStatus = new Map(fRows.map((r) => [r.id, r.status]));
   const { groupOf, GROUP_LABEL } = await import("./coetha-reading");
 
-  const { activeMemory } = await import("./coetha-memory");
-  const memory = await activeMemory(clientId);
+  const { activeMemory, firmInstructions } = await import("./coetha-memory");
+  const [memory, firm] = await Promise.all([activeMemory(clientId), firmInstructions()]);
   // Ask Client: what is already asked (never ask twice) and what the client answered (evidence only).
   const { clientResponsesForCoetha } = await import("./ask-client");
   const asked = await prisma.documentRequest.findMany({ where: { clientId, askClient: true, status: { in: ["DRAFT", "OPEN"] } }, orderBy: { createdAt: "asc" }, take: 60, select: { title: true, status: true } });
   const answers = await clientResponsesForCoetha(clientId);
   return {
     rememberedForThisBusiness: memory.map((m) => ({ id: m.id, kind: m.kind, note: m.text, since: ymdOf(m.createdAt) })),
+    standingInstructionsForEveryBusiness: firm.map((m) => ({ id: m.id, instruction: m.text, since: ymdOf(m.createdAt) })),
     askClient: {
       alreadyAsked: asked.map((a) => ({ item: scrub(a.title, 200), status: a.status === "DRAFT" ? "draft, waiting on Tabitha" : "sent, waiting on the client" })),
       clientAnswers: answers.map((a) => ({ ...a, request: scrub(a.request, 200), clientExplanation: a.clientExplanation ? scrub(a.clientExplanation, 1200) : null })),

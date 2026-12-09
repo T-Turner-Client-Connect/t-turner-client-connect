@@ -5119,6 +5119,20 @@ model YearEndFiling {
 /// Coetha answers from that client's de-identified books only; a reply never changes anything.
 /// What Coetha remembers for one business: Tabitha's decisions, standing instructions and holds,
 /// so she never has to say them again. Only Tabitha adds or removes; removed notes are kept.
+/// Standing instructions Tabitha gives Coetha for EVERY business ("W-2 payroll never goes to
+/// contract labor"). Sent with every question for every business; a business's own remembered
+/// notes (CoethaMemory) win where they conflict. Removed ones are kept (removedAt).
+model CoethaFirmInstruction {
+  id          String    @id @default(cuid())
+  text        String
+  createdById String
+  createdAt   DateTime  @default(now())
+  removedAt   DateTime?
+  removedById String?
+
+  @@index([removedAt])
+}
+
 model CoethaMemory {
   id          String     @id @default(cuid())
   clientId    String
