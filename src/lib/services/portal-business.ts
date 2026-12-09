@@ -197,25 +197,30 @@ export async function businessDashboardFor(clientId: string, month: string | nul
   // Figures: released months only, from the books (which are closed once Tabitha approves).
   type Perf = { month: string; income: number; expenses: number };
   type Change = { income: number | null; expenses: number | null; net: number | null };
-  // Year to date: the released months of the selected year through the selected month. The change
-  // is against the same months a year earlier, only when every one of those months was released too.
+  // Year to date: every month of the selected year in the books, January (or the month the books
+  // begin, when later) through the selected released month: the whole year so far, not only the
+  // months whose statements were released one by one. The change is against the same months a
+  // year earlier, only when the books cover all of those months too.
   type Ytd = { year: number; months: number; first: string | null; last: string | null; partial: boolean; income: number; expenses: number; net: number; change: Change };
   let figures: null | { income: number; expenses: number; net: number; change: Change; perf: Perf[]; ytd: Ytd } = null;
-  const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { clientId: true } });
+  const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { clientId: true, openingDate: true } });
   if (book && isReleased) {
     // One read covers the chart (six months back) and year to date (from January a year earlier).
     const from = [`${sy - 1}-01`, shiftMonth(selected, -5)].sort()[0];
     const pl = await profitAndLossFor(clientId, { from: `${from}-01`, to: `${selected}-${String(lastDay(sy, sm)).padStart(2, "0")}` });
-    const all = pl.months
-      .map((m, i) => ({ month: m, income: pl.totalIncome.months[i] + pl.totalOtherIncome.months[i], expenses: pl.totalCogs.months[i] + pl.totalExpenses.months[i] + pl.totalOtherExpense.months[i] }))
-      .filter((p) => releasedMonths.includes(p.month));
+    const inBooks = pl.months.map((m, i) => ({ month: m, income: pl.totalIncome.months[i] + pl.totalOtherIncome.months[i], expenses: pl.totalCogs.months[i] + pl.totalExpenses.months[i] + pl.totalOtherExpense.months[i] }));
+    // The month chart shows released months only.
+    const all = inBooks.filter((p) => releasedMonths.includes(p.month));
+    const opening = book.openingDate ? book.openingDate.toISOString().slice(0, 7) : null;
+    const covered = (m: string) => !opening || m >= opening;
+    const ytdStart = opening && opening > `${sy}-01` ? opening : `${sy}-01`;
     const perf = all.filter((p) => p.month >= shiftMonth(selected, -5));
     const cur = perf.find((p) => p.month === selected)!;
     const prev = perf.find((p) => p.month === shiftMonth(selected, -1));
     const pct = (now: number, before: number) => (before ? Math.round(((now - before) / Math.abs(before)) * 1000) / 10 : null);
     const sum = (ps: Perf[]) => ps.reduce((t, p) => ({ income: t.income + p.income, expenses: t.expenses + p.expenses }), { income: 0, expenses: 0 });
-    const ytdRows = all.filter((p) => p.month >= `${sy}-01` && p.month <= selected);
-    const lastYearRows = ytdRows.map((p) => all.find((x) => x.month === `${sy - 1}${p.month.slice(4)}`));
+    const ytdRows = inBooks.filter((p) => p.month >= ytdStart && p.month <= selected);
+    const lastYearRows = ytdRows.map((p) => { const m = `${sy - 1}${p.month.slice(4)}`; return covered(m) ? inBooks.find((x) => x.month === m) : undefined; });
     const ytd = sum(ytdRows);
     const before = lastYearRows.every(Boolean) ? sum(lastYearRows as Perf[]) : null;
     figures = {
@@ -227,11 +232,10 @@ export async function businessDashboardFor(clientId: string, month: string | nul
       ytd: {
         year: sy,
         months: ytdRows.length,
-        // Released months only: when earlier months of the year aren't released, the total covers
-        // just the released ones, and the dashboard says which.
+        // The months covered, which the dashboard shows. Partial only when the books begin after January.
         first: ytdRows[0]?.month ?? null,
         last: ytdRows[ytdRows.length - 1]?.month ?? null,
-        partial: ytdRows.length < sm,
+        partial: ytdStart > `${sy}-01`,
         income: ytd.income,
         expenses: ytd.expenses,
         net: ytd.income - ytd.expenses,
