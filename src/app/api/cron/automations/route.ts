@@ -60,5 +60,7 @@ export async function POST(req: Request) {
   const payrollReminders = await runPayrollReminders().catch(() => ({ error: "failed" }));
   // Audit response deadlines 14 and 7 days out, and passed: one office task each (idempotent).
   const auditDeadlines = await auditDeadlineAlerts().catch(() => ({ error: "failed" }));
-  return Response.json({ ok: true, summary, square, squareInvoices, feeds, bank, coetha, workflow, schedules, accessReview, payrollCycles, payrollReminders, auditDeadlines, compliance });
+  // SmartDrive (Mileage Tracker): the optional reminders clients set for unanswered trips. Isolated: a failure here affects nothing else.
+  const mileageReminders = await import("@/lib/services/mileage").then((m) => m.sendMileageReminders()).catch(() => ({ error: "failed" }));
+  return Response.json({ ok: true, summary, square, squareInvoices, feeds, bank, coetha, workflow, schedules, accessReview, payrollCycles, payrollReminders, auditDeadlines, compliance, mileageReminders });
 }

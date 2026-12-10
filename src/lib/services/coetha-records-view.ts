@@ -94,6 +94,9 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const fStatus = new Map(fRows.map((r) => [r.id, r.status]));
   const { groupOf, GROUP_LABEL } = await import("./coetha-reading");
 
+  // SmartDrive mileage: only what the client chose to share (business totals, never routes).
+  const { sharedMileageFor } = await import("./mileage");
+  const mileageShared = await sharedMileageFor(clientId, Number(new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4))).catch(() => null);
   const { activeMemory, firmInstructions } = await import("./coetha-memory");
   const [memory, firm] = await Promise.all([activeMemory(clientId), firmInstructions()]);
   // Ask Client: what is already asked (never ask twice) and what the client answered (evidence only).
@@ -101,6 +104,7 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const asked = await prisma.documentRequest.findMany({ where: { clientId, askClient: true, status: { in: ["DRAFT", "OPEN"] } }, orderBy: { createdAt: "asc" }, take: 60, select: { title: true, status: true } });
   const answers = await clientResponsesForCoetha(clientId);
   return {
+    mileageSharedByClient: mileageShared,
     rememberedForThisBusiness: memory.map((m) => ({ id: m.id, kind: m.kind, note: m.text, since: ymdOf(m.createdAt) })),
     standingInstructionsForEveryBusiness: firm.map((m) => ({ id: m.id, instruction: m.text, since: ymdOf(m.createdAt) })),
     askClient: {

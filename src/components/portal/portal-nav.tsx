@@ -5,7 +5,7 @@ import Image from "next/image";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import clsx from "clsx";
-import { BadgeCheck, Bell, Scale, BookOpen, CalendarDays, ClipboardCheck, ClipboardList, CreditCard, FileBadge, FileSearch, FileSignature, Folder, HeartHandshake, Home, IdCard, Landmark, LogOut, Megaphone, Menu, MessageCircle, PenLine, ReceiptText, Settings, ShieldCheck, SlidersHorizontal, Upload, Users, UsersRound, X } from "lucide-react";
+import { BadgeCheck, Bell, Car, Scale, BookOpen, CalendarDays, ClipboardCheck, ClipboardList, CreditCard, FileBadge, FileSearch, FileSignature, Folder, HeartHandshake, Home, IdCard, Landmark, LogOut, Megaphone, Menu, MessageCircle, PenLine, ReceiptText, Settings, ShieldCheck, SlidersHorizontal, Upload, Users, UsersRound, X } from "lucide-react";
 
 const MAIN = [
   ["/client", "Home", Home],
@@ -32,6 +32,7 @@ const MORE = [
   ["/client/licenses", "Business Licenses", IdCard],
   ["/client/year-end", "1099 / W-2", FileBadge],
   ["/client/invoicing", "Client Invoicing", ReceiptText],
+  ["/client/mileage", "Mileage Tracker", Car],
   ["/client/payroll-approval", "Payroll Approval", BadgeCheck],
   ["/client/account#communication-preferences", "Communication Preferences", SlidersHorizontal],
   ["/client/account", "Account Settings", Settings],
