@@ -110,6 +110,18 @@ describe("Cash proof: from the bank statement balance to the balance in the book
     expect(p).toMatchObject({ other: 500, ledger: 178544, expected: 178544, difference: 0 });
   });
 
+  it("a statement for a month before the posted opening (prior-year history) is not used as the opening", async () => {
+    const w = await world();
+    const { postOpeningBalances } = await import("@/lib/services/ledger");
+    await postOpeningBalances(w.tabitha, w.biz.id, { date: "2026-10-01", balances: [{ accountId: w.gl, amount: "1000.00" }] });
+    // A September statement kept on file for reference: it begins lower, and its rows are prior history.
+    const bk = await prisma.bookkeepingAccount.findFirstOrThrow({ where: { clientId: w.biz.id, ledgerAccountId: w.gl } });
+    await prisma.accountReconciliation.create({ data: { clientId: w.biz.id, bookkeepingAccountId: bk.id, year: 2026, month: 9, statementClosingDate: new Date("2026-09-30T00:00:00Z"), beginningBalanceCents: 83474, endingBalanceCents: 100000 } });
+    const [p] = await cashProof(w.tabitha, w.biz.id);
+    // The proof starts at the opening in the books (October), not at September's beginning balance.
+    expect(p).toMatchObject({ openingMonth: "2026-10", openingSource: "posted", openingNeeded: 100000, openingPosted: 100000, difference: 0, coverageGap: 0 });
+  });
+
   it("flags a bank row posted more than once", async () => {
     const w = await world();
     const r = await prisma.bankTransaction.findFirstOrThrow({ where: { clientId: w.biz.id } });
