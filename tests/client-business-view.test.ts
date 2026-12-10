@@ -149,6 +149,11 @@ describe("This month at a glance", () => {
     const d = await portalBusinessDashboard(login, bakery.id, "2026-09");
     expect(d.figures).toMatchObject({ income: 500_000, expenses: 120_000, net: 380_000 });
     expect(d.statements?.docs.map((x) => x.label)).toEqual(["Profit & Loss Statement"]);
+    // An earlier month's statement released (or re-sent) afterwards doesn't replace the newest month.
+    const august = await openPeriod(tabitha, bakery.id, 2026, 8);
+    const augFile = await prisma.storedFile.create({ data: { kind: "CLIENT_DOCUMENT", storageKey: "test/pl-aug.pdf", originalName: "pl-aug.pdf", title: "Fictional August P&L", mimeType: "application/pdf", sizeBytes: 10 } });
+    await prisma.document.create({ data: { clientId: bakery.id, category: "BOOKKEEPING", title: "Fictional August P&L", visibility: "PUBLISHED", scanStatus: "CLEAN", reportType: "PROFIT_AND_LOSS", reviewStatus: "APPROVED", fileId: augFile.id, periodId: august.id, publishedAt: new Date(Date.now() + 60_000) } });
+    expect((await portalBusinessDashboard(login, bakery.id)).statements?.month).toBe("2026-09");
   });
 });
 
