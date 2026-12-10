@@ -618,4 +618,22 @@ describe("Fixing a filing (Tabitha only)", () => {
     await createFiling(tabitha, { clientId: rosalind.id, taxYear: 2025, returnType: "40NR", jurisdiction: "AL", filingType: "ORIGINAL" });
     await expect(fileReturn(daria, { clientId: rosalind.id, taxYear: 2025, returnType: "", jurisdiction: "AL", filingType: "ORIGINAL", bytes: pdf("ambiguous"), originalName: "x.pdf" })).rejects.toThrow(/Enter the return type/);
   });
+
+  it("(d) a 1120-S is never filed as a version of the 1040: each federal form keeps its own filing and both stay with the client", async () => {
+    const { tabitha, daria, rosalind } = await setup();
+    const ownerOk = { form8879Confirmed: true, filingNow: true, overrideReason: PRESET_OVERRIDE_REASON };
+    const fed = (returnType: string, tag: string) => ({ clientId: rosalind.id, taxYear: 2025, filingType: "ORIGINAL" as const, filings: [{ jurisdiction: "FEDERAL", returnType, acceptedOn: "2026-04-08" }], combinedReturn: { bytes: pdf(tag), originalName: `${tag}.pdf` }, verificationNote: "Accepted per TaxAct E-file Center", owner: ownerOk, sendToClient: true });
+    const r1 = await deliverAcceptedReturn(tabitha, fed("1040", "fictional-1040"));
+    // Before the fix, typed 1120-S found the one federal filing (the 1040) and replaced its client copy.
+    await expect(fileReturn(daria, { clientId: rosalind.id, taxYear: 2025, returnType: "1120-S", jurisdiction: "FEDERAL", filingType: "ORIGINAL", bytes: pdf("fictional-1120s-a"), originalName: "a.pdf" })).rejects.toThrow(/no filing record for the 2025 1120-S federal return/);
+    const r2 = await deliverAcceptedReturn(tabitha, fed("1120-S", "fictional-1120s"));
+    expect(r2.results[0].filingId).not.toBe(r1.results[0].filingId);
+    const filings = await prisma.filingRecord.findMany({ where: { clientId: rosalind.id, jurisdiction: "FEDERAL" }, orderBy: { returnType: "asc" } });
+    expect(filings.map((f) => [f.returnType, f.filingStatus])).toEqual([["1040", "ACCEPTED"], ["1120-S", "ACCEPTED"]]);
+    const returns = await prisma.document.findMany({ where: { clientId: rosalind.id, filingDocType: "RETURN", deletedAt: null }, orderBy: { title: "asc" } });
+    expect(returns.map((d) => [d.title, d.visibility, d.supersededAt])).toEqual([["2025 1040 — Federal", "PUBLISHED", null], ["2025 1120-S — Federal", "PUBLISHED", null]]);
+    // The same form written another way is still that form; a state form (40) names no federal form.
+    const { federalForm } = await import("@/lib/services/tax");
+    expect(["1040-SR", "Form 1040", "1120-S", "1120 S", "1120", "40", ""].map(federalForm)).toEqual(["1040", "1040", "1120S", "1120S", "1120", null, null]);
+  });
 });

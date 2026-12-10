@@ -60,7 +60,24 @@ export async function findFilingFor(key: { clientId: string; taxYear: number; re
     if (exact) return exact;
   }
   const near = await prisma.filingRecord.findMany({ where: { clientId: key.clientId, taxYear: key.taxYear, jurisdiction: key.jurisdiction, filingType: key.filingType } });
-  return near.length === 1 ? near[0] : null;
+  if (near.length !== 1) return null;
+  // A different federal income-tax form is a different return (a 1120-S is never a version of the 1040).
+  const typed = federalForm(key.returnType);
+  const found = federalForm(near[0].returnType);
+  if (typed && found && typed !== found) return null;
+  return near[0];
+}
+
+/** The federal income-tax form a return type names, so different forms are never treated as one filing. 40 (Alabama) names none. */
+export function federalForm(returnType: string | null | undefined): string | null {
+  const s = (returnType ?? "").toUpperCase().replace(/^FORM\s*/, "").replace(/[\s-]+/g, "");
+  if (/^1040(SR|NR|X)?$/.test(s)) return "1040";
+  if (/^1120S$/.test(s)) return "1120S";
+  if (/^1120$/.test(s)) return "1120";
+  if (/^1065$/.test(s)) return "1065";
+  if (/^1041$/.test(s)) return "1041";
+  if (/^990(EZ|N|PF|T)?$/.test(s)) return "990";
+  return null;
 }
 
 /**
