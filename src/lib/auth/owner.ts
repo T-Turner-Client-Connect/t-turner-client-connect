@@ -105,6 +105,8 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     { href: "/owner/office-files", label: "Office Files", show: access.isOwner },
     // Account verification: every client's actual bank and card accounts, proved from their statements. Owner only.
     { href: "/owner/account-verification", label: "Account verification", show: access.isOwner },
+    // Mileage Tracker: the year's IRS rate and the paid add-on for non-bookkeeping clients. Owner only.
+    { href: "/owner/mileage", label: "Mileage Tracker", show: access.isOwner },
     { href: "/owner/bookkeeping-operations", label: "Bookkeeping operations", show: access.isOwner },
     // Quarterly access reviews and staff offboarding: Tabitha's alone (not grantable).
     { href: "/owner/access-review", label: "Access review", show: access.isOwner },

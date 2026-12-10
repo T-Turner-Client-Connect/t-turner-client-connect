@@ -381,6 +381,12 @@ model Client {
   @@index([phoneNormalized])
   @@index([displayName])
   @@index([archivedAt])
+  // Mileage Tracker add-on for a client who isn't a bookkeeping client ($5.99/month; bookkeeping
+  // clients have it free). Turned on by Tabitha once the client pays; Square purchase comes later.
+  mileageAddOn            Boolean                 @default(false)
+  mileageAddOnAt          DateTime?
+  mileageAddOnById        String?
+  mileageTrips            MileageTrip[]
 }
 
 // Additional people at a business (or a spouse/household member).
@@ -7183,4 +7189,39 @@ model PayrollChangeRequest {
 
   @@index([clientId, createdAt])
   @@index([status])
+}
+
+/// One business trip a client logged in the portal's Mileage Tracker (from January 1, 2027).
+/// Miles only: GPS positions stay on the client's phone and are never stored. Tax-time record,
+/// not a ledger entry. Deleted trips are kept (deletedAt).
+model MileageTrip {
+  id                String    @id @default(cuid())
+  clientId          String
+  client            Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  date              DateTime  @db.Date
+  /// Tenths of a mile (12.3 mi = 123).
+  milesTenths       Int
+  /// GPS | MANUAL | ODOMETER
+  method            String
+  purpose           String
+  fromPlace         String?
+  toPlace           String?
+  roundTrip         Boolean   @default(false)
+  odometerStart     Int?
+  odometerEnd       Int?
+  createdByPortalId String?
+  createdById       String?
+  createdAt         DateTime  @default(now())
+  deletedAt         DateTime?
+
+  @@index([clientId, date])
+}
+
+/// The IRS standard business mileage rate for a year, as Tabitha sets it once the IRS announces it.
+model MileageRate {
+  year           Int      @id
+  /// Tenths of a cent per mile (72.5 cents = 725).
+  rateTenthCents Int
+  setById        String
+  setAt          DateTime @default(now())
 }

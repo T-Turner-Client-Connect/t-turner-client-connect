@@ -94,6 +94,9 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const fStatus = new Map(fRows.map((r) => [r.id, r.status]));
   const { groupOf, GROUP_LABEL } = await import("./coetha-reading");
 
+  const { mileageSummary } = await import("./mileage");
+  const mileageYear = Number(new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" }).slice(0, 4));
+  const mileage = await mileageSummary(clientId, mileageYear).catch(() => null);
   const { activeMemory } = await import("./coetha-memory");
   const memory = await activeMemory(clientId);
   // Ask Client: what is already asked (never ask twice) and what the client answered (evidence only).
@@ -101,6 +104,8 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const asked = await prisma.documentRequest.findMany({ where: { clientId, askClient: true, status: { in: ["DRAFT", "OPEN"] } }, orderBy: { createdAt: "asc" }, take: 60, select: { title: true, status: true } });
   const answers = await clientResponsesForCoetha(clientId);
   return {
+    // The client's Mileage Tracker (portal): a tax-time deduction record, never a ledger entry.
+    mileageLoggedThisYear: mileage && mileage.trips ? mileage : null,
     rememberedForThisBusiness: memory.map((m) => ({ id: m.id, kind: m.kind, note: m.text, since: ymdOf(m.createdAt) })),
     askClient: {
       alreadyAsked: asked.map((a) => ({ item: scrub(a.title, 200), status: a.status === "DRAFT" ? "draft, waiting on Tabitha" : "sent, waiting on the client" })),
