@@ -634,6 +634,9 @@ describe("Fixing a filing (Tabitha only)", () => {
     expect(returns.map((d) => [d.title, d.visibility, d.supersededAt])).toEqual([["2025 1040 — Federal", "PUBLISHED", null], ["2025 1120-S — Federal", "PUBLISHED", null]]);
     // The same form written another way is still that form; a state form (40) names no federal form.
     const { federalForm } = await import("@/lib/services/tax");
+    // The document badge names the form: "1120-S return", not just "Federal return".
+    const { returnBadge } = await import("@/lib/tax/accepted");
+    expect([returnBadge("FEDERAL_RETURN", "1120S"), returnBadge("FEDERAL_RETURN", "1065"), returnBadge("FEDERAL_RETURN", null), returnBadge("STATE_RETURN", "40")]).toEqual(["1120-S return", "1065 return", null, null]);
     expect(["1040-SR", "Form 1040", "1120-S", "1120 S", "1120", "40", ""].map(federalForm)).toEqual(["1040", "1040", "1120S", "1120S", "1120", null, null]);
   });
 });

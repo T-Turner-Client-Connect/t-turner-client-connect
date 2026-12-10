@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { BUSINESS_RETURN, CLOSE_DRAFT_LABEL, DEFAULT_VERIFICATION, federalFormFor, PRESET_OVERRIDE_REASON, stateFormFor } from "@/lib/tax/accepted";
+import { BUSINESS_RETURN, CLOSE_DRAFT_LABEL, DEFAULT_VERIFICATION, FEDERAL_FORMS, federalFormFor, PRESET_OVERRIDE_REASON, stateFormFor } from "@/lib/tax/accepted";
 
 const STATES = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 
@@ -58,6 +58,7 @@ export function AcceptedReturnFields({
   const home = ctx.clientState && STATES.includes(ctx.clientState) ? ctx.clientState : "AL";
   const [rows, setRows] = useState<Row[]>([{ code: home, on: startWithState || !!ctx.clientState, form: null, acceptedOn: null, ref: null }]);
   const [oneFile, setOneFile] = useState(true);
+  const [otherForm, setOtherForm] = useState(false);
   const [reason, setReason] = useState("");
   const ref0 = useRef<HTMLDivElement>(null);
 
@@ -122,9 +123,26 @@ export function AcceptedReturnFields({
         <legend className="px-1 text-sm font-semibold text-navy-900">Which returns</legend>
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2" data-testid="row-federal">
-            <label className="flex w-40 items-center gap-2 font-semibold"><input type="checkbox" name="fed.on" checked={fed.on} onChange={(e) => setFed({ ...fed, on: e.target.checked })} className="accent-navy-900" /> Federal</label>
-            <span className="text-sm text-slate-600">Form</span>
-            <input className="input w-28" name="fed.returnType" value={fedForm} onChange={(e) => setFed({ ...fed, form: e.target.value })} placeholder="e.g. 1120-S" required={fed.on} aria-label="Federal form" />
+            <label className="flex items-center gap-2 font-semibold"><input type="checkbox" name="fed.on" checked={fed.on} onChange={(e) => setFed({ ...fed, on: e.target.checked })} className="accent-navy-900" aria-label="Federal return" /> Federal form</label>
+            {/* The form is picked from a list, so a 1120-S is never sent as the 1040. */}
+            {(() => {
+              const listed = FEDERAL_FORMS.some((f) => f.form === fedForm);
+              const typing = otherForm || (!!fedForm && !listed);
+              return (
+                <>
+                  <select className="input w-72" value={typing ? "__other" : fedForm} onChange={(e) => { if (e.target.value === "__other") { setOtherForm(true); setFed({ ...fed, form: "" }); } else { setOtherForm(false); setFed({ ...fed, form: e.target.value }); } }} required={fed.on} aria-label="Federal form" data-testid="fed-form">
+                    <option value="" disabled>Choose the form…</option>
+                    {FEDERAL_FORMS.map((f) => <option key={f.form} value={f.form}>{f.label}</option>)}
+                    <option value="__other">Other (type it)</option>
+                  </select>
+                  {typing ? (
+                    <input className="input w-28" name="fed.returnType" value={fedForm} onChange={(e) => setFed({ ...fed, form: e.target.value })} placeholder="Form number" required={fed.on} aria-label="Other federal form" />
+                  ) : (
+                    <input type="hidden" name="fed.returnType" value={fedForm} />
+                  )}
+                </>
+              );
+            })()}
             <span className="text-sm text-slate-600">Submission ID</span>
             <input className="input w-60" name="fed.submissionId" value={fed.ref ?? refOnFile("FEDERAL")} onChange={(e) => setFed({ ...fed, ref: e.target.value })} placeholder="IRS submission ID (optional)" aria-label="Federal submission ID" data-testid="fed-submission-id" />
           </div>
