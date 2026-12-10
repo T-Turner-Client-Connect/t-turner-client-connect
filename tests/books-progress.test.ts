@@ -12,7 +12,7 @@ import { completeBankLink, mapBankAccount, syncConnection } from "@/lib/services
 import { prepareReconciliation } from "@/lib/services/bank-accounts";
 import { approveReport, bookkeepingWorkspace, deliverReport, enrollExistingClient, openWorkPeriod, setChecklistItem, submitReportForReview, uploadMonthlyReport } from "@/lib/services/bookkeeping-clients";
 import { createDocumentRequest } from "@/lib/services/bookkeeping";
-import { staffUploadStatement } from "@/lib/services/client-requests";
+import { closeClientRequest, staffUploadStatement } from "@/lib/services/client-requests";
 import { portalUploadDocument, staffUploadDocument } from "@/lib/services/documents";
 import { businessDashboardFor, portalBusinessDashboard } from "@/lib/services/portal-business";
 import { booksProgressFromFacts, computeBooksProgress, engagementPeriod, type BooksFacts, type BooksProgress } from "@/lib/services/books-progress";
@@ -623,6 +623,44 @@ describe("The client sees the same approved reconciliation and evidence as the o
     expect(later.figures!.ytd).toMatchObject({ months: 5, first: "2026-06", last: "2026-10", partial: true });
     expect(page(later)).toContain("Since your books began: Jun–Oct 2026");
   });
+
+  it("an approval to the bank's records is never shown as a statement received", async () => {
+    const p = await people();
+    const a = await plaidOctober(p, "Pretend Records Florist LLC", "florist-owner@fictional.example");
+    await approveToBankRecords(a, p.tabitha.id);
+    const pr = (await dash(a)).progress!;
+    expect(stagesOf(pr).RECONCILIATION).toBe("COMPLETE");
+    // The tracker's own wording (the rendered card escapes the apostrophe as &#x27;).
+    expect(pr.stages[0].detail).toMatch(/^Verified against your bank's records by our office/);
+    expect(render(pr)).toMatch(/Verified against your bank(&#x27;|')s records by our office/);
+    expect(render(pr)).not.toMatch(/Statements retrieved|retrieving your statements/);
+    // No statement document was created to make the tracker agree.
+    expect(await prisma.document.count({ where: { clientId: a.biz.id, docType: { in: ["BANK_STATEMENT", "CARD_STATEMENT"] } } })).toBe(0);
+  });
+
+  it("a request closed as Not needed leaves the client's outstanding items, and is never counted as received", async () => {
+    const p = await people();
+    const a = await plaidOctober(p, "Pretend Receipts Agency LLC", "receipts-owner@fictional.example");
+    await approveToBankRecords(a, p.tabitha.id);
+    const period = await prisma.bookkeepingPeriod.findFirstOrThrow({ where: { clientId: a.biz.id, year: 2026, month: 10 } });
+    const req = await createDocumentRequest(p.daria, { clientId: a.biz.id, title: "Receipts for 11 October purchases (fictional)", periodId: period.id });
+    const open = (await dash(a)).progress!;
+    expect(open.stages[0].detail).toMatch(/still needed from you/);
+    expect(open.stages[0].status).toBe("IN_PROGRESS");
+
+    await closeClientRequest(p.tabitha, a.biz.id, req.id, "not_needed");
+    const closed = (await dash(a)).progress!;
+    expect(closed.stages[0].status).toBe("COMPLETE");
+    expect(render(closed)).not.toMatch(/needed from you/);
+    // Closed as not needed: cancelled, never marked as received, and no longer counted among the
+    // client's documents at all (one fewer item than while it was open).
+    const after = await prisma.documentRequest.findUniqueOrThrow({ where: { id: req.id } });
+    expect(after.status).toBe("CANCELLED");
+    expect(after.status).not.toBe("ACCEPTED");
+    const count = (d: string) => Number(/of (\d+) documents?/.exec(d)?.[1] ?? NaN);
+    expect(count(open.stages[0].detail)).toBeGreaterThan(0);
+    expect(closed.stages[0].detail).not.toMatch(new RegExp(`of ${count(open.stages[0].detail)} documents?`));
+  });
 });
 
 describe("booksProgressFromFacts (pure)", () => {
@@ -655,6 +693,19 @@ describe("booksProgressFromFacts (pure)", () => {
     const pr = booksProgressFromFacts(facts({ officeStatements: [{ filed: true }], accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: true, statementFiled: true, approved: true }] }));
     expect(stagesOf(pr).RECONCILIATION).toBe("COMPLETE");
     expect(stagesOf(booksProgressFromFacts(facts({ accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: false, statementFiled: false, approved: false }] }))).RECONCILIATION).toBe("IN_PROGRESS");
+  });
+
+  it("says how each account was settled: a statement on file, or the bank's own records — never a statement that isn't there", () => {
+    const records = booksProgressFromFacts(facts({ officeStatements: [{ filed: true, bankRecords: true }], documents: [], accounts: [{ covered: true, transactions: 4, unreviewed: 0, reconciled: true, statementFiled: false, approved: true }] }));
+    expect(records.stages[0]).toMatchObject({ status: "COMPLETE", detail: "Verified against your bank's records by our office. Nothing is needed from you." });
+    expect(stagesOf(records).RECONCILIATION).toBe("COMPLETE");
+    expect(records.percent).toBe(100);
+    const statement = booksProgressFromFacts(facts({ documents: [] }));
+    expect(statement.stages[0].detail).toBe("Statements retrieved by our office. Nothing is needed from you.");
+    const mixed = booksProgressFromFacts(facts({ documents: [], officeStatements: [{ filed: true }, { filed: true, bankRecords: true }] }));
+    expect(mixed.stages[0].detail).toBe("Statements and bank records verified by our office. Nothing is needed from you.");
+    const missing = booksProgressFromFacts(facts({ documents: [], officeStatements: [{ filed: false }] }));
+    expect(missing.stages[0].detail).toMatch(/^Our office is retrieving your statements/);
   });
 
   it("a released month resolves the checklist's own items, but a client request that is still open stays open", () => {

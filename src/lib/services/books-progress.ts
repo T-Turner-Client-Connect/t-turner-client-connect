@@ -96,8 +96,13 @@ export type BooksFacts = {
   periodOpen: boolean;
   /** What the client was asked to provide for the period: received (accepted, staff-confirmed, or a scan-clean upload) or not. */
   documents: { received: boolean; pending: boolean; checklist?: boolean }[];
-  /** Statements our office retrieves and files (one per account in scope): filed for every month of the period, or not. */
-  officeStatements: { filed: boolean }[];
+  /**
+   * Statements our office retrieves and files (one per account in scope): settled for every month of
+   * the period, or not. `bankRecords` is true when an account is settled only by the firm's approved
+   * reconciliation to the bank's own records (no statement file): the client is never told a
+   * statement was retrieved when none is on file.
+   */
+  officeStatements: { filed: boolean; bankRecords?: boolean }[];
   /** The staff checklist steps: DONE only when done for every month of the period. */
   categorizeStep: StaffStep;
   reconcileStep: StaffStep;
@@ -208,12 +213,15 @@ export async function loadBooksFacts(clientId: string, month: string, opts: { to
       // A reconciliation the firm approved settles the month, whether it was reconciled to the bank's
       // statement or to the bank's own records (Plaid): the same approval the staff side shows.
       approved &&= approvedRec > 0;
-      statementFiled &&= statement > 0 || approvedRec > 0;
+      // A statement is "on file" only when one is: an approval to bank records is shown separately.
+      statementFiled &&= statement > 0;
     }
     accounts.push({ covered, transactions: rows, unreviewed, reconciled, statementFiled, approved });
   }
   // Office statements: one per account in scope. With no registered account, the checklist's statement items.
-  let officeStatements: BooksFacts["officeStatements"] = accounts.map((a) => ({ filed: a.statementFiled }));
+  // An account is settled by its statement on file, or by the firm's approved reconciliation to the
+  // bank's own records (labelled as such, never as a statement).
+  let officeStatements: BooksFacts["officeStatements"] = accounts.map((a) => ({ filed: a.statementFiled || !!a.approved, bankRecords: !a.statementFiled && !!a.approved }));
   if (!scoped.length) {
     officeStatements = [];
     for (const def of OFFICE_DOC_ITEMS) {
@@ -266,6 +274,9 @@ export function booksProgressFromFacts(f: BooksFacts): BooksProgress {
   const docs = f.released ? f.documents.map((d) => (d.checklist ? { ...d, received: true, pending: false } : d)) : f.documents;
   const need = docs.length, got = docs.filter((d) => d.received).length, checking = docs.filter((d) => !d.received && d.pending).length;
   const stmts = f.officeStatements.length, filed = f.officeStatements.filter((s) => s.filed).length;
+  const viaRecords = f.officeStatements.filter((s) => s.filed && s.bankRecords).length;
+  // What the office has settled, in words that never claim a statement that isn't on file.
+  const settled = viaRecords === 0 ? "Statements retrieved by our office" : viaRecords === filed ? "Verified against your bank's records by our office" : "Statements and bank records verified by our office";
   const documents = stage("DOCUMENTS", "what-we-need");
   if (!f.periodOpen) {
     documents.detail = `We'll list anything we need for ${short} here.`;
@@ -274,12 +285,12 @@ export function booksProgressFromFacts(f: BooksFacts): BooksProgress {
     documents.detail = `Nothing is needed from you for ${short}.`;
   } else if (got === need && filed === stmts) {
     documents.status = "COMPLETE";
-    documents.detail = !need ? "Statements retrieved by our office. Nothing is needed from you." : stmts ? "Statements retrieved by our office · All documents received. Thank you!" : need === 1 ? "Your document is received. Thank you!" : `All ${need} documents received. Thank you!`;
+    documents.detail = !need ? `${settled}. Nothing is needed from you.` : stmts ? `${settled} · All documents received. Thank you!` : need === 1 ? "Your document is received. Thank you!" : `All ${need} documents received. Thank you!`;
   } else {
     documents.status = "IN_PROGRESS";
     const still = need - got - checking;
     documents.detail = [
-      stmts ? (filed === stmts ? "Statements retrieved by our office" : "Our office is retrieving your statements") : null,
+      stmts ? (filed === stmts ? settled : "Our office is retrieving your statements") : null,
       need ? (still || checking ? `${got} of ${plural(need, "document")} from you received` : "All documents from you received") : null,
       checking ? `${checking} being checked` : null,
       still ? `${still} still needed from you` : null,
