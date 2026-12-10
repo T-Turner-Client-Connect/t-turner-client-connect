@@ -113,6 +113,9 @@ describe("(a) Finish & Send is prefilled from the case", () => {
     await prisma.filingRecord.deleteMany({ where: { clientId: client.id } });
     const html = renderToStaticMarkup(createElement(AcceptedReturnFields, { ctx: await deliveryContext(client.id, tabitha), defaultYear: 2025 }));
     expect(html).toMatch(/name="fed\.returnType" value="1120-S"/);
+    // The form is chosen from a list (1040, 1120-S, 1120, 1065, 1041, 990 …), not just a "Federal" box.
+    expect(html).toMatch(/<option value="1120-S" selected="">1120-S — S corporation<\/option>/);
+    for (const f of ["1040", "1120", "1065", "1041", "__other"]) expect(html).toContain(`<option value="${f}"`);
     expect(html).toMatch(/name="st\.0\.returnType" value="20S"/);
   });
 });

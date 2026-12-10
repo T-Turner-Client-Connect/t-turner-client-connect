@@ -1,6 +1,7 @@
 import { ScanStatus } from "@/components/scan-status";
 import { scanHealth } from "@/lib/services/documents";
 import { TAX_DOC_TYPES } from "@/lib/document-types";
+import { returnBadge } from "@/lib/tax/accepted";
 import type { DocumentCategory } from "@prisma/client";
 import type { Actor } from "@/lib/auth/actor";
 import { ActionForm } from "@/components/action-form";
@@ -30,6 +31,7 @@ export async function DocumentsTab({ clientId, user }: { clientId: string; user:
       file: { select: { originalName: true, sizeBytes: true, mimeType: true } },
       uploadedByStaff: { select: { name: true } },
       uploadedByPortal: { select: { name: true } },
+      filing: { select: { returnType: true } },
       accessLogs: { orderBy: { createdAt: "desc" }, take: 10, include: { portalUser: { select: { name: true } } } },
     },
     orderBy: [{ year: "desc" }, { month: "desc" }, { createdAt: "desc" }],
@@ -100,7 +102,7 @@ export async function DocumentsTab({ clientId, user }: { clientId: string; user:
                               <Badge tone={d.visibility === "PUBLISHED" ? "green" : "gray"}>
                                 {d.visibility === "PUBLISHED" ? (d.scanStatus === "CLEAN" ? "Visible to client" : "Will show to client after the scan passes") : "Staff only"}
                               </Badge>
-                              {d.docType && <Badge tone="navy">{TAX_DOC_TYPES[d.docType as keyof typeof TAX_DOC_TYPES] ?? d.docType}</Badge>}
+                              {d.docType && <Badge tone="navy">{returnBadge(d.docType, d.filing?.returnType) ?? TAX_DOC_TYPES[d.docType as keyof typeof TAX_DOC_TYPES] ?? d.docType}</Badge>}
                               {d.reportType && <Badge tone="navy">{REPORT_LABELS[d.reportType]}</Badge>}
                               {d.filingId && d.filingDocType === "RETURN" && <Badge tone="gold">Sent from Taxes tab</Badge>}
                               {d.filingId && d.filingDocType === "OFFICIAL_ACK" && <Badge tone="gold">Acceptance confirmation · from Taxes tab</Badge>}
