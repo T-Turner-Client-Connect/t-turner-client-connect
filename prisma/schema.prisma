@@ -381,6 +381,8 @@ model Client {
   @@index([phoneNormalized])
   @@index([displayName])
   @@index([archivedAt])
+  // SmartDrive AI (Mileage Tracker, Phase 1): see model MileageAccount. Isolated from the books.
+  mileageAccount          MileageAccount?
 }
 
 // Additional people at a business (or a spouse/household member).
@@ -7197,4 +7199,158 @@ model PayrollChangeRequest {
 
   @@index([clientId, createdAt])
   @@index([status])
+}
+
+// --- SmartDrive AI: Mileage Tracker (Phase 1, web) ---------------------------------------------
+// Isolated from the accounting system: nothing here posts to the ledger, payroll, Plaid or
+// reconciliation. Every row belongs to one MileageAccount (today: one per client; later, a
+// standalone subscriber), so a public launch can add accounts without rebuilding.
+
+/// One mileage account per client. Bookkeeping clients have access free; Tabitha can turn it on
+/// for other clients. The client decides whether Coetha may use their business mileage.
+model MileageAccount {
+  id                 String    @id @default(cuid())
+  clientId           String    @unique
+  client             Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  /// Turned on by Tabitha for a client who isn't a bookkeeping client (no charge in Phase 1).
+  enabledByOffice    Boolean   @default(false)
+  enabledById        String?
+  enabledAt          DateTime?
+  /// The client allowed Coetha to use their BUSINESS mileage for bookkeeping and tax preparation.
+  shareWithCoetha    Boolean   @default(false)
+  shareChangedAt     DateTime?
+  shareChangedByPortalId String?
+  /// Optional reminder for unanswered trips: OFF | DAILY | WEEKLY.
+  reminders          String    @default("OFF")
+  lastReminderAt     DateTime?
+  createdAt          DateTime  @default(now())
+  trips              MileageTrip[]
+  vehicles           MileageVehicle[]
+  places             MileagePlace[]
+  shifts             MileageShift[]
+}
+
+/// A trip. Saved before anyone classifies it; UNCLASSIFIED trips wait in the inbox and never
+/// count toward the deduction. Positions are encrypted; deleted trips are kept (deletedAt).
+model MileageTrip {
+  id               String    @id @default(cuid())
+  accountId        String
+  account          MileageAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  date             DateTime  @db.Date
+  startedAt        DateTime?
+  endedAt          DateTime?
+  /// Tenths of a mile.
+  milesTenths      Int
+  /// GPS_PAGE_OPEN | MANUAL | ODOMETER
+  method           String
+  /// UNCLASSIFIED | BUSINESS | PERSONAL | COMMUTE
+  classification   String    @default("UNCLASSIFIED")
+  purpose          String?
+  platform         String?
+  fromPlace        String?
+  toPlace          String?
+  roundTrip        Boolean   @default(false)
+  odometerStart    Int?
+  odometerEnd      Int?
+  vehicleId        String?
+  shiftId          String?
+  /// Encrypted JSON: start/end positions and the simplified route (GPS trips only).
+  routeEnc         String?
+  needsReview      Boolean   @default(false)
+  reviewReason     String?
+  createdByPortalId String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+  changes          MileageTripChange[]
+
+  @@index([accountId, date])
+  @@index([accountId, classification])
+}
+
+/// Every correction to a trip: what changed, from what, to what, by whom, when.
+model MileageTripChange {
+  id          String   @id @default(cuid())
+  tripId      String
+  trip        MileageTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  changes     Json
+  byPortalId  String?
+  at          DateTime @default(now())
+
+  @@index([tripId, at])
+}
+
+model MileageVehicle {
+  id          String    @id @default(cuid())
+  accountId   String
+  account     MileageAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  name        String
+  year        Int?
+  make        String?
+  model       String?
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  odometers   MileageOdometer[]
+}
+
+/// A vehicle's January 1 and December 31 odometer readings for one year.
+model MileageOdometer {
+  id           String  @id @default(cuid())
+  vehicleId    String
+  vehicle      MileageVehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  year         Int
+  startReading Int?
+  endReading   Int?
+
+  @@unique([vehicleId, year])
+}
+
+/// A saved place (Home, Office, Client, Job Site...). Position encrypted; used to recognize trip ends.
+model MileagePlace {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     MileageAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  name        String
+  /// HOME | OFFICE | CLIENT | JOB_SITE | OTHER
+  kind        String   @default("OTHER")
+  address     String?
+  positionEnc String?
+  createdAt   DateTime @default(now())
+  archivedAt  DateTime?
+}
+
+/// A work shift: work hours, breaks and waiting time, kept apart from deductible miles.
+model MileageShift {
+  id          String    @id @default(cuid())
+  accountId   String
+  account     MileageAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  startedAt   DateTime
+  endedAt     DateTime?
+  platform    String?
+  vehicleId   String?
+  note        String?
+  pauses      MileageShiftPause[]
+
+  @@index([accountId, startedAt])
+}
+
+/// A break (not work time) or waiting time (work time, not driving) within a shift.
+model MileageShiftPause {
+  id         String    @id @default(cuid())
+  shiftId    String
+  shift      MileageShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  /// BREAK | WAITING
+  kind       String
+  startedAt  DateTime
+  endedAt    DateTime?
+}
+
+/// The IRS standard business mileage rate from a date (the IRS can change it midyear).
+model MileageRate {
+  id             String   @id @default(cuid())
+  effectiveFrom  DateTime @db.Date @unique
+  /// Tenths of a cent per mile (72.5 cents = 725).
+  rateTenthCents Int
+  setById        String
+  setAt          DateTime @default(now())
 }

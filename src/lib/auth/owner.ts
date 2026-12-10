@@ -105,6 +105,8 @@ export function officeTabs(access: OfficeAccess): { href: OfficeHref; label: str
     { href: "/owner/office-files", label: "Office Files", show: access.isOwner },
     // Account verification: every client's actual bank and card accounts, proved from their statements. Owner only.
     { href: "/owner/account-verification", label: "Account verification", show: access.isOwner },
+    // SmartDrive (Mileage Tracker): IRS rates by effective date, who uses it, yearly totals, no routes. Owner only.
+    { href: "/owner/mileage", label: "Mileage Tracker", show: access.isOwner },
     // Tax classifications: how every bookkeeping client files, set on one page. Owner only.
     { href: "/owner/tax-classifications", label: "Tax classifications", show: access.isOwner },
     { href: "/owner/bookkeeping-operations", label: "Bookkeeping operations", show: access.isOwner },
