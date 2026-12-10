@@ -12,9 +12,26 @@ const field = "w-full rounded-lg border border-ivory-200 px-3 py-2 text-sm focus
 
 // The trip in progress lives only on this phone until the client saves it.
 const KEY = "tcc-smartdrive-trip";
-type Active = { startedAt: number; updatedAt: number; miles: number; last: Fix | null; start: Pt | null; route: Pt[]; jumps: number; gapMinutes: number };
-function load(): Active | null { try { const s = localStorage.getItem(KEY); return s ? (JSON.parse(s) as Active) : null; } catch { return null; } }
-function store(a: Active | null) { try { if (a) localStorage.setItem(KEY, JSON.stringify(a)); else localStorage.removeItem(KEY); } catch { /* private mode: the trip still runs while the page is open */ } }
+type Active = { startedAt: number; updatedAt: number; miles: number; last: Fix | null; start: Pt | null; route: Pt[]; jumps: number; gapMinutes: number; resumed?: boolean };
+// Only the trip's clock and miles are kept on the phone (to resume after a reload). Positions and the
+// route stay in memory and are sent encrypted when the trip is saved; they are never stored on the device.
+type Kept = Pick<Active, "startedAt" | "updatedAt" | "miles" | "jumps" | "gapMinutes">;
+function load(): Active | null {
+  try {
+    const s = localStorage.getItem(KEY);
+    if (!s) return null;
+    const k = JSON.parse(s) as Kept;
+    if (!Number.isFinite(k.startedAt) || !Number.isFinite(k.miles)) return null;
+    const away = Math.round((Date.now() - (k.updatedAt || k.startedAt)) / 60000);
+    return { startedAt: k.startedAt, updatedAt: k.updatedAt, miles: k.miles, jumps: k.jumps || 0, gapMinutes: Math.max(k.gapMinutes || 0, away), last: null, start: null, route: [], resumed: true };
+  } catch { return null; }
+}
+function store(a: Active | null) {
+  try {
+    if (a) { const k: Kept = { startedAt: a.startedAt, updatedAt: a.updatedAt, miles: a.miles, jumps: a.jumps, gapMinutes: a.gapMinutes }; localStorage.setItem(KEY, JSON.stringify(k)); }
+    else localStorage.removeItem(KEY);
+  } catch { /* private mode: the trip still runs while the page is open */ }
+}
 type WakeLock = { release: () => Promise<void> };
 
 /** Business / Personal / Commute / Decide Later, with the purpose asked only for Business. */
@@ -76,7 +93,7 @@ export function GpsTracker({ action, today, vehicles, disabled }: { action: Acti
         const fix: Fix = { lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy, t: p.timestamp };
         const gap = cur.last ? Math.round((fix.t - cur.last.t) / 60000) : 0;
         const r = addFix(cur.last, fix);
-        const start = cur.start ?? (fix.accuracy <= 50 ? { lat: fix.lat, lon: fix.lon } : null);
+        const start = cur.start ?? (!cur.resumed && fix.accuracy <= 50 ? { lat: fix.lat, lon: fix.lon } : null);
         const lastPt = cur.route[cur.route.length - 1];
         const route = r.last && r.added > 0 && (!lastPt || haversineMiles(lastPt, r.last) >= 0.05) && cur.route.length < 4000 ? [...cur.route, { lat: r.last.lat, lon: r.last.lon }] : cur.route;
         const next: Active = { ...cur, miles: cur.miles + r.added, last: r.last, updatedAt: p.timestamp, start, route: start && !route.length ? [start] : route, jumps: cur.jumps + (r.jump ? 1 : 0), gapMinutes: Math.max(cur.gapMinutes, gap) };
