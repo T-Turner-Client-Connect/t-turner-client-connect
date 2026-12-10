@@ -6,7 +6,7 @@ import { Badge, Button, Card, EmptyState, PageHeader } from "@/components/ui";
 import { requireOffice } from "@/lib/auth/owner";
 import { prisma } from "@/lib/prisma";
 import { downloadToken } from "@/lib/services/documents";
-import { HIDDEN_REASON, hiddenTaxReview, type HiddenReason } from "@/lib/services/tax-document-audit";
+import { HIDDEN_REASON, hiddenTaxReview, MAY_SHOW_ANOTHER_CLIENT, NOT_RELEASED_BY_RELEASE_ALL, type HiddenReason } from "@/lib/services/tax-document-audit";
 import { releaseAllHiddenTaxDocsAction, releaseReviewedTaxDocsAction } from "@/app/actions/tax-document-audit";
 
 export const metadata = { title: "Review hidden tax documents" };
@@ -36,7 +36,7 @@ export default async function HiddenTaxReviewPage({ searchParams }: { searchPara
   const needle = q.trim().toLowerCase();
   const groups = needle ? r.groups.filter((g) => g.client.toLowerCase().includes(needle)) : r.groups;
   const label = (c: { displayName: string; businessName: string | null }) => c.businessName || c.displayName;
-  const releaseAllCount = r.groups.reduce((n, g) => n + g.docs.filter((d) => d.reason !== "NOT_CLEAN" && d.reason !== "STAFF_ONLY_BEFORE").length, 0);
+  const releaseAllCount = r.groups.reduce((n, g) => n + g.docs.filter((d) => !NOT_RELEASED_BY_RELEASE_ALL.includes(d.reason)).length, 0);
 
   return (
     <>
@@ -55,9 +55,9 @@ export default async function HiddenTaxReviewPage({ searchParams }: { searchPara
         </form>
         <p className="mt-2 text-sm text-navy-800" data-testid="review-total"><strong>{r.total}</strong> hidden across <strong>{r.groups.length}</strong> client{r.groups.length === 1 ? "" : "s"}{needle ? ` · showing ${groups.length}` : ""}.</p>
         {releaseAllCount > 0 && (
-          <ActionForm action={releaseAllHiddenTaxDocsAction} className="mt-3 border-t border-ivory-200 pt-3" confirm={`Release all ${releaseAllCount} hidden tax documents, including the held ones, to the portal of the client each is filed under? Each release is recorded in the audit log; nothing is deleted and no client is notified.`}>
+          <ActionForm action={releaseAllHiddenTaxDocsAction} className="mt-3 border-t border-ivory-200 pt-3" confirm={`Release ${releaseAllCount} hidden tax documents to the portal of the client each is filed under? Documents held because another client's SSN/EIN or name may be on them are NOT included; they stay held for your review one by one. Each release is recorded in the audit log; nothing is deleted and no client is notified.`}>
             <Button type="submit" data-testid="release-all-hidden">Release all {releaseAllCount} to their clients&apos; portals</Button>
-            <p className="mt-1 text-xs text-slate-600">Includes held documents, even those showing another client&apos;s name or SSN/EIN. Not included: files that haven&apos;t passed the virus scan, and files that were staff-only before the audit. Large batches release in parts: press again until none remain.</p>
+            <p className="mt-1 text-xs text-slate-600">Not included, and never released in bulk: documents held because another client&apos;s SSN/EIN or name may be on them (more than one client&apos;s identifiers, or an ownership hold for another reason): review those one by one below. Also not included: files that haven&apos;t passed the virus scan, and files that were staff-only before the audit. Large batches release in parts: press again until none remain.</p>
           </ActionForm>
         )}
       </Card>
@@ -65,7 +65,8 @@ export default async function HiddenTaxReviewPage({ searchParams }: { searchPara
       <datalist id="all-clients">{clients.map((c) => <option key={c.id} value={`${label(c)} — ${c.id}`} />)}</datalist>
       {!groups.length ? <EmptyState title="Nothing hidden">Every 2022–2025 tax document is in its client&apos;s portal.</EmptyState> : groups.map((g) => {
         const formId = `rv-${g.clientId}`;
-        const releasable = g.docs.filter((d) => d.clean);
+        // The per-client bulk button never includes a document that may show another client: those are ticked one by one.
+        const releasable = g.docs.filter((d) => d.clean && !MAY_SHOW_ANOTHER_CLIENT.includes(d.reason));
         return (
           <Card key={g.clientId} className="mb-4" title={<span>{g.client} <span className="text-sm font-normal text-slate-600">· {g.docs.length} hidden</span></span>}>
             <ul className="divide-y divide-ivory-200" data-testid={`review-group-${g.clientId}`}>
