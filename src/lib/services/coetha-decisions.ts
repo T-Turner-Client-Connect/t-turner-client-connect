@@ -37,7 +37,7 @@ const MAX_ITEMS = 60;
 
 export type DecisionItem =
   | { type: "new_account"; accountCode: string; name: string; accountType: string; subtype?: string | null; description?: string; reason?: string }
-  | { type: "post_bank_row"; ref?: string; bankTransactionId?: string; date?: string; amount?: number; accountCode: string; memo?: string; reason?: string; basis?: Basis; quote?: string }
+  | { type: "post_bank_row"; ref?: string; bankTransactionId?: string; date?: string; amount?: number; checkNumber?: string; bankAccount?: string; accountCode: string; memo?: string; reason?: string; basis?: Basis; quote?: string }
   | { type: "journal_entry"; date: string; memo: string; reason?: string; basis?: Basis; quote?: string; lines: { accountCode: string; debit?: number | null; credit?: number | null; description?: string | null }[] };
 
 export type PrepareResult = { index: number; ok: boolean; message: string; proposalId?: string; posted?: boolean };
@@ -165,10 +165,30 @@ async function payrollHold(clientId: string, t: { id: string; date: Date; amount
   return ex && ex.reason.startsWith("Payroll:") ? ex.reason : null;
 }
 
-/** The waiting rows in the same order Ask Coetha numbers them (W1, W2, ...). */
-async function waitingRefs(clientId: string) {
-  const rows = await prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED" }, orderBy: [{ date: "asc" }, { id: "asc" }], take: 1000, select: { id: true } });
-  return new Map(rows.map((r, i) => [`W${i + 1}`, r.id]));
+/** The ids behind W-references, in the same order Ask Coetha numbers the waiting list (W1, W2, ..., no limit). */
+async function waitingRefs(clientId: string, refs: string[]) {
+  const { idsForRefs } = await import("./waiting-rows");
+  return idsForRefs(clientId, refs);
+}
+
+/**
+ * The one waiting row with this date and amount (and check number, and bank account, when given).
+ * Refused when none or more than one matches: the post never guesses between rows.
+ */
+async function matchWaitingRow(clientId: string, it: { date?: string; amount?: number; checkNumber?: string; bankAccount?: string }): Promise<{ id: string } | { problem: string }> {
+  if (!it.date || !/^\d{4}-\d{2}-\d{2}$/.test(it.date) || it.amount === undefined) return { problem: "Give the row's id (bankTransactionId), its W-reference, or its exact date and amount." };
+  const { waitingWhere } = await import("./waiting-rows");
+  const acct = it.bankAccount ? await prisma.ledgerAccount.findFirst({ where: { clientId, code: String(it.bankAccount).trim().slice(0, 20) }, select: { id: true } }) : null;
+  if (it.bankAccount && !acct) return { problem: `No bank or card account with code ${String(it.bankAccount).slice(0, 20)}.` };
+  const c = Math.abs(cents(it.amount));
+  const where = await waitingWhere(clientId, { from: it.date, to: it.date, accountId: acct?.id });
+  const rows = await prisma.bankTransaction.findMany({ where: { ...where, amountCents: { in: [c, -c] } }, select: { id: true, description: true }, take: 50 });
+  const check = String(it.checkNumber ?? "").replace(/\D/g, "");
+  const hits = check ? rows.filter((r) => new RegExp(`(^|\\D)0*${check}(\\D|$)`).test(r.description)) : rows;
+  const what = `${it.date} ${usd(c)}${check ? ` check ${check}` : ""}`;
+  if (hits.length === 1) return { id: hits[0].id };
+  if (!hits.length) return { problem: `No waiting bank row matches ${what}; nothing was prepared.` };
+  return { problem: `${hits.length} waiting bank rows match ${what}, so none was posted. Name the row by its id (search_bank_transactions or list_waiting_rows returns it)${check ? "" : " or add its check number"}.` };
 }
 
 /**
@@ -182,7 +202,7 @@ export async function prepareDecisions(actor: Actor, clientId: string, items: De
   if (items.length > MAX_ITEMS) throw new ValidationError(`Prepare at most ${MAX_ITEMS} entries at a time.`);
   const accounts = await prisma.ledgerAccount.findMany({ where: { clientId }, select: { id: true, code: true, name: true, type: true, subtype: true, active: true } });
   const byCode = new Map(accounts.map((a) => [a.code, a]));
-  const refs = items.some((i) => i.type === "post_bank_row" && i.ref) ? await waitingRefs(clientId) : new Map<string, string>();
+  const refs = await waitingRefs(clientId, items.flatMap((i) => (i.type === "post_bank_row" && i.ref ? [i.ref] : [])));
   const locked = book.lockedThrough ? ymdOf(book.lockedThrough) : null;
   const opening = book.openingDate ? ymdOf(book.openingDate) : null;
   // New accounts Coetha has proposed and Tabitha hasn't decided yet (this call's and earlier ones).
@@ -232,7 +252,13 @@ export async function prepareDecisions(actor: Actor, clientId: string, items: De
     if (it.type === "post_bank_row") {
       // W-numbers move as rows are posted, so a row named by its W-number must also give its date and amount.
       if (!it.bankTransactionId && (it.date === undefined || it.amount === undefined)) { fail(`${it.ref ?? "That row"}: give the row's date and amount with its W-number, so the right row is posted.`); continue; }
-      const id = it.bankTransactionId ?? (it.ref ? refs.get(it.ref.trim().toUpperCase()) : undefined);
+      let id = it.bankTransactionId ?? (it.ref ? refs.get(it.ref.trim().toUpperCase()) : undefined);
+      if (!id && !it.ref && !it.bankTransactionId) {
+        // No id or W-reference: the date, amount (and check number) must match exactly ONE waiting row.
+        const m = await matchWaitingRow(clientId, it);
+        if ("problem" in m) { fail(m.problem); continue; }
+        id = m.id;
+      }
       if (!id) { fail(`${it.ref ?? "That row"} isn't one of the waiting bank rows (it may already be posted).`); continue; }
       const t = await prisma.bankTransaction.findFirst({ where: { id, clientId }, include: { account: { select: { name: true } } } });
       if (!t || t.status !== "UNREVIEWED") { fail(`${it.ref ?? "That row"} is already posted or excluded, so it wasn't prepared again.`); continue; }
@@ -509,7 +535,7 @@ export async function reverseAutoPosted(actor: Actor, clientId: string, proposal
 export const PREPARE_TOOL = {
   name: "prepare_entries",
   description:
-    "Post or prepare entries for ONE business (offered only when Tabitha is asking). Under her standing authorization, items with basis routine (a rule or how this vendor was posted before), senior_accountant (your professional judgment, with the reason) or tabitha_said (her exact words in quote) are POSTED immediately; anything else waits on her Apply These Decisions card. The result says, item by item, what was posted and what is waiting. Use post_bank_row for a waiting bank row (its W-reference, with its date and amount exactly as in the records; many rows in one call) and journal_entry for reclassifications or corrections of entries already posted (balanced debits and credits by account code). When the right account doesn't exist in the chart, add a new_account item (a code that fits the chart's numbering, a plain name and the correct type) in the same call and use its code in the entries. Leave out only genuine exceptions (no evidence for any treatment); they stay waiting for her. Payroll withdrawals (ADP net pay, ADP tax) are not posted to expense accounts such as Officer Compensation: in months the payroll register covers they are recorded from the register (wages, withholdings, employer taxes, net pay) and cleared automatically; if the result says a payroll row wasn't prepared, tell Tabitha the one reason, not each row.",
+    "Post or prepare entries for ONE business (offered only when Tabitha is asking). Under her standing authorization, items with basis routine (a rule or how this vendor was posted before), senior_accountant (your professional judgment, with the reason) or tabitha_said (her exact words in quote) are POSTED immediately; anything else waits on her Apply These Decisions card. The result says, item by item, what was posted and what is waiting. Use post_bank_row for a waiting bank row (preferably its id from list_waiting_rows or search_bank_transactions; or its W-reference with its date and amount exactly as in the records; or, with neither, its exact date and amount plus the check number, which must match exactly one waiting row; many rows in one call) and journal_entry for reclassifications or corrections of entries already posted (balanced debits and credits by account code). When the right account doesn't exist in the chart, add a new_account item (a code that fits the chart's numbering, a plain name and the correct type) in the same call and use its code in the entries. Leave out only genuine exceptions (no evidence for any treatment); they stay waiting for her. Payroll withdrawals (ADP net pay, ADP tax) are not posted to expense accounts such as Officer Compensation: in months the payroll register covers they are recorded from the register (wages, withholdings, employer taxes, net pay) and cleared automatically; if the result says a payroll row wasn't prepared, tell Tabitha the one reason, not each row.",
   input_schema: {
     type: "object" as const,
     properties: {
@@ -522,7 +548,9 @@ export const PREPARE_TOOL = {
             name: { type: "string", description: "new_account: the account's name, e.g. Business Licenses & Permits" },
             accountType: { type: "string", enum: ["ASSET", "LIABILITY", "EQUITY", "INCOME", "EXPENSE"], description: "new_account: the account type" },
             ref: { type: "string", description: "post_bank_row: the waiting row's W-reference, e.g. W28 (date and amount are required with it)" },
-            bankTransactionId: { type: "string", description: "post_bank_row: instead of ref, the row id add_bank_activity returned for a row it just entered" },
+            bankTransactionId: { type: "string", description: "post_bank_row: instead of ref, the row's id as list_waiting_rows, search_bank_transactions or add_bank_activity returned it (preferred: it never changes)" },
+            checkNumber: { type: "string", description: "post_bank_row without id or ref: the check number, to pick the one row with this date and amount" },
+            bankAccount: { type: "string", description: "post_bank_row without id or ref: the bank or card account's code, to narrow the match" },
             date: { type: "string", description: "YYYY-MM-DD. post_bank_row: the row's date; journal_entry: the date of the month it belongs to (a correction of March payroll is dated in March, even if March is closed)" },
             amount: { type: "number", description: "post_bank_row: the row's amount in dollars as shown in the records" },
             accountCode: { type: "string", description: "post_bank_row: the account it is posted to; new_account: the new account's code" },
@@ -631,7 +659,7 @@ export async function runHoldRowsTool(actor: Actor, clientId: string, input: unk
   if (!refs.length) return { error: "Give the W-references to hold." };
   const release = i.release === true;
   const reason = clip(i.reason, 300) || "Held by Tabitha as an exception until identified.";
-  const map = await waitingRefs(clientId);
+  const map = await waitingRefs(clientId, refs);
   const out = [];
   for (const ref of refs) {
     // Already held rows stay in the waiting list, so a ref still resolves; a released hold looks it up the same way.
@@ -672,11 +700,11 @@ export async function runCompareRowsTool(actor: Actor, clientId: string, input: 
   if (!pairs.length) return { error: "Give pairs of W-references: {ref: the suspected copy, of: the original}." };
   const hold = i.hold === true;
   if (hold && !(await isPrimaryOwner(actor.id))) return { error: "Only Tabitha holds rows. Run it without hold to compare." };
-  const map = await waitingRefs(clientId);
+  const map = await waitingRefs(clientId, pairs.flatMap((p) => [p.ref, p.of]));
   const ids = [...new Set(pairs.flatMap((p) => [map.get(p.ref), map.get(p.of)]).filter((x): x is string => !!x))];
   const rows = await prisma.bankTransaction.findMany({ where: { id: { in: ids }, clientId }, select: { id: true, accountId: true, date: true, amountCents: true, description: true, providerId: true, providerAccountId: true, source: true, flag: true, flagNote: true, account: { select: { code: true, name: true } } } });
   const byId = new Map(rows.map((r) => [r.id, r]));
-  const show = (ref: string, r: (typeof rows)[number]) => ({ ref, gl: `${r.account.code} ${r.account.name}`, date: ymdOf(r.date), amount: `${r.amountCents < 0 ? "-" : ""}${usd(r.amountCents)}`, description: r.description.slice(0, 80), bankTransactionId: maskId(r.providerId), source: r.source, flag: r.flag });
+  const show = (ref: string, r: (typeof rows)[number]) => ({ ref, gl: `${r.account.code} ${r.account.name}`, date: ymdOf(r.date), amount: `${r.amountCents < 0 ? "-" : ""}${usd(r.amountCents)}`, description: r.description.slice(0, 80), id: r.id, bankReference: maskId(r.providerId), source: r.source, flag: r.flag });
   const out = [];
   for (const p of pairs) {
     const a = byId.get(map.get(p.ref) ?? ""), b = byId.get(map.get(p.of) ?? "");
@@ -719,6 +747,6 @@ export async function runCompareRowsTool(actor: Actor, clientId: string, input: 
   const refOf = new Map([...map].map(([ref, id]) => [id, ref]));
   const asked = new Set(ids);
   const others = [...groups.values()].filter((g) => new Set(g.map((t) => t.accountId)).size > 1 && !g.some((t) => asked.has(t.id)))
-    .map((g) => ({ refs: g.map((t) => refOf.get(t.id) ?? t.status), bankTransactionId: maskId(g[0].providerId) }));
+    .map((g) => ({ refs: g.map((t) => refOf.get(t.id) ?? t.status), ids: g.map((t) => t.id), bankReference: maskId(g[0].providerId) }));
   return { pairs: out, otherRowsWithTheSameBankIdUnderTwoGls: { count: others.length, first: others.slice(0, 20) }, note: "Nothing was deleted, merged or excluded. Held rows are never posted until Tabitha releases them." };
 }

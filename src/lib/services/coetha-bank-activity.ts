@@ -111,6 +111,25 @@ export async function addBankActivity(actor: Actor, clientId: string, input: Inp
   const imp = await importBankCsv(actor, clientId, ledger.id, { fileName: `${docName} (entered by Coetha, ${first} to ${last})`.slice(0, 200), text: csv });
   await audit(prisma, { actorId: actor.id, action: "coetha.bank_activity_entered", entityType: "LedgerAccount", entityId: ledger.id, clientId, details: { from: first, to: last, read: txns.length, added: imp.added, duplicates: imp.duplicates, startingCents: start, endingCents: end, importId: imp.id, source: docName } });
   const rows = await prisma.bankTransaction.findMany({ where: { clientId, importId: imp.id }, orderBy: [{ date: "asc" }, { id: "asc" }], take: 300, select: { id: true, date: true, amountCents: true, description: true, status: true } });
+  // Rows the bank activity repeated that were already in the books: name the row already on file
+  // (same account, date and amount; nothing new was added for it) so it can be posted by its id.
+  const alreadyRows: { bankTransactionId: string; date: string; amount: number; description: string; status: string }[] = [];
+  if (imp.duplicates > 0) {
+    const fresh = new Map<string, number>();
+    for (const r of rows) { const k = `${r.date.toISOString().slice(0, 10)}|${r.amountCents}`; fresh.set(k, (fresh.get(k) ?? 0) + 1); }
+    const used = new Set<string>();
+    for (const t of txns) {
+      const k = `${t.date}|${t.amountCents}`;
+      if ((fresh.get(k) ?? 0) > 0) { fresh.set(k, fresh.get(k)! - 1); continue; }
+      const cands = await prisma.bankTransaction.findMany({ where: { clientId, accountId: ledger.id, date: new Date(`${t.date}T00:00:00Z`), amountCents: t.amountCents, NOT: { importId: imp.id } }, orderBy: { id: "asc" }, select: { id: true, date: true, amountCents: true, description: true, status: true } });
+      const norm = (d: string) => d.toLowerCase().replace(/\s+/g, " ").trim();
+      const pick = cands.find((c) => !used.has(c.id) && norm(c.description) === norm(t.description)) ?? cands.find((c) => !used.has(c.id));
+      if (!pick) continue;
+      used.add(pick.id);
+      alreadyRows.push({ bankTransactionId: pick.id, date: t.date, amount: pick.amountCents / 100, description: pick.description, status: pick.status === "UNREVIEWED" ? "waiting" : pick.status.toLowerCase() });
+      if (alreadyRows.length >= 300) break;
+    }
+  }
   return {
     entered: true,
     account: registryLabel(acct),
@@ -118,6 +137,7 @@ export async function addBankActivity(actor: Actor, clientId: string, input: Inp
     transactionsGiven: txns.length,
     added: imp.added,
     alreadyInBooks: imp.duplicates,
+    ...(alreadyRows.length ? { alreadyInBooksRows: alreadyRows } : {}),
     balanceAfter: usd(end),
     newRows: rows.map((r) => ({ bankTransactionId: r.id, date: r.date.toISOString().slice(0, 10), amount: r.amountCents / 100, description: r.description, status: r.status === "UNREVIEWED" ? "waiting" : r.status.toLowerCase() })),
     note: "Entered as waiting bank rows (nothing posted). Prepare their postings now with prepare_entries (post_bank_row with each row's bankTransactionId) when Tabitha is asking, or tell staff they're ready to categorize.",

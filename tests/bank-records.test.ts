@@ -336,7 +336,7 @@ describe("what Coetha sees and does for an account without statements", () => {
     const W = { orig: ref((t) => t.id === orig.id), copy: ref((t) => t.fingerprint === "copy-1"), look: ref((t) => t.fingerprint === "lookalike") };
     expect(await runCompareRowsTool(w.daria, w.biz.id, { pairs: [{ ref: W.copy, of: W.orig }], hold: true })).toEqual({ error: "Only Tabitha holds rows. Run it without hold to compare." });
     const r = await runCompareRowsTool(w.tabitha, w.biz.id, { pairs: [{ ref: W.copy, of: W.orig }, { ref: W.look, of: W.orig }], hold: true });
-    expect(r).toMatchObject({ pairs: [{ verdict: "EXACT_DUPLICATE", held: true, copy: { gl: "1019 Checking (second registration)", bankTransactionId: "…fx-4" } }, { verdict: "SAME_DETAILS_DIFFERENT_ID", held: false }] });
+    expect(r).toMatchObject({ pairs: [{ verdict: "EXACT_DUPLICATE", held: true, copy: { gl: "1019 Checking (second registration)", bankReference: "…fx-4" } }, { verdict: "SAME_DETAILS_DIFFERENT_ID", held: false }] });
     const copy = await prisma.bankTransaction.findFirstOrThrow({ where: { fingerprint: "copy-1" } });
     expect(copy).toMatchObject({ flag: "HELD", status: "UNREVIEWED" });
     expect(copy.flagNote).toMatch(/^Exact duplicate copy of 2026-11-10 \$50\.00 under \d+ \(same bank transaction ID …fx-4\)\. Held by Tabitha; not deleted\./);
