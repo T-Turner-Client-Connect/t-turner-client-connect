@@ -31,7 +31,13 @@ export async function cashProof(actor: Actor, clientId: string) {
     const recs = await prisma.accountReconciliation.findMany({ where: { bookkeepingAccountId: r.id, endingBalanceCents: { not: null }, statementClosingDate: { not: null } }, orderBy: [{ year: "asc" }, { month: "asc" }] });
     if (!recs.length) continue;
     const last = recs[recs.length - 1];
-    const first = await prisma.accountReconciliation.findFirst({ where: { bookkeepingAccountId: r.id, beginningBalanceCents: { not: null } }, orderBy: [{ year: "asc" }, { month: "asc" }] });
+    const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
+    // The first statement month the proof starts from. Once an opening is posted in the books, a
+    // statement for a month that starts before the opening date (e.g. a prior-year December kept on
+    // file for reference) is history the opening already includes: its beginning balance is not the
+    // opening, and using it would show the whole prior-period change as a false difference.
+    const withBeginning = await prisma.accountReconciliation.findMany({ where: { bookkeepingAccountId: r.id, beginningBalanceCents: { not: null } }, orderBy: [{ year: "asc" }, { month: "asc" }] });
+    const first = withBeginning.find((x) => !book?.openingDate || new Date(Date.UTC(x.year, x.month - 1, 1)) >= book.openingDate) ?? null;
     const asOf = last.statementClosingDate!;
     const dateTo = { lte: asOf };
     // Which opening the proof starts from — the balance at the START of this account's activity:
@@ -40,7 +46,6 @@ export async function cashProof(actor: Actor, clientId: string) {
     //     comes before that month (a later month's beginning balance is NOT an opening balance);
     //  3. otherwise Coetha's proposed December 31 balance (bank records), awaiting Tabitha's approval:
     //     provisional, never posted from here.
-    const book = await prisma.ledgerBook.findUnique({ where: { clientId }, select: { openingDate: true } });
     const earliestRow = await prisma.bankTransaction.findFirst({ where: { clientId, accountId: acct.id, status: { not: "EXCLUDED" } }, orderBy: { date: "asc" }, select: { date: true } });
     const firstStart = first ? new Date(Date.UTC(first.year, first.month - 1, 1)) : null;
     const statementIsOpening = !!firstStart && (!earliestRow || earliestRow.date >= firstStart);
