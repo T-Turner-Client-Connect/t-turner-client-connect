@@ -551,15 +551,22 @@ export async function hiddenTaxReview(actor: Actor) {
   return { total: all.length, groups: list };
 }
 
-/** Hidden for reasons Tabitha's "Release all" never covers: never past the virus scan, or staff-only by design before the audit. */
-const NOT_RELEASED_BY_RELEASE_ALL: HiddenReason[] = ["NOT_CLEAN", "STAFF_ONLY_BEFORE"];
+/**
+ * Hidden for reasons "Release all" never covers: never past the virus scan, staff-only by design
+ * before the audit, or held because ANOTHER client may be on it (another client's SSN/EIN, more than
+ * one client's identifiers, another client's name, or an ownership hold for another reason). Those
+ * stay held for Tabitha's one-by-one review, so a bulk release can never show one client's
+ * identifiers to another.
+ */
+export const MAY_SHOW_ANOTHER_CLIENT: HiddenReason[] = ["HELD_OTHER_ID", "HELD_MULTI", "HELD_NAME", "HELD_OTHER"];
+export const NOT_RELEASED_BY_RELEASE_ALL: HiddenReason[] = ["NOT_CLEAN", "STAFF_ONLY_BEFORE", ...MAY_SHOW_ANOTHER_CLIENT];
 
 /**
- * Tabitha's "Release all": every hidden 2022–2025 tax document, held ones included, goes to the
- * portal of the client it is filed under, by the same release as her review (each audited, her
+ * Tabitha's "Release all": every hidden 2022–2025 tax document that shows no other client (see
+ * NOT_RELEASED_BY_RELEASE_ALL) goes to the portal of the client it is filed under, by the same release as her review (each audited, her
  * decision recorded so later audit runs don't hide it again; nothing deleted, no client notified).
- * Files that haven't passed the virus scan and files that were staff-only before the audit are
- * left as they are. Works within a time budget; press again for the rest.
+ * Held files that may show another client, files that haven't passed the virus scan and files that
+ * were staff-only before the audit are left as they are. Works within a time budget; press again.
  */
 export async function releaseAllHiddenTaxDocuments(actor: Actor, opts: { budgetMs: number }) {
   await owner(actor);
