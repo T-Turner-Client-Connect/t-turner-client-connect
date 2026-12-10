@@ -88,7 +88,8 @@ describe("What Coetha remembers for a business", () => {
     toolInput = { instructions: ["W-2 payroll never goes to contract labor: gross wages to Wages, the employer's taxes to Payroll Taxes."] };
     await askCoetha(s.tabitha, s.biz.id, "TOOL: for all my clients, W-2 payroll never goes to contract labor");
     expect(JSON.parse(toolResults[0]).rememberedForEveryBusiness).toHaveLength(1);
-    // Both businesses' questions carry it, whoever asks.
+    // Both businesses' questions carry it, whoever asks (Daria works on both here).
+    await prisma.client.update({ where: { id: s.other.id }, data: { assignedToId: s.daria.id } });
     for (const id of [s.biz.id, s.other.id]) {
       sent = [];
       await askCoetha(s.daria, id, "What's still open?");
