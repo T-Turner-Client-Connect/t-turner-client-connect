@@ -7,7 +7,7 @@ import { requireOffice } from "@/lib/auth/owner";
 import { prisma } from "@/lib/prisma";
 import { downloadToken } from "@/lib/services/documents";
 import { HIDDEN_REASON, hiddenTaxReview, type HiddenReason } from "@/lib/services/tax-document-audit";
-import { releaseReviewedTaxDocsAction } from "@/app/actions/tax-document-audit";
+import { releaseAllHiddenTaxDocsAction, releaseReviewedTaxDocsAction } from "@/app/actions/tax-document-audit";
 
 export const metadata = { title: "Review hidden tax documents" };
 
@@ -36,6 +36,7 @@ export default async function HiddenTaxReviewPage({ searchParams }: { searchPara
   const needle = q.trim().toLowerCase();
   const groups = needle ? r.groups.filter((g) => g.client.toLowerCase().includes(needle)) : r.groups;
   const label = (c: { displayName: string; businessName: string | null }) => c.businessName || c.displayName;
+  const releaseAllCount = r.groups.reduce((n, g) => n + g.docs.filter((d) => d.reason !== "NOT_CLEAN" && d.reason !== "STAFF_ONLY_BEFORE").length, 0);
 
   return (
     <>
@@ -53,6 +54,12 @@ export default async function HiddenTaxReviewPage({ searchParams }: { searchPara
           <Button type="submit" variant="secondary">Filter</Button>
         </form>
         <p className="mt-2 text-sm text-navy-800" data-testid="review-total"><strong>{r.total}</strong> hidden across <strong>{r.groups.length}</strong> client{r.groups.length === 1 ? "" : "s"}{needle ? ` · showing ${groups.length}` : ""}.</p>
+        {releaseAllCount > 0 && (
+          <ActionForm action={releaseAllHiddenTaxDocsAction} className="mt-3 border-t border-ivory-200 pt-3" confirm={`Release all ${releaseAllCount} hidden tax documents, including the held ones, to the portal of the client each is filed under? Each release is recorded in the audit log; nothing is deleted and no client is notified.`}>
+            <Button type="submit" data-testid="release-all-hidden">Release all {releaseAllCount} to their clients&apos; portals</Button>
+            <p className="mt-1 text-xs text-slate-600">Includes held documents, even those showing another client&apos;s name or SSN/EIN. Not included: files that haven&apos;t passed the virus scan, and files that were staff-only before the audit. Large batches release in parts: press again until none remain.</p>
+          </ActionForm>
+        )}
       </Card>
 
       <datalist id="all-clients">{clients.map((c) => <option key={c.id} value={`${label(c)} — ${c.id}`} />)}</datalist>

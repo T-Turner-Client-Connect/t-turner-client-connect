@@ -551,6 +551,32 @@ export async function hiddenTaxReview(actor: Actor) {
   return { total: all.length, groups: list };
 }
 
+/** Hidden for reasons Tabitha's "Release all" never covers: never past the virus scan, or staff-only by design before the audit. */
+const NOT_RELEASED_BY_RELEASE_ALL: HiddenReason[] = ["NOT_CLEAN", "STAFF_ONLY_BEFORE"];
+
+/**
+ * Tabitha's "Release all": every hidden 2022–2025 tax document, held ones included, goes to the
+ * portal of the client it is filed under, by the same release as her review (each audited, her
+ * decision recorded so later audit runs don't hide it again; nothing deleted, no client notified).
+ * Files that haven't passed the virus scan and files that were staff-only before the audit are
+ * left as they are. Works within a time budget; press again for the rest.
+ */
+export async function releaseAllHiddenTaxDocuments(actor: Actor, opts: { budgetMs: number }) {
+  await owner(actor);
+  const started = Date.now();
+  const eligible = (await hiddenTaxDocuments()).filter((d) => !NOT_RELEASED_BY_RELEASE_ALL.includes(d.reason));
+  let released = 0;
+  const skipped: string[] = [];
+  for (const d of eligible) {
+    if (Date.now() - started > opts.budgetMs) break;
+    const r = await releaseTaxDocumentsAfterReview(actor, [d.id]);
+    released += r.released;
+    skipped.push(...r.skipped);
+  }
+  const remaining = (await hiddenTaxDocuments()).filter((d) => !NOT_RELEASED_BY_RELEASE_ALL.includes(d.reason)).length;
+  return { released, remaining, skipped };
+}
+
 /**
  * Tabitha's release after review: each chosen document goes to the portal of the client it is filed
  * under, or, with moveTo, is moved to that client (same stored file, no duplicate) and released

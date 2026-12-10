@@ -64,3 +64,18 @@ export async function releaseReviewedTaxDocsAction(_prev: ActionState, fd: FormD
     return parts.join(" ");
   });
 }
+
+/** Tabitha's "Release all": every hidden 2022–2025 tax document to the portal of the client it's filed under (see releaseAllHiddenTaxDocuments). */
+export async function releaseAllHiddenTaxDocsAction(_prev: ActionState): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { releaseAllHiddenTaxDocuments } = await import("@/lib/services/tax-document-audit");
+    const r = await releaseAllHiddenTaxDocuments(actor, { budgetMs: 20_000 });
+    revalidatePath("/owner/tax-document-audit");
+    revalidatePath("/owner/tax-document-audit/review");
+    const parts = [`Released ${r.released} document${r.released === 1 ? "" : "s"} to the portal of the client each is filed under.`];
+    if (r.remaining) parts.push(`${r.remaining} still to release: press Release all again.`);
+    if (r.skipped.length) parts.push(`Not released: ${r.skipped.join("; ")}.`);
+    return parts.join(" ");
+  });
+}
