@@ -205,6 +205,31 @@ describe("Apply These Decisions: Coetha prepares the entries from Tabitha's deci
     expect(await prisma.journalEntry.count({ where: { clientId: s.biz.id, memo: "July correction" } })).toBe(0);
   });
 
+  it("an approved or released month comes to Tabitha even when the books aren't closed through it", async () => {
+    const s = await setup();
+    await setOwnerSwitch(s.tabitha, "coethaAutoPost", true);
+    // October's P&L is approved and November's released; the books are not closed at all.
+    const doc = async (month: number, published: boolean) => {
+      const file = await prisma.storedFile.create({ data: { kind: "CLIENT_DOCUMENT", storageKey: `test/pl-${month}.pdf`, originalName: "pl.pdf", title: "Fictional P&L", mimeType: "application/pdf", sizeBytes: 10 } });
+      await prisma.document.create({ data: { clientId: s.biz.id, category: "BOOKKEEPING", title: `Fictional P&L ${month}`, visibility: published ? "PUBLISHED" : "STAFF_ONLY", scanStatus: "CLEAN", reportType: "PROFIT_AND_LOSS", reviewStatus: "APPROVED", fileId: file.id, year: 2026, month } });
+    };
+    await doc(10, false);
+    await doc(11, true);
+    expect((await prisma.ledgerBook.findUniqueOrThrow({ where: { clientId: s.biz.id } })).lockedThrough).toBeNull();
+    const r = await prepareDecisions(s.tabitha, s.biz.id, [
+      { type: "journal_entry", date: "2026-10-28", memo: "October reclass", basis: "senior_accountant", reason: "Fictional lease agreement", lines: [{ accountCode: "3100", debit: 26 }, { accountCode: "6600", credit: 26 }] },
+      { type: "journal_entry", date: "2026-11-27", memo: "November reclass", basis: "senior_accountant", reason: "Fictional lease agreement", lines: [{ accountCode: "3100", debit: 26 }, { accountCode: "6600", credit: 26 }] },
+      { type: "journal_entry", date: "2026-09-28", memo: "September reclass", basis: "senior_accountant", reason: "Fictional lease agreement", lines: [{ accountCode: "3100", debit: 26 }, { accountCode: "6600", credit: 26 }] },
+    ], "chat");
+    expect(r[0]).toMatchObject({ ok: true, posted: false });
+    expect(r[0].message).toMatch(/that month's statements were approved, so it waits for you/);
+    expect(r[1]).toMatchObject({ ok: true, posted: false });
+    expect(r[1].message).toMatch(/released to the client, so it waits for you/);
+    // An ordinary month still posts under the standing authorization.
+    expect(r[2]).toMatchObject({ ok: true, posted: true });
+    expect(await prisma.journalEntry.count({ where: { clientId: s.biz.id, memo: { in: ["October reclass", "November reclass"] } } })).toBe(0);
+  });
+
   it("a later Run Coetha never replaces Tabitha's decisions; her decision replaces other open drafts for the same row", async () => {
     const s = await setup();
     const w4 = await s.row("CHASE EPAY");
