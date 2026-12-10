@@ -127,10 +127,12 @@ async function autoPost(clientId: string, proposalId: string, basis: string): Pr
   const date = ((await prisma.coethaProposal.findUnique({ where: { id: proposalId }, select: { payload: true } }))?.payload as { date?: string } | null)?.date ?? "";
   const book = await bookOf(clientId);
   const locked = book.lockedThrough ? ymdOf(book.lockedThrough) : null;
-  if (locked && date && date <= locked) {
-    // Tabitha's standing authorization covers ordinary closed months; finalized ones come to her.
+  // A month whose statements Tabitha approved or released (or whose return was filed) always comes
+  // to her, whether or not the books were closed through it: the standing authorization covers only
+  // ordinary months. (Checking only closed months let changes into approved, still-open months.)
+  if (date) {
     const why = await closedMonthEscalation(clientId, date);
-    if (why) return { posted: false, held: `the books are closed through ${locked} and ${why}, so it waits for you` };
+    if (why) return { posted: false, held: locked && date <= locked ? `the books are closed through ${locked} and ${why}, so it waits for you` : `${why}, so it waits for you` };
   }
   try {
     const r = await withMonthsOpened(owner, clientId, date || "9999-12-31", `Coetha's standing authorization: supported correction dated ${date}`, () => approveCoethaProposal(owner, clientId, proposalId, { note: `Posted automatically (${basis})` }));
