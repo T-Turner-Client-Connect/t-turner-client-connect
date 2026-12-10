@@ -7,7 +7,7 @@ import { closeBooksThrough, importBankCsv, postJournalEntry, postOpeningBalances
 import { registerAccount } from "@/lib/services/bank-accounts";
 import { runWorkflowMonitor } from "@/lib/services/monthly-workflow";
 import { approveCoethaProposal, rejectCoethaProposal } from "@/lib/services/coetha";
-import { setTaxClassification, taxProfile } from "@/lib/services/tax-classification";
+import { classificationReport, setClassifications, setTaxClassification, suggestedClassification, taxProfile } from "@/lib/services/tax-classification";
 import { clientBalanceSheet, clientGeneralLedger, clientInterimStatements, clientProfitAndLoss, clientStatementPdf, clientStatementStatus, clientText, interimBalanceSheet, interimProfitAndLoss, releaseInterimStatement, revokeInterimStatement } from "@/lib/services/client-statements";
 import { acceptPortalInvite, invitePortalUser } from "@/lib/services/portal-accounts";
 import { portalDocuments } from "@/lib/services/documents";
@@ -52,6 +52,33 @@ describe("business tax classification", () => {
     const book = await prisma.ledgerBook.findUniqueOrThrow({ where: { clientId: w.biz.id } });
     expect(book).toMatchObject({ basis: "ACCRUAL", fiscalYearStartMonth: 7 });
     expect(await prisma.auditLog.count({ where: { action: "business.tax_classification_set", actorId: w.tabitha.id } })).toBe(1);
+  });
+
+  it("every client on one page: unset ones first with a suggestion from the entity type; Tabitha saves them all at once", async () => {
+    const w = await world();
+    const second = await createClient(w.tabitha, { businessName: "Pretend Partners Diner LLC", clientType: "BUSINESS", status: "ACTIVE" });
+    await saveProfile(w.tabitha, second.id, { active: true, frequency: "MONTHLY", payroll: true });
+    await prisma.client.update({ where: { id: second.id }, data: { entityType: "PARTNERSHIP" } });
+    const third = await createClient(w.tabitha, { businessName: "Already Set Pretend Shop LLC", clientType: "BUSINESS", status: "ACTIVE" });
+    await saveProfile(w.tabitha, third.id, { active: true, frequency: "MONTHLY", payroll: false });
+    await setTaxClassification(w.tabitha, third.id, { classification: "SCHEDULE_C" });
+    const report = await classificationReport();
+    expect(report.map((r) => [r.name, r.current, r.suggested])).toEqual([
+      ["Lakeside Pretend Bakery LLC", null, null],
+      ["Pretend Partners Diner LLC", null, "FORM_1065"],
+      ["Already Set Pretend Shop LLC", "SCHEDULE_C", null],
+    ]);
+    // Only Tabitha.
+    await expect(setClassifications(w.daria, [{ clientId: w.biz.id, classification: "SCHEDULE_C" }])).rejects.toBeInstanceOf(ForbiddenError);
+    // Blank rows and unchanged rows are left alone; each change is saved and audited per client.
+    const saved = await setClassifications(w.tabitha, [{ clientId: w.biz.id, classification: "SCHEDULE_C" }, { clientId: second.id, classification: "FORM_1065" }, { clientId: third.id, classification: "SCHEDULE_C" }, { clientId: "nobody", classification: "" }]);
+    expect(saved).toBe(2);
+    expect((await taxProfile(second.id)).classification).toBe("FORM_1065");
+    expect((await taxProfile(w.biz.id)).classification).toBe("SCHEDULE_C");
+    expect(await prisma.auditLog.count({ where: { action: "business.tax_classification_set" } })).toBe(3);
+    await expect(setClassifications(w.tabitha, [{ clientId: w.biz.id, classification: "LLC" }])).rejects.toThrow(/Choose the tax classification/);
+    expect(suggestedClassification("S_CORP")).toBe("FORM_1120S");
+    expect(suggestedClassification("C_CORP")).toBeNull();
   });
 
   it("Coetha may only recommend a change; staff can't approve it; Tabitha's approval updates it (audited); a rejection changes nothing", async () => {

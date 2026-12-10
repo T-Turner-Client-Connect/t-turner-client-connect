@@ -297,3 +297,16 @@ export async function cancelTaxElectionAction(clientId: string, electionId: stri
     return "Election cancelled (kept on record with your reason).";
   });
 }
+
+/** Owner's Office → Tax classifications: every changed row saved at once (Tabitha only, enforced in the service). */
+export async function saveClassificationsAction(_prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const choices = [...fd.entries()].filter(([k]) => k.startsWith("c:")).map(([k, v]) => ({ clientId: k.slice(2), classification: String(v) }));
+    const { setClassifications } = await import("@/lib/services/tax-classification");
+    const saved = await setClassifications(actor, choices);
+    revalidatePath("/owner/tax-classifications");
+    for (const c of choices) if (c.classification) revalidatePath(`/bookkeeping/${c.clientId}/profile`);
+    return saved ? `Saved ${saved} classification${saved === 1 ? "" : "s"}. Coetha re-checks the payroll and owner items waiting on them on her next pass.` : "Nothing changed.";
+  });
+}
