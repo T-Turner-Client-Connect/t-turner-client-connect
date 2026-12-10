@@ -1,4 +1,5 @@
 import "server-only";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import type { Actor } from "@/lib/auth/actor";
 import { assertLedger, ymdOf } from "./ledger";
@@ -40,12 +41,17 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const code = new Map(accounts.map((a) => [a.id, a.code]));
   const label = (id: string | null | undefined) => (id ? code.get(id) ?? "?" : null);
 
-  const [waitingTotal, waiting, excluded, byStatus, drafts] = await Promise.all([
-    prisma.bankTransaction.count({ where: { clientId, status: "UNREVIEWED" } }),
-    prisma.bankTransaction.findMany({ where: { clientId, status: "UNREVIEWED" }, orderBy: [{ date: "asc" }, { id: "asc" }], take: SNAPSHOT_ROWS, select: { id: true, date: true, amountCents: true, description: true, accountId: true, flag: true, flagNote: true } }),
+  const { openingDateOf, waitingWhere } = await import("./waiting-rows");
+  const opening = await openingDateOf(clientId);
+  const waitingW = await waitingWhere(clientId, {}, opening);
+  const [waitingTotal, waiting, excluded, byStatus, drafts, priorPeriod] = await Promise.all([
+    prisma.bankTransaction.count({ where: waitingW }),
+    prisma.bankTransaction.findMany({ where: waitingW, orderBy: [{ date: "asc" }, { id: "asc" }], take: SNAPSHOT_ROWS, select: { id: true, date: true, amountCents: true, description: true, accountId: true, flag: true, flagNote: true } }),
     prisma.bankTransaction.findMany({ where: { clientId, status: "EXCLUDED" }, orderBy: [{ date: "asc" }, { id: "asc" }], take: 300, select: { date: true, amountCents: true, description: true, accountId: true, excludedReason: true } }),
     prisma.bankTransaction.groupBy({ by: ["accountId", "status"], where: { clientId }, _count: true, _sum: { amountCents: true } }),
     prisma.coethaProposal.findMany({ where: { clientId, status: "PROPOSED", kind: "CATEGORY", bankTransactionId: { not: null } }, orderBy: { createdAt: "desc" }, select: { bankTransactionId: true, model: true, confidence: true, reason: true, payload: true } }),
+    // Rows still unposted but dated before the opening balance: in the opening, never posted.
+    opening ? prisma.bankTransaction.count({ where: { clientId, status: "UNREVIEWED", date: { lt: opening } } }) : Promise.resolve(0),
   ]);
 
   // The newest open draft for each row.
@@ -56,7 +62,7 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
     const d = draftOf.get(t.id);
     const p = (d?.payload ?? {}) as { accountCode?: string; accountName?: string; needsJudgment?: boolean; referenceLine?: string };
     return {
-      ref: `W${i + 1}`, date: ymdOf(t.date), amount: usd(t.amountCents), account: label(t.accountId), description: scrub(t.description),
+      ref: `W${i + 1}`, id: t.id, date: ymdOf(t.date), amount: usd(t.amountCents), account: label(t.accountId), description: scrub(t.description),
       ...(t.flag ? { bankFlag: t.flag, ...(t.flagNote ? { flagNote: scrub(t.flagNote) } : {}) } : {}),
       draft: d ? {
         account: p.accountCode ? `${p.accountCode} ${scrub(p.accountName ?? "")}`.trim() : null,
@@ -73,7 +79,7 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
     SELECT "accountId", to_char("date", 'YYYY-MM') AS month, COUNT(*) AS n,
       SUM(CASE WHEN "amountCents" > 0 THEN "amountCents" ELSE 0 END) AS inc,
       SUM(CASE WHEN "amountCents" < 0 THEN -"amountCents" ELSE 0 END) AS outc
-    FROM "BankTransaction" WHERE "clientId" = ${clientId} AND status = 'UNREVIEWED'
+    FROM "BankTransaction" WHERE "clientId" = ${clientId} AND status = 'UNREVIEWED' ${opening ? Prisma.sql`AND "date" >= ${opening}` : Prisma.empty}
     GROUP BY 1, 2 ORDER BY 1, 2`;
 
   const [proof, groups, compare, family, docs, routine] = await Promise.all([
@@ -100,7 +106,9 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   const { clientResponsesForCoetha } = await import("./ask-client");
   const asked = await prisma.documentRequest.findMany({ where: { clientId, askClient: true, status: { in: ["DRAFT", "OPEN"] } }, orderBy: { createdAt: "asc" }, take: 60, select: { title: true, status: true } });
   const answers = await clientResponsesForCoetha(clientId);
+  const openingStatus = await openingBalanceStatus(clientId, opening);
   return {
+    openingBalance: openingStatus,
     rememberedForThisBusiness: memory.map((m) => ({ id: m.id, kind: m.kind, note: m.text, since: ymdOf(m.createdAt) })),
     standingInstructionsForEveryBusiness: firm.map((m) => ({ id: m.id, instruction: m.text, since: ymdOf(m.createdAt) })),
     askClient: {
@@ -112,7 +120,8 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
     counts: {
       waitingTotal,
       waitingListed: rows.length,
-      ...(waitingTotal > rows.length ? { note: `Only the first ${rows.length} waiting rows are listed; use search_bank_transactions for the rest.` } : {}),
+      ...(waitingTotal > rows.length ? { note: `Only the first ${rows.length} of ${waitingTotal} waiting rows are listed (oldest first); use list_waiting_rows with from/to dates, an account and offset for any of the rest.` } : {}),
+      ...(priorPeriod ? { priorPeriodUnposted: priorPeriod, priorPeriodNote: `${priorPeriod} unposted rows are dated before the opening balance (${ymdOf(opening!)}): they are included in the opening balance, are not on the waiting list and are never posted.` } : {}),
       byAccountAndStatus: byStatus.map((s) => ({ account: label(s.accountId), status: STATUS_LABEL[s.status] ?? s.status, count: s._count, net: usd(s._sum.amountCents ?? 0) })),
       waitingByAccountMonth: monthly.map((m) => ({ account: label(m.accountId), month: m.month, count: Number(m.n), in: usd(Number(m.inc ?? 0)), out: usd(Number(m.outc ?? 0)) })),
     },
@@ -155,6 +164,63 @@ export async function recordsSnapshot(actor: Actor, clientId: string) {
   };
 }
 
+/**
+ * The opening balance as the books hold it NOW (never a remembered copy): approved and posted, or
+ * not. Read from the ledger book and the opening journal entry on every call.
+ */
+export async function openingBalanceStatus(clientId: string, opening: Date | null) {
+  const entry = await prisma.journalEntry.findFirst({ where: { clientId, OR: [{ sourceKey: "opening" }, { source: "OPENING" }] }, orderBy: { createdAt: "asc" }, select: { date: true, createdAt: true, lines: { select: { debitCents: true, creditCents: true, account: { select: { code: true, name: true, subtype: true } } } } } });
+  const how = await prisma.auditLog.findFirst({ where: { clientId, action: { in: ["ledger.opening_from_bank_records", "ledger.opening_from_year_end_statement", "ledger.opening_posted"] } }, orderBy: { createdAt: "desc" }, select: { action: true, createdAt: true } });
+  if (!opening && !entry) return { approved: false, status: "Not approved yet: no opening balance is posted. Tabitha approves it on Owner's Office → Bank records; until then rows before this year wait for it." };
+  const asOf = opening ? ymdOf(new Date(opening.getTime() - 86_400_000)) : null;
+  return {
+    approved: true,
+    status: `Approved and posted${opening ? `: opening balances dated ${ymdOf(opening)} (the balance as of ${asOf})` : ""}. Never report it as awaiting approval.`,
+    openingDate: opening ? ymdOf(opening) : entry ? ymdOf(entry.date) : null,
+    balanceAsOf: asOf,
+    postedOn: entry ? ymdOf(entry.createdAt) : null,
+    approvedHow: how ? { action: how.action, on: ymdOf(how.createdAt) } : null,
+    bankAndCardBalances: (entry?.lines ?? []).filter((l) => l.account.subtype === "BANK" || l.account.subtype === "CREDIT_CARD").map((l) => ({ account: `${l.account.code} ${scrub(l.account.name)}`, amount: usd((l.debitCents ?? 0) - (l.creditCents ?? 0)) })),
+  };
+}
+
+export type WaitingQuery = { from?: string; to?: string; account?: string; offset?: number; limit?: number };
+export const WAITING_PAGE = 200;
+
+/**
+ * One page of the waiting list (oldest first), optionally only from/to a date and on one account,
+ * with the total and each row's id, W-reference and any open draft. Read-only.
+ */
+export async function listWaitingRows(clientId: string, q: WaitingQuery) {
+  const { openingDateOf, waitingWhere, refsForIds } = await import("./waiting-rows");
+  const opening = await openingDateOf(clientId);
+  const acct = q.account ? await prisma.ledgerAccount.findFirst({ where: { clientId, code: String(q.account).slice(0, 20) }, select: { id: true } }) : null;
+  if (q.account && !acct) return { total: 0, rows: [], note: `No account with code ${String(q.account).slice(0, 20)}.` };
+  const where = await waitingWhere(clientId, { from: dateOk(q.from) ? q.from : undefined, to: dateOk(q.to) ? q.to : undefined, accountId: acct?.id }, opening);
+  const offset = Math.max(0, Math.min(1_000_000, Math.floor(num(q.offset) ?? 0)));
+  const take = Math.max(1, Math.min(WAITING_PAGE, Math.floor(num(q.limit) ?? WAITING_PAGE)));
+  const [total, rows] = await Promise.all([
+    prisma.bankTransaction.count({ where }),
+    prisma.bankTransaction.findMany({ where, orderBy: [{ date: "asc" }, { id: "asc" }], skip: offset, take, select: { id: true, date: true, amountCents: true, description: true, flag: true, flagNote: true, account: { select: { code: true } } } }),
+  ]);
+  const refs = await refsForIds(clientId, rows.map((r) => r.id));
+  const drafts = await prisma.coethaProposal.findMany({ where: { clientId, status: "PROPOSED", kind: "CATEGORY", bankTransactionId: { in: rows.map((r) => r.id) } }, orderBy: { createdAt: "desc" }, select: { bankTransactionId: true, payload: true } });
+  const draftOf = new Map<string, { accountCode?: string; accountName?: string }>();
+  for (const d of drafts) if (!draftOf.has(d.bankTransactionId!)) draftOf.set(d.bankTransactionId!, d.payload as { accountCode?: string; accountName?: string });
+  return {
+    total, offset, returned: rows.length, ...(offset + rows.length < total ? { next: `Call again with offset ${offset + rows.length} for more.` } : {}),
+    ...(opening ? { openingBalanceDate: ymdOf(opening), note: `Rows dated before ${ymdOf(opening)} are in the opening balance and are not on the waiting list.` } : {}),
+    rows: rows.map((t) => {
+      const d = draftOf.get(t.id);
+      return {
+        id: t.id, ref: refs.get(t.id) ?? null, date: ymdOf(t.date), amount: usd(t.amountCents), account: t.account.code, description: scrub(t.description),
+        ...(t.flag ? { bankFlag: t.flag, ...(t.flagNote ? { flagNote: scrub(t.flagNote) } : {}) } : {}),
+        draft: d?.accountCode ? `${d.accountCode} ${scrub(d.accountName ?? "")}`.trim() : null,
+      };
+    }),
+  };
+}
+
 // --- Searching the full history (read-only) -----------------------------------------------------
 
 const dateOk = (s: unknown) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
@@ -164,7 +230,7 @@ type Page = { total: number; offset?: number; returned?: number; next?: string; 
 export type BankSearch = { status?: string; account?: string; from?: string; to?: string; text?: string; minAmount?: number; maxAmount?: number; offset?: number };
 
 /** One page (SEARCH_PAGE) of this business's bank rows matching the filters, with the total. */
-export async function searchBankTransactions(clientId: string, q: BankSearch): Promise<Page & { rows: { date: string; amount: number; account: string; description: string; status: string; postedTo?: string; reversed?: boolean; excludedReason?: string }[] }> {
+export async function searchBankTransactions(clientId: string, q: BankSearch): Promise<Page & { rows: { id: string; ref?: string; date: string; amount: number; account: string; description: string; status: string; postedTo?: string; reversed?: boolean; excludedReason?: string }[] }> {
   const status = q.status === "waiting" ? "UNREVIEWED" : q.status === "posted" ? "POSTED" : q.status === "excluded" ? "EXCLUDED" : undefined;
   const acct = q.account ? await prisma.ledgerAccount.findFirst({ where: { clientId, code: String(q.account).slice(0, 20) }, select: { id: true } }) : null;
   if (q.account && !acct) return { total: 0, rows: [], note: `No account with code ${String(q.account).slice(0, 20)}.` };
@@ -184,12 +250,18 @@ export async function searchBankTransactions(clientId: string, q: BankSearch): P
   const offset = Math.max(0, Math.min(100_000, Math.floor(num(q.offset) ?? 0)));
   const [total, rows] = await Promise.all([
     prisma.bankTransaction.count({ where }),
-    prisma.bankTransaction.findMany({ where, orderBy: [{ date: "asc" }, { id: "asc" }], skip: offset, take: SEARCH_PAGE, select: { date: true, amountCents: true, description: true, status: true, excludedReason: true, account: { select: { code: true } }, journalEntry: { select: { date: true, reversedBy: { select: { id: true } }, lines: { select: { accountId: true, account: { select: { code: true, name: true } } } } } }, accountId: true } }),
+    prisma.bankTransaction.findMany({ where, orderBy: [{ date: "asc" }, { id: "asc" }], skip: offset, take: SEARCH_PAGE, select: { id: true, date: true, amountCents: true, description: true, status: true, excludedReason: true, account: { select: { code: true } }, journalEntry: { select: { date: true, reversedBy: { select: { id: true } }, lines: { select: { accountId: true, account: { select: { code: true, name: true } } } } } }, accountId: true } }),
   ]);
+  const { openingDateOf, refsForIds, isPriorPeriod } = await import("./waiting-rows");
+  const opening = await openingDateOf(clientId);
+  const refs = await refsForIds(clientId, rows.filter((t) => t.status === "UNREVIEWED").map((t) => t.id));
   return {
     total, offset, returned: rows.length, ...(offset + rows.length < total ? { next: `Call again with offset ${offset + rows.length} for more.` } : {}),
     rows: rows.map((t) => ({
-      date: ymdOf(t.date), amount: usd(t.amountCents), account: t.account.code, description: scrub(t.description), status: STATUS_LABEL[t.status] ?? t.status,
+      // The id posts the row (prepare_entries post_bank_row bankTransactionId); it never changes.
+      id: t.id, ...(refs.get(t.id) ? { ref: refs.get(t.id) } : {}),
+      date: ymdOf(t.date), amount: usd(t.amountCents), account: t.account.code, description: scrub(t.description),
+      status: t.status === "UNREVIEWED" && isPriorPeriod(t.date, opening) ? "prior period (in the opening balance; not posted)" : STATUS_LABEL[t.status] ?? t.status,
       ...(t.status === "POSTED" && t.journalEntry ? { postedTo: t.journalEntry.lines.filter((l) => l.accountId !== t.accountId).map((l) => `${l.account.code} ${scrub(l.account.name)}`).join(", "), reversed: !!t.journalEntry.reversedBy } : {}),
       ...(t.status === "EXCLUDED" && t.excludedReason ? { excludedReason: scrub(t.excludedReason) } : {}),
     })),
@@ -226,8 +298,22 @@ export async function searchJournalEntries(clientId: string, q: EntrySearch) {
 /** The read-only tools Coetha may call during one answer, bound to ONE business. */
 export const RECORDS_TOOLS = [
   {
+    name: "list_waiting_rows",
+    description: "The waiting list (bank and card rows still to be posted), oldest first, a page of up to 200 at a time with the total: optionally only from/to a date and only one account. Each row has its id (use it as post_bank_row bankTransactionId: it never changes), its current W-reference and any open draft. Rows before the approved opening balance are not on the list. Read-only.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        from: { type: "string", description: "YYYY-MM-DD" },
+        to: { type: "string", description: "YYYY-MM-DD" },
+        account: { type: "string", description: "Bank or card account code, e.g. 1010" },
+        offset: { type: "integer" },
+        limit: { type: "integer", description: "Up to 200" },
+      },
+    },
+  },
+  {
     name: "search_bank_transactions",
-    description: "Search this business's bank and card rows across its whole history (waiting, posted or excluded). Returns up to 100 rows per call with the total; use offset for more. Read-only.",
+    description: "Search this business's bank and card rows across its whole history (waiting, posted, excluded or prior period). Returns up to 100 rows per call with the total; use offset for more. Each row has its id (post a waiting row with post_bank_row bankTransactionId) and, if waiting, its W-reference. Read-only.",
     input_schema: {
       type: "object" as const,
       properties: {
@@ -261,6 +347,7 @@ export const RECORDS_TOOLS = [
 /** Runs one tool call for ONE business. Unknown tools are refused; nothing here writes. */
 export async function runRecordsTool(clientId: string, name: string, input: unknown) {
   const q = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  if (name === "list_waiting_rows") return listWaitingRows(clientId, q as WaitingQuery);
   if (name === "search_bank_transactions") return searchBankTransactions(clientId, q as BankSearch);
   if (name === "search_journal_entries") return searchJournalEntries(clientId, q as EntrySearch);
   return { error: `Unknown tool ${name}.` };
