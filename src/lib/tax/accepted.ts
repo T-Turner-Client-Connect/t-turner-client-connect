@@ -6,6 +6,29 @@ export const CLOSE_DRAFT_LABEL = "Close the unsent draft summary — filed befor
 /** Return types that never need a client-approved summary (business, payroll and information returns). */
 export const BUSINESS_RETURN = /^(1120|1065|990|1041|706|709|940|941|943|944|945|W-?2|1099)/i;
 
+/** The federal forms offered in the Form box (anything else: "Other" and type it). */
+export const FEDERAL_FORMS = [
+  { form: "1040", label: "1040 — Individual" },
+  { form: "1040-SR", label: "1040-SR — Individual (65+)" },
+  { form: "1040-NR", label: "1040-NR — Nonresident" },
+  { form: "1040-X", label: "1040-X — Amended individual" },
+  { form: "1120-S", label: "1120-S — S corporation" },
+  { form: "1120", label: "1120 — C corporation" },
+  { form: "1065", label: "1065 — Partnership / multi-member LLC" },
+  { form: "1041", label: "1041 — Estate or trust" },
+  { form: "990", label: "990 — Nonprofit" },
+  { form: "990-EZ", label: "990-EZ — Nonprofit (short)" },
+  { form: "990-N", label: "990-N — Nonprofit e-Postcard" },
+  { form: "990-PF", label: "990-PF — Private foundation" },
+] as const;
+
+/** "1120-S return" for a federal return on a known filing, so the badge names the form, not just "Federal". */
+export function returnBadge(docType: string, returnType: string | null | undefined): string | null {
+  if (docType !== "FEDERAL_RETURN" || !returnType) return null;
+  const known = FEDERAL_FORMS.find((f) => f.form.replace(/-/g, "") === returnType.toUpperCase().replace(/[\s-]/g, ""));
+  return `${known?.form ?? returnType} return`;
+}
+
 /** Federal form from what we know about the client. Null = unknown (staff type it). */
 export function federalFormFor(clientType: string, entityType: string | null | undefined): string | null {
   if (clientType === "INDIVIDUAL") return "1040";
