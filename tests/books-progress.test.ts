@@ -610,10 +610,18 @@ describe("The client sees the same approved reconciliation and evidence as the o
     const d = await dash(a);
     expect(stagesOf(d.progress!)).toMatchObject({ DOCUMENTS: "COMPLETE", RECONCILIATION: "COMPLETE", COMPLETED: "COMPLETE" });
     expect(render(d.progress!)).not.toMatch(/needed from you/);
-    // Year to date covers released months only (October alone here), and says so.
-    expect(d.figures!.ytd).toMatchObject({ year: 2026, months: 1, first: "2026-10", last: "2026-10", partial: true });
-    const html = renderToStaticMarkup(createElement(BusinessDashboardView, { d, tiles: [], q: `?account=${a.biz.id}`, base: `/client?account=${a.biz.id}`, linkFor: (id: string) => `/api/documents/t-${id}`, personalQ: null }));
-    expect(html).toContain("Released months only: Oct 2026");
+    // Year to date is the whole year so far in the books (January through the released month),
+    // not only the months released one by one, and the card names the months it covers.
+    const page = (x: typeof d) => renderToStaticMarkup(createElement(BusinessDashboardView, { d: x, tiles: [], q: `?account=${a.biz.id}`, base: `/client?account=${a.biz.id}`, linkFor: (id: string) => `/api/documents/t-${id}`, personalQ: null }));
+    expect(d.figures!.ytd).toMatchObject({ year: 2026, months: 10, first: "2026-01", last: "2026-10", partial: false });
+    expect(d.figures!.ytd.income).toBe(d.figures!.income);
+    expect(page(d)).toContain("Jan–Oct 2026");
+    expect(page(d)).not.toContain("Released months only");
+    // Books that begin after January say so.
+    await prisma.ledgerBook.update({ where: { clientId: a.biz.id }, data: { openingDate: new Date("2026-06-01T00:00:00Z") } });
+    const later = await dash(a);
+    expect(later.figures!.ytd).toMatchObject({ months: 5, first: "2026-06", last: "2026-10", partial: true });
+    expect(page(later)).toContain("Since your books began: Jun–Oct 2026");
   });
 
   it("an approval to the bank's records is never shown as a statement received", async () => {

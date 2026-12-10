@@ -196,10 +196,10 @@ export function BusinessDashboardView({ d, tiles, q, base, linkFor, personalQ, r
   const canUpload = d.perms.canUpload;
   const anchor = (href: string | null, id: string) => (href ? `${href}#${id}` : null);
   const ytd = d.figures?.ytd ?? null;
-  // Year to date counts released months only; when that's not every month of the year so far, say which.
+  // Year to date covers the whole year so far in the books; the note names the months (and when the books begin after January, says so).
   const monthShort = (m: string) => new Date(`${m}-15T12:00:00Z`).toLocaleDateString("en-US", { month: "short", timeZone: "UTC" });
-  const ytdRange = ytd?.partial && ytd.first && ytd.last ? (ytd.first === ytd.last ? monthShort(ytd.first) : `${monthShort(ytd.first)}–${monthShort(ytd.last)}`) : null;
-  const ytdNote = d.figures ? (ytdRange ? `Released months only: ${ytdRange} ${ytd!.year}` : undefined) : d.isReleased ? "See Financial statements below" : `Shown once ${mName} is released`;
+  const ytdRange = ytd?.first && ytd.last ? (ytd.first === ytd.last ? monthShort(ytd.first) : `${monthShort(ytd.first)}–${monthShort(ytd.last)}`) : null;
+  const ytdNote = d.figures ? (ytdRange ? (ytd!.partial ? `Since your books began: ${ytdRange} ${ytd!.year}` : `${ytdRange} ${ytd!.year}`) : undefined) : d.isReleased ? "See Financial statements below" : `Shown once ${mName} is released`;
   const yearEndCount = d.yearEndDocs.active ? d.yearEndDocs.items.length : 0;
 
   return (

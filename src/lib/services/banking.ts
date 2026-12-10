@@ -1,6 +1,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@prisma/client";
 import { audit } from "@/lib/audit";
 import { ForbiddenError, type Actor } from "@/lib/auth/actor";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
@@ -301,6 +302,23 @@ async function collectBatch(token: string, start: string | null) {
   throw new PlaidError("Plaid kept changing the data during retrieval.", "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION");
 }
 
+/** Rows stored per saved batch, and the time each batch may take, during a retrieval. */
+export const SYNC_BATCH = 100;
+const SYNC_TX = { timeout: 60_000, maxWait: 20_000 };
+
+export function inBatches<T>(rows: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < rows.length; i += size) out.push(rows.slice(i, i + size));
+  return out;
+}
+
+/** What went wrong in our own retrieval (not a Plaid error), in one line staff can read. */
+export function failureText(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const line = raw.split("\n").map((x) => x.trim()).filter(Boolean).join(" ").replace(/\s+/g, " ");
+  return line ? `Retrieval failed: ${line}`.slice(0, 250) : "Retrieval failed";
+}
+
 /**
  * Retrieves everything new since the last successful retrieval (Plaid transactions/sync),
  * recognizing rows already imported from statements, and saving the cursor only after the
@@ -326,16 +344,25 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
     const ledgerFor = new Map(conn.accounts.filter((a) => target(a)).map((a) => [a.providerAccountId, target(a)!]));
     const sharedLedgers = new Set(conn.accounts.filter((a) => feedsShared(a)).map((a) => target(a)).filter((x): x is string => !!x));
     const book = await bookOf(conn.clientId);
-    await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"bank-rows:" + conn.clientId}))`;
-      for (const t of added) {
+    const lock = (tx: Prisma.TransactionClient) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"bank-rows:" + conn.clientId}))`;
+    // A first retrieval (or the first after a reconnect) brings the account's whole history. It is
+    // stored in batches, each saved on its own with room to finish, so the database never cancels one
+    // long save (which used to fail every retry and every reconnect the same way). If a retrieval
+    // stops part-way, the batches already saved stay; the next try skips them (same Plaid ID) and
+    // the cursor only moves once everything is stored.
+    for (const batch of inBatches(added, SYNC_BATCH)) await prisma.$transaction(async (tx) => {
+      await lock(tx);
+      // Rows already stored for this client, looked up once per batch instead of once per row.
+      const stored = new Set((await tx.bankTransaction.findMany({ where: { clientId: conn.clientId, providerId: { in: batch.map((t) => t.transaction_id) } }, select: { providerId: true } })).map((x) => x.providerId));
+      for (const t of batch) {
         const accountId = ledgerFor.get(t.account_id);
         // Pending transactions are skipped: the bank sends the final version when it posts.
         if (!accountId || t.pending) { r.skipped++; continue; }
         // Plaid's transaction_id identifies one bank transaction: never added twice for this client,
         // even when the bank account was re-mapped to another GL account (the history is retrieved
         // again from the start then; the rows already stored stay where they are).
-        if (await tx.bankTransaction.count({ where: { clientId: conn.clientId, providerId: t.transaction_id } })) { r.skipped++; continue; }
+        if (stored.has(t.transaction_id)) { r.skipped++; continue; }
+        stored.add(t.transaction_id);
         const row = { date: t.date, amountCents: toCents(t), description: descOf(t) };
         // Shared credit account: the same charge reported under two cards is one charge.
         if (sharedLedgers.has(accountId)) {
@@ -368,6 +395,9 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
         r.added++;
         if (m.ambiguous) r.flagged++;
       }
+    }, SYNC_TX);
+    await prisma.$transaction(async (tx) => {
+      await lock(tx);
       for (const t of modified) {
         const accountId = ledgerFor.get(t.account_id);
         if (!accountId || t.pending) continue;
@@ -402,7 +432,7 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
       }
       // The cursor moves only with the stored rows.
       await tx.bankConnection.update({ where: { id: connectionId }, data: { cursor, lastSuccessAt: new Date(), lastError: null, errorCode: null, reauthRequiredAt: null, status: "ACTIVE" } });
-    });
+    }, SYNC_TX);
     await prisma.bankSyncRun.update({ where: { id: run.id }, data: { status: "OK", finishedAt: new Date(), ...r } });
     // Balances ride along with every successful retrieval; a balance problem never fails the sync.
     await refreshBalances(connectionId, token).catch(() => undefined);
@@ -414,7 +444,7 @@ export async function syncConnection(connectionId: string, trigger: SyncTrigger,
     return r;
   } catch (err) {
     const code = err instanceof PlaidError ? err.code : "ERROR";
-    await flagConnectionError(conn, code, err instanceof PlaidError ? err.message : "Retrieval failed");
+    await flagConnectionError(conn, code, err instanceof PlaidError ? err.message : failureText(err));
     await prisma.bankSyncRun.update({ where: { id: run.id }, data: { status: "FAILED", finishedAt: new Date(), errorCode: code } });
     throw err instanceof PlaidError ? new ValidationError(`Bank retrieval failed: ${err.message}`) : err;
   }
