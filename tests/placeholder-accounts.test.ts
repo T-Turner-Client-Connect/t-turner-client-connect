@@ -22,6 +22,13 @@ describe("Empty starter accounts beside a real account", () => {
     expect(placeholdersAmong([gl({ ...starter, registry: [{ id: "r1", last4: null, institution: "Pretend Bank", nickname: null, documents: 2 }] }), real])).toEqual([]);
   });
 
+  it("never lists one with a monthly reconciliation on its bank entry, or manual balances or filed statements against it", () => {
+    expect(placeholdersAmong([gl({ ...starter, registry: [{ id: "r1", last4: null, institution: "Pretend Bank", nickname: null, documents: 0, monthlyReconciliations: 1 }] }), real])).toEqual([]);
+    expect(placeholdersAmong([gl({ ...starter, manualBalances: 1 }), real])).toEqual([]);
+    // A real account whose only records are manual balances still counts as the real account.
+    expect(placeholdersAmong([starter, gl({ id: "g1020", code: "1020", name: "Pretend Savings ••0002", manualBalances: 3, registry: [] })]).map((p) => p.gl.id)).toEqual(["g1000"]);
+  });
+
   it("keeps cards and checking apart, and ignores accounts already retired", () => {
     const card = gl({ id: "g2100", code: "2100", name: "Business Credit Card", subtype: "CREDIT_CARD" });
     expect(placeholdersAmong([card, real])).toEqual([]);

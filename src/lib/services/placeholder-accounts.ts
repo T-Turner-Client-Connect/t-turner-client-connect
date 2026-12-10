@@ -12,8 +12,10 @@ import { ValidationError } from "./clients";
  * last 4), so the books show two accounts for one bank account.
  *
  * A placeholder is listed for Tabitha only when it is provably empty: no bank transactions, no
- * journal lines, no reconciliations, no bank feed and no registry entry with a last 4 pointing to
- * it, and the client has another active account of the same kind that holds real records.
+ * journal lines, no reconciliations (the ledger's or a monthly reconciliation on a registry entry
+ * pointing to it), no bank feed, no manual bank balances or office-filed statements recorded
+ * against it, and no registry entry with a last 4 or documents pointing to it — and the client has
+ * another active account of the same kind that holds real records.
  * Retiring one deactivates it (never deletes it) and deactivates the empty registry entries
  * pointing to it; each is audited and can be turned back on.
  */
@@ -21,11 +23,13 @@ import { ValidationError } from "./clients";
 export type GlFacts = {
   id: string; code: string; name: string; subtype: string | null; active: boolean;
   transactions: number; journalLines: number; reconciliations: number; feeds: number;
-  registry: { id: string; last4: string | null; institution: string; nickname: string | null; documents: number }[];
+  /** Balances typed in or imported against the GL (ManualBankBalance), and statements filed on that record. */
+  manualBalances?: number;
+  registry: { id: string; last4: string | null; institution: string; nickname: string | null; documents: number; monthlyReconciliations?: number }[];
 };
 
 const KIND = (subtype: string | null) => (subtype === "BANK" ? "BANK" : subtype === "CREDIT_CARD" ? "CARD" : null);
-const hasRecords = (g: GlFacts) => g.transactions + g.journalLines + g.reconciliations > 0 || g.feeds > 0;
+const hasRecords = (g: GlFacts) => g.transactions + g.journalLines + g.reconciliations + (g.manualBalances ?? 0) > 0 || g.feeds > 0;
 
 /** The client's empty placeholder bank/card GLs that sit beside a real account of the same kind (pure). */
 export function placeholdersAmong(gls: GlFacts[]): { gl: GlFacts; realAccounts: GlFacts[] }[] {
@@ -34,7 +38,7 @@ export function placeholdersAmong(gls: GlFacts[]): { gl: GlFacts; realAccounts: 
     const kind = KIND(g.subtype);
     if (!kind || !g.active || hasRecords(g)) continue;
     // A registry entry with a real last 4 or its own documents is a real account still waiting for records.
-    if (g.registry.some((r) => r.last4 || r.documents > 0)) continue;
+    if (g.registry.some((r) => r.last4 || r.documents > 0 || (r.monthlyReconciliations ?? 0) > 0)) continue;
     const real = gls.filter((o) => o.id !== g.id && o.active && KIND(o.subtype) === kind && hasRecords(o));
     if (real.length) out.push({ gl: g, realAccounts: real });
   }
@@ -45,25 +49,28 @@ async function factsFor(clientId: string): Promise<GlFacts[]> {
   const gls = await prisma.ledgerAccount.findMany({ where: { clientId, subtype: { in: ["BANK", "CREDIT_CARD"] } }, select: { id: true, code: true, name: true, subtype: true, active: true } });
   if (!gls.length) return [];
   const ids = gls.map((g) => g.id);
-  const [tx, lines, recs, feeds, regs] = await Promise.all([
+  const [tx, lines, recs, feeds, regs, manual] = await Promise.all([
     prisma.bankTransaction.groupBy({ by: ["accountId"], where: { clientId, accountId: { in: ids } }, _count: { _all: true } }),
     prisma.journalLine.groupBy({ by: ["accountId"], where: { accountId: { in: ids } }, _count: { _all: true } }),
     prisma.bankReconciliation.groupBy({ by: ["accountId"], where: { clientId, accountId: { in: ids } }, _count: { _all: true } }),
     prisma.bankConnectionAccount.groupBy({ by: ["ledgerAccountId"], where: { ledgerAccountId: { in: ids } }, _count: { _all: true } }),
-    prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ledgerAccountId: { in: ids } }, select: { id: true, ledgerAccountId: true, last4: true, institution: true, nickname: true, _count: { select: { documents: true } } } }),
+    prisma.bookkeepingAccount.findMany({ where: { clientId, active: true, ledgerAccountId: { in: ids } }, select: { id: true, ledgerAccountId: true, last4: true, institution: true, nickname: true, _count: { select: { documents: true, reconciliations: true } } } }),
+    prisma.manualBankAccount.findMany({ where: { clientId, ledgerAccountId: { in: ids } }, select: { ledgerAccountId: true, _count: { select: { balances: true, statements: true } } } }),
   ]);
   const count = <T>(rows: T[], key: (r: T) => string | null, num: (r: T) => number) => { const m = new Map<string, number>(); for (const r of rows) { const k = key(r); if (k) m.set(k, (m.get(k) ?? 0) + num(r)); } return m; };
   const txN = count(tx, (r) => r.accountId, (r) => r._count._all);
   const lineN = count(lines, (r) => r.accountId, (r) => r._count._all);
   const recN = count(recs, (r) => r.accountId, (r) => r._count._all);
   const feedN = count(feeds, (r) => r.ledgerAccountId, (r) => r._count._all);
+  const manualN = count(manual, (r) => r.ledgerAccountId, (r) => r._count.balances + r._count.statements);
   return gls.map((g) => ({
     ...g,
     transactions: txN.get(g.id) ?? 0,
     journalLines: lineN.get(g.id) ?? 0,
     reconciliations: recN.get(g.id) ?? 0,
     feeds: feedN.get(g.id) ?? 0,
-    registry: regs.filter((r) => r.ledgerAccountId === g.id).map((r) => ({ id: r.id, last4: r.last4, institution: r.institution, nickname: r.nickname, documents: r._count.documents })),
+    manualBalances: manualN.get(g.id) ?? 0,
+    registry: regs.filter((r) => r.ledgerAccountId === g.id).map((r) => ({ id: r.id, last4: r.last4, institution: r.institution, nickname: r.nickname, documents: r._count.documents, monthlyReconciliations: r._count.reconciliations })),
   }));
 }
 
