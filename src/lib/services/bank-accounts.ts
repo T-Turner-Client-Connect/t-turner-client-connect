@@ -480,14 +480,15 @@ export async function prepareReconciliation(clientId: string, registryId: string
   const rows = r.ledgerAccountId
     ? await prisma.bankTransaction.findMany({ where: { clientId, accountId: r.ledgerAccountId, status: { not: "EXCLUDED" }, date: { gte: toDate(w.start), lte: toDate(w.end) } }, select: { amountCents: true, status: true, flag: true, description: true, date: true } })
     : [];
-  // Entries posted straight to this account in the window (a loan's interest, a card's finance
-  // charge, an adjusting entry) change its balance without a bank row. The approval check uses the
-  // full ledger, so the prepared difference counts them too: the cash-basis lines of entries not
-  // created from a bank row (those rows are already counted above), opening entries and the
-  // reversals of either excepted.
-  // Each line in the bank rows' sign: debit − credit (asset up / liability down).
+  // Entries that change this account's balance without a row on its own feed (a loan's interest, a
+  // card's finance charge, an adjusting entry, or a row on ANOTHER account posted here, such as loan
+  // proceeds deposited to checking) count too, so the prepared difference agrees with the ledger the
+  // approval check uses. Left out: entries linked to a row on this account's own feed (that row is
+  // already counted above) and the opening entry and its reversal. An entry that was reversed is
+  // counted with its reversal, so the two net to zero. Cash-basis lines only; each in the bank rows'
+  // sign: debit − credit (asset up / liability down).
   const entryLines = r.ledgerAccountId
-    ? await prisma.journalLine.findMany({ where: { accountId: r.ledgerAccountId, entry: { clientId, source: { notIn: ["BANK", "OPENING"] }, bankTransactions: { none: {} }, OR: [{ reversalOfId: null }, { reversalOf: { source: { notIn: ["BANK", "OPENING"] } } }], basis: { in: ["BOTH", "CASH_ONLY"] }, date: { gte: toDate(w.start), lte: toDate(w.end) } } }, select: { debitCents: true, creditCents: true } })
+    ? await prisma.journalLine.findMany({ where: { accountId: r.ledgerAccountId, entry: { clientId, source: { not: "OPENING" }, bankTransactions: { none: { accountId: r.ledgerAccountId } }, OR: [{ reversalOfId: null }, { reversalOf: { source: { not: "OPENING" } } }], basis: { in: ["BOTH", "CASH_ONLY"] }, date: { gte: toDate(w.start), lte: toDate(w.end) } } }, select: { debitCents: true, creditCents: true } })
     : [];
   const entryAmounts = entryLines.map((l) => l.debitCents - l.creditCents).filter((a) => a !== 0);
   const prev = prevYm(year, month);
