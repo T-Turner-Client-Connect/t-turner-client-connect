@@ -480,6 +480,16 @@ export async function prepareReconciliation(clientId: string, registryId: string
   const rows = r.ledgerAccountId
     ? await prisma.bankTransaction.findMany({ where: { clientId, accountId: r.ledgerAccountId, status: { not: "EXCLUDED" }, date: { gte: toDate(w.start), lte: toDate(w.end) } }, select: { amountCents: true, status: true, flag: true, description: true, date: true } })
     : [];
+  // Entries posted straight to this account in the window (a loan's interest, a card's finance
+  // charge, an adjusting entry) change its balance without a bank row. The approval check uses the
+  // full ledger, so the prepared difference counts them too: the cash-basis lines of entries not
+  // created from a bank row (those rows are already counted above), opening entries and the
+  // reversals of either excepted.
+  // Each line in the bank rows' sign: debit − credit (asset up / liability down).
+  const entryLines = r.ledgerAccountId
+    ? await prisma.journalLine.findMany({ where: { accountId: r.ledgerAccountId, entry: { clientId, source: { notIn: ["BANK", "OPENING"] }, bankTransactions: { none: {} }, OR: [{ reversalOfId: null }, { reversalOf: { source: { notIn: ["BANK", "OPENING"] } } }], basis: { in: ["BOTH", "CASH_ONLY"] }, date: { gte: toDate(w.start), lte: toDate(w.end) } } }, select: { debitCents: true, creditCents: true } })
+    : [];
+  const entryAmounts = entryLines.map((l) => l.debitCents - l.creditCents).filter((a) => a !== 0);
   const prev = prevYm(year, month);
   const before = await prisma.accountReconciliation.findUnique({ where: { bookkeepingAccountId_year_month: { bookkeepingAccountId: r.id, year: prev.y, month: prev.m } } });
   let beginning = existing?.beginningBalanceCents ?? before?.endingBalanceCents ?? null;
@@ -500,10 +510,10 @@ export async function prepareReconciliation(clientId: string, registryId: string
   });
   const requested = statement ? null : await prisma.documentRequest.findFirst({ where: { clientId, bookkeepingAccountId: r.id, kind: "STATEMENT", status: { in: ["DRAFT", "OPEN", "SUBMITTED"] }, periodEnd: { gte: toDate(w.start), lte: toDate(w.end) } }, select: { id: true, status: true } });
   const statementStatus = statement ? "RECEIVED" : requested ? "REQUESTED" : "MISSING";
-  const math = reconMath(kind, beginning, ending, rows.map((x) => x.amountCents));
+  const math = reconMath(kind, beginning, ending, [...rows.map((x) => x.amountCents), ...entryAmounts]);
   const unmatched = rows.filter((x) => x.status === "UNREVIEWED").length;
   const exceptions: string[] = [];
-  if (math.differenceCents) exceptions.push(`Difference of ${usd(math.differenceCents)} between the statement and the imported activity — a transaction may be missing or duplicated.`);
+  if (math.differenceCents) exceptions.push(`Difference of ${usd(math.differenceCents)} between the statement and the imported activity${entryAmounts.length ? " and journal entries" : ""} — a transaction may be missing or duplicated.`);
   // A difference equal to a transaction that appears twice points at a duplicate (e.g. a deposit imported twice).
   if (math.differenceCents) {
     const dup = rows.find((x) => Math.abs(x.amountCents) === Math.abs(math.differenceCents!) && rows.some((y) => y !== x && y.amountCents === x.amountCents && Math.abs(y.date.getTime() - x.date.getTime()) <= 3 * 86_400_000));
