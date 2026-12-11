@@ -5,9 +5,8 @@ import { returnBadge } from "@/lib/tax/accepted";
 import type { DocumentCategory } from "@prisma/client";
 import type { Actor } from "@/lib/auth/actor";
 import { ActionForm } from "@/components/action-form";
-import { ConfirmButton } from "@/components/confirm-button";
 import { Badge, Button, Card, EmptyState, Notice } from "@/components/ui";
-import { acknowledgeDocumentsAction, deleteDocumentAction, setVisibilityAction } from "@/app/actions/workspace";
+import { acknowledgeDocumentsAction, deleteDocumentAction, documentVisibilityAction, resendReturnAction } from "@/app/actions/workspace";
 import { UploadDocumentForm } from "@/components/upload-document-form";
 import { deliveryContext } from "@/lib/services/accepted-returns";
 import { convertToReturnCopyAction } from "@/app/actions/accepted-returns";
@@ -123,9 +122,20 @@ export async function DocumentsTab({ clientId, user }: { clientId: string; user:
                               <span className="px-3 py-2 text-xs text-slate-600">Download blocked until the scan passes</span>
                             )}
                             {d.visibility === "PUBLISHED" ? (
-                              <ConfirmButton action={setVisibilityAction.bind(null, clientId, d.id, "STAFF_ONLY")} variant="ghost">Unpublish</ConfirmButton>
+                              <ActionForm action={documentVisibilityAction.bind(null, clientId, d.id, "STAFF_ONLY")}><Button type="submit" variant="ghost">Unpublish</Button></ActionForm>
+                            ) : d.filingDocType === "RETURN" && d.filingId ? (
+                              // A return never goes out through Publish: one already sent comes back with "Send to client again";
+                              // one never sent goes through Finish & Send a Return.
+                              d.reviewStatus === "APPROVED" && delivery.owner ? (
+                                <ActionForm action={resendReturnAction.bind(null, clientId, d.id)} confirm="Send this return to the client again? It becomes the copy they see for this filing." className="flex flex-wrap items-center gap-2">
+                                  <Button type="submit" variant="ghost">Send to client again</Button>
+                                  <label className="flex items-center gap-1 text-xs text-slate-600"><input type="checkbox" name="notify" className="accent-navy-900" /> Email them a sign-in notice</label>
+                                </ActionForm>
+                              ) : (
+                                <a className="rounded-lg px-3 py-2 text-sm font-semibold text-navy-900 hover:bg-navy-100" href={`/clients/${clientId}?tab=taxes&deliver=1${d.year ? `&year=${d.year}` : ""}#finish-send`}>Send from Finish &amp; Send</a>
+                              )
                             ) : (
-                              <ConfirmButton action={setVisibilityAction.bind(null, clientId, d.id, "PUBLISHED")} variant="ghost" confirm="Publish this document to the client's portal? They'll get a sign-in notice.">Publish</ConfirmButton>
+                              <ActionForm action={documentVisibilityAction.bind(null, clientId, d.id, "PUBLISHED")} confirm="Publish this document to the client's portal? They'll get a sign-in notice."><Button type="submit" variant="ghost">Publish</Button></ActionForm>
                             )}
                           </div>
                         </div>

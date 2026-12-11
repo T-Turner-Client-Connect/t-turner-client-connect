@@ -7,7 +7,7 @@ import { scanQuarantined, setVisibility, staffUploadDocument } from "@/lib/servi
 import { confirmPortalIdentity, retrieveFilings, taxYearStatuses } from "@/lib/services/tax-center";
 import { attachFilingDocument, commitTaxImport, createFiling, decideTaxRow, nextFilingStatus, publishFilingUpdate, setFilingStatusByStaff, stageTaxImport } from "@/lib/services/tax";
 import { createSummary } from "@/lib/services/tax-summary";
-import { bulkUploadReturns, fileReturn, releaseReturn, returnsQueue, submitReturnForRelease } from "@/lib/services/tax-returns";
+import { bulkUploadReturns, fileReturn, releaseReturn, resendReturn, returnsQueue, submitReturnForRelease } from "@/lib/services/tax-returns";
 import { loadPortalTaxes } from "@/lib/portal/tax-view";
 import { chicagoLocalToUtc } from "@/lib/tz";
 import { federalFirst, portalJurisdictionLabel } from "@/lib/tax/normalize";
@@ -441,6 +441,40 @@ describe("Deliver an already-accepted return in one step", () => {
     expect(y.steps.find((s) => s.key === "questionnaire")!.value).toBe("Completed");
     // The home pill shows the first unfinished step: none left.
     expect(y.steps.find((s) => !s.done)?.value ?? "Complete").toBe("Complete");
+  });
+});
+
+describe("Send to client again (a sent return that was unpublished)", () => {
+  it("Publish refuses a return, but Send to client again restores it through the release checks; it is audited and emails no one unless asked", async () => {
+    const { tabitha, daria, rosalind } = await setup();
+    await deliverAcceptedReturn(tabitha, fedAndAl({ clientId: rosalind.id, combinedReturn: null, owner: { form8879Confirmed: true, filingNow: true, overrideReason: PRESET_OVERRIDE_REASON }, sendToClient: true, filings: [{ jurisdiction: "FEDERAL", returnType: "1040", acceptedOn: "2026-04-08", returnFile: { bytes: pdf("fictional-fed"), originalName: "fed.pdf" } }, { jurisdiction: "AL", returnType: "40", acceptedOn: "2026-04-09", returnFile: { bytes: pdf("fictional-al"), originalName: "al.pdf" } }] }));
+    const [fed, al] = await prisma.document.findMany({ where: { clientId: rosalind.id, filingDocType: "RETURN" }, orderBy: { title: "asc" } });
+    for (const d of [fed, al]) await setVisibility(tabitha, d.id, "STAFF_ONLY");
+    // The plain Publish button never sends a return (it points to Finish & Send).
+    await expect(setVisibility(tabitha, fed.id, "PUBLISHED")).rejects.toThrow(/Finish & Send a Return/);
+    // Only someone who may send returns can send it again.
+    await expect(resendReturn(daria, fed.id)).rejects.toBeInstanceOf(ForbiddenError);
+    const before = await prisma.notification.count();
+    await resendReturn(tabitha, fed.id);
+    await resendReturn(tabitha, al.id);
+    const after = await prisma.document.findMany({ where: { id: { in: [fed.id, al.id] } } });
+    expect(after.map((d) => [d.visibility, d.supersededAt])).toEqual([["PUBLISHED", null], ["PUBLISHED", null]]);
+    expect(await prisma.notification.count()).toBe(before);
+    expect(await prisma.auditLog.count({ where: { action: "tax.return_resent" } })).toBe(2);
+    await expect(resendReturn(tabitha, fed.id)).rejects.toThrow(/already visible/);
+  });
+
+  it("a copy that another copy replaced comes back as the one the client sees; the other is hidden, never deleted", async () => {
+    const { tabitha, rosalind } = await setup();
+    const ownerOk = { form8879Confirmed: true, filingNow: true, overrideReason: PRESET_OVERRIDE_REASON };
+    const one = (tag: string) => ({ clientId: rosalind.id, taxYear: 2025, filingType: "ORIGINAL" as const, filings: [{ jurisdiction: "FEDERAL", returnType: "1040", acceptedOn: "2026-04-08" }], combinedReturn: { bytes: pdf(tag), originalName: `${tag}.pdf` }, verificationNote: "Accepted per TaxAct E-file Center", owner: ownerOk, sendToClient: true });
+    await deliverAcceptedReturn(tabitha, one("fictional-first"));
+    await deliverAcceptedReturn(tabitha, one("fictional-second"));
+    const [first, second] = await prisma.document.findMany({ where: { clientId: rosalind.id, filingDocType: "RETURN" }, orderBy: { createdAt: "asc" } });
+    expect([first.visibility, !!first.supersededAt, second.visibility]).toEqual(["STAFF_ONLY", true, "PUBLISHED"]);
+    await resendReturn(tabitha, first.id);
+    const docs = await prisma.document.findMany({ where: { id: { in: [first.id, second.id] } }, orderBy: { createdAt: "asc" } });
+    expect(docs.map((d) => [d.visibility, !!d.supersededAt, d.deletedAt])).toEqual([["PUBLISHED", false, null], ["STAFF_ONLY", true, null]]);
   });
 });
 

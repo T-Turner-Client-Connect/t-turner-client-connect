@@ -119,6 +119,27 @@ export async function uploadDocumentAction(fixedClientId: string | null, _prev: 
   });
 }
 
+/** Publish / Unpublish as a form: a refusal shows its message on the page instead of an error screen. */
+export async function documentVisibilityAction(clientId: string, documentId: string, visibility: DocumentVisibility, _prev: ActionState, _fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    await setVisibility(actor, documentId, visibility);
+    refresh(clientId);
+    return visibility === "PUBLISHED" ? "Published." : "Unpublished: the client no longer sees it.";
+  });
+}
+
+/** A return copy that was sent and later unpublished: back to the client in one step. */
+export async function resendReturnAction(clientId: string, documentId: string, _prev: ActionState, fd: FormData): Promise<ActionState> {
+  const actor = await requireUser();
+  return run(async () => {
+    const { resendReturn } = await import("@/lib/services/tax-returns");
+    await resendReturn(actor, documentId, { notify: fd.get("notify") === "on" });
+    refresh(clientId);
+    return "Sent to the client again.";
+  });
+}
+
 export async function setVisibilityAction(clientId: string, documentId: string, visibility: DocumentVisibility) {
   const actor = await requireUser();
   await setVisibility(actor, documentId, visibility);

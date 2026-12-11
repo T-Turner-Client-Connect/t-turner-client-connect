@@ -237,6 +237,28 @@ export async function releaseReturn(actor: Actor, documentId: string, opts: { no
   if (opts.notify !== false && d.scanStatus === "CLEAN") await notifyClientUsers(d.clientId, "FILING_UPDATE", d.id, d.category);
 }
 
+/**
+ * "Send to client again": a return copy that was sent and later unpublished goes back to the
+ * client in one step, through the same checks as a release (who may send, accepted filing,
+ * clean scan). It becomes the copy the client sees for its filing; no email unless asked.
+ */
+export async function resendReturn(actor: Actor, documentId: string, opts: { notify?: boolean } = {}) {
+  const d = await loadReturn(documentId);
+  if (!(await canSendReturns(actor, d.clientId))) throw new ForbiddenError(NOT_RETURN_SENDER);
+  if (d.reviewStatus !== "APPROVED") throw new ValidationError("This return hasn't been sent yet. Send it from Finish & Send a Return.");
+  if (d.visibility === "PUBLISHED") throw new ValidationError("This return is already visible to the client.");
+  if (d.scanStatus !== "CLEAN") throw new ValidationError("This file hasn't passed the malware scan, so it can't be sent.");
+  const filing = await assertAccepted(d);
+  const older = d.filingId ? await prisma.document.findMany({ where: { filingId: d.filingId, filingDocType: "RETURN", id: { not: d.id }, visibility: "PUBLISHED" } }) : [];
+  await prisma.$transaction([
+    prisma.document.update({ where: { id: d.id }, data: { visibility: "PUBLISHED", publishedAt: new Date(), supersededAt: null } }),
+    ...older.map((o) => prisma.document.update({ where: { id: o.id }, data: { visibility: "STAFF_ONLY", supersededAt: new Date() } })),
+    prisma.documentAccessLog.create({ data: { documentId: d.id, action: "PUBLISH", staffUserId: actor.id } }),
+  ]);
+  await audit(prisma, { actorId: actor.id, action: "tax.return_resent", entityType: "Document", entityId: d.id, clientId: d.clientId, details: { replaced: older.map((o) => o.id), filingId: filing?.id ?? null, taxYear: filing?.taxYear ?? d.year, returnType: filing?.returnType ?? null, jurisdiction: filing?.jurisdiction ?? null, notify: !!opts.notify } });
+  if (opts.notify) await notifyClientUsers(d.clientId, "FILING_UPDATE", d.id, d.category);
+}
+
 export async function returnsQueue() {
   const [intakes, drafts] = await Promise.all([
     prisma.returnIntake.findMany({ where: { status: "PENDING" }, orderBy: { createdAt: "asc" } }),
