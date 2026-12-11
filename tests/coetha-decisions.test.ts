@@ -64,6 +64,24 @@ async function setup() {
 const counts = () => Promise.all([prisma.bankTransaction.count(), prisma.journalEntry.count()]);
 
 describe("Apply These Decisions: Coetha prepares the entries from Tabitha's decisions", () => {
+  it("the same journal entry is never prepared twice, even with its lines in another order; one already doubled on the card is marked (nothing blocked or removed)", async () => {
+    const s = await setup();
+    const lines = [{ accountCode: "6600", debit: 72.04 }, { accountCode: "3100", credit: 72.04 }];
+    toolItems = [{ type: "journal_entry", date: "2026-09-30", memo: "Interest portion of loan payment (fictional)", reason: "Tabitha: interest portion", lines }];
+    await askCoetha(s.tabitha, s.biz.id, "DECIDE: the interest portion of the loan payment.");
+    // A second decision about the same payment, lines written credit-first and reworded: not prepared again.
+    toolItems = [{ type: "journal_entry", date: "2026-09-30", memo: "Adjusting entry", reason: "Tabitha: loan interest", lines: [...lines].reverse() }];
+    await askCoetha(s.tabitha, s.biz.id, "DECIDE: the loan's interest again.");
+    expect(JSON.parse(toolResults.at(-1)!)).toMatchObject({ onHerCard: expect.anything() });
+    expect(await prisma.coethaProposal.count({ where: { clientId: s.biz.id, model: DECISIONS_MODEL, kind: "ADJUSTING_ENTRY" } })).toBe(1);
+    // A double already on a card from before this check (same date and lines, saved under another key): marked, still approvable.
+    const first = await prisma.coethaProposal.findFirstOrThrow({ where: { clientId: s.biz.id, model: DECISIONS_MODEL, kind: "ADJUSTING_ENTRY" } });
+    const d = first.payload as Record<string, unknown> & { lines: unknown[] };
+    await prisma.coethaProposal.create({ data: { clientId: s.biz.id, runId: first.runId, kind: "ADJUSTING_ENTRY", confidence: 1, reason: "earlier double (fictional)", model: DECISIONS_MODEL, inputHash: "fictional", payload: { ...d, memo: "Adjusting entry", lines: [...d.lines].reverse(), key: "older-key" } as never } });
+    const card = await applyDecisionsView(s.tabitha, s.biz.id);
+    expect(card.entries.map((e) => e.possibleDuplicateOf)).toEqual([null, "Interest portion of loan payment (fictional)"]);
+  });
+
   it("in Ask Coetha, Tabitha's decisions become drafts (no posting); a staff member's question can't prepare anything", async () => {
     const s = await setup();
     const before = await counts();
