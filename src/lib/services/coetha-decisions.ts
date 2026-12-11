@@ -321,7 +321,12 @@ export async function prepareDecisions(actor: Actor, clientId: string, items: De
       const memo = clip(it.memo, 250) || "Adjusting entry";
       const key = JSON.stringify([it.date, lines.map((l) => [l.accountId ?? l.pendingAccountProposalId, l.debitCents, l.creditCents])]);
       const existing = await prisma.coethaProposal.findMany({ where: { clientId, kind: "ADJUSTING_ENTRY", model: DECISIONS_MODEL, status: { in: ["PROPOSED", "APPROVED"] } }, select: { id: true, status: true, payload: true } });
-      const dup = existing.find((e) => (e.payload as { key?: string }).key === key);
+      // The same entry whatever order its lines were written in (a reworded memo is still the same entry).
+      const same = sameEntryKey(it.date, lines);
+      const dup = existing.find((e) => {
+        const d = e.payload as { key?: string; date?: string; lines?: Line[] };
+        return d.key === key || (!!d.date && Array.isArray(d.lines) && sameEntryKey(d.date, d.lines) === same);
+      });
       if (dup) { results.push({ index, ok: dup.status === "PROPOSED", message: dup.status === "APPROVED" ? `"${memo}" was already approved and posted, so it wasn't prepared again.` : `"${memo}" was already prepared.`, proposalId: dup.id }); continue; }
       const p = await prisma.coethaProposal.create({
         data: { clientId, runId: run.id, kind: "ADJUSTING_ENTRY", confidence: 1, reason, model: DECISIONS_MODEL, inputHash: `${source}:${run.id}`, payload: { date: it.date, memo, totalCents: dr, lines, key, source, note: note ?? null } },
@@ -370,6 +375,11 @@ type Line = { accountId: string | null; pendingAccountProposalId?: string | null
 type NewAccountPayload = { code: string; name: string; type: string; subtype: string | null; description: string | null; accountId?: string };
 
 /** Every prepared decision waiting for Approve & Post, with its lines and the effect on the statements. */
+/** Date + debit/credit lines, in any order: two entries with the same key post the same thing. */
+function sameEntryKey(date: string, lines: { accountId?: string | null; pendingAccountProposalId?: string | null; debitCents: number; creditCents: number }[]) {
+  return `${date}|${lines.map((l) => `${l.accountId ?? l.pendingAccountProposalId ?? "?"}:${l.debitCents}:${l.creditCents}`).sort().join(",")}`;
+}
+
 export async function applyDecisionsView(actor: Actor, clientId: string) {
   await assertLedger(actor, clientId);
   const lockedThrough = (await prisma.ledgerBook.findUnique({ where: { clientId }, select: { lockedThrough: true } }))?.lockedThrough;
@@ -429,8 +439,19 @@ export async function applyDecisionsView(actor: Actor, clientId: string) {
     const e = je.get(p.journalEntryId!)!;
     return { id: p.id, entryId: e.id, date: ymdOf(e.date), memo: scrub(e.memo, 120), amountCents: e.lines.reduce((n, l) => n + l.debitCents, 0), basis: (p.payload as { autoPosted: { basis: string } }).autoPosted.basis, reversed: !!e.reversedBy, postedAt: p.decidedAt };
   });
+  // Two open journal entries with the same date and the same debit and credit lines would post the
+  // same thing twice (e.g. one decision prepared twice). The later one is marked so Select all
+  // leaves it for Tabitha to decide; nothing is blocked or removed.
+  const firstWith = new Map<string, string>();
+  const marked = entries.map((e) => {
+    if (e.kind !== "ADJUSTING_ENTRY" || e.stale) return { ...e, possibleDuplicateOf: null as string | null };
+    const key = `${e.date}|${e.lines.map((l) => `${l.account}:${l.debitCents}:${l.creditCents}`).sort().join(",")}`;
+    const first = firstWith.get(key);
+    if (!first) firstWith.set(key, e.title);
+    return { ...e, possibleDuplicateOf: first ?? null };
+  });
   return {
-    entries,
+    entries: marked,
     autoPosted,
     impact: IMPACT_ORDER.filter((t) => (impact.get(t) ?? 0) !== 0).map((t) => ({ type: t, label: IMPACT_LABEL[t], cents: impact.get(t)! })),
     canApprove: await isPrimaryOwner(actor.id),

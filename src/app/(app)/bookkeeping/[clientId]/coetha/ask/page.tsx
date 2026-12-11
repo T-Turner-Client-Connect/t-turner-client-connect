@@ -8,6 +8,7 @@ import { BRIEFING_CHAT, refreshBriefingOnOpen } from "@/lib/services/coetha-brie
 import { prisma } from "@/lib/prisma";
 import { BusinessTabs } from "@/components/business-tabs";
 import { ActionForm } from "@/components/action-form";
+import { SelectUpTo } from "@/components/select-up-to";
 import { canUseLedger } from "@/lib/services/ledger";
 import { COETHA_NO_KEY } from "@/lib/services/coetha";
 import { COETHA_CHAT_PRIVACY, coethaChatView, MAX_QUESTION, newChatKey } from "@/lib/services/coetha-chat";
@@ -324,13 +325,14 @@ export default async function AskCoethaPage({ params, searchParams }: { params: 
             </div>
           )}
           <ActionForm action={applyDecisionsAction.bind(null, clientId)} className="mt-3">
+            {apply.canApprove && <div className="mb-2"><SelectUpTo name="decision" limit={200} total={apply.entries.filter((e) => !e.stale).length} /></div>}
             <div className="overflow-x-auto">
               <table className="w-full min-w-[820px] text-xs">
                 <thead><tr className="text-left text-slate-600"><th className="py-1 pr-2">{apply.canApprove ? "Approve" : ""}</th><th className="pr-2">Date</th><th className="pr-2">Entry</th><th className="pr-2">Debit</th><th className="pr-2">Credit</th><th className="pr-2 text-right">Amount</th><th>Why</th></tr></thead>
                 <tbody>
                   {apply.entries.map((e) => (
                     <tr key={e.id} className={clsx("border-t border-ivory-200 align-top", e.stale && "opacity-60")} data-testid="apply-entry" data-kind={e.kind}>
-                      <td className="py-1.5 pr-2">{apply.canApprove && !e.stale && <input type="checkbox" name="decision" value={e.id} aria-label={`Approve ${e.title}`} className="size-4" />}</td>
+                      <td className="py-1.5 pr-2">{apply.canApprove && !e.stale && <input type="checkbox" name="decision" value={e.id} aria-label={`Approve ${e.title}`} className="size-4" {...(e.possibleDuplicateOf ? { "data-skip-select": "1" } : {})} />}</td>
                       <td className="pr-2 whitespace-nowrap">{e.date}</td>
                       <td className="pr-2">
                         {e.newAccount ? (
@@ -344,7 +346,7 @@ export default async function AskCoethaPage({ params, searchParams }: { params: 
                             <span className="block text-slate-600">Created only when you approve it · tick it with the entries that use it · {e.source}</span>
                           </>
                         ) : (
-                          <><span className="font-semibold text-navy-900">{e.title}</span><span className="block text-slate-600">{e.bankRow ? "Waiting bank row" : "Journal entry (reclassification)"} · {e.source}{e.needs.length ? " · uses a new account: tick it too" : ""}{e.stale ? " · this row was already posted or excluded; it will be skipped" : ""}</span>{e.closedMonth && <span className="block font-semibold text-amber-800" data-testid="apply-closed-month">Closed month (books closed through {e.closedMonth}): Approve & Post reopens it, posts the entry in its own month and closes it again.</span>}</>
+                          <><span className="font-semibold text-navy-900">{e.title}</span><span className="block text-slate-600">{e.bankRow ? "Waiting bank row" : "Journal entry (reclassification)"} · {e.source}{e.needs.length ? " · uses a new account: tick it too" : ""}{e.stale ? " · this row was already posted or excluded; it will be skipped" : ""}</span>{e.possibleDuplicateOf && <span className="block font-semibold text-red-800" data-testid="apply-possible-duplicate">Possible duplicate: same date, accounts and amount as “{e.possibleDuplicateOf}” above. Posting both records it twice; tick only one, and remove the other. Select all leaves it unticked.</span>}{e.closedMonth && <span className="block font-semibold text-amber-800" data-testid="apply-closed-month">Closed month (books closed through {e.closedMonth}): Approve & Post reopens it, posts the entry in its own month and closes it again.</span>}</>
                         )}
                       </td>
                       <td className="pr-2">{e.lines.filter((l) => l.debitCents).map((l, i) => <span key={i} className="block">{l.account} {usd(l.debitCents)}</span>)}</td>
